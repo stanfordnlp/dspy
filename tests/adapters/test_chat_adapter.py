@@ -2891,6 +2891,23 @@ def test_chat_adapter_parses_headers_without_space_before_closing_brackets():
     assert parsed == {"deck": {"theme": "ocean", "slides": [{"image": None}]}}
 
 
+def test_chat_adapter_parses_completion_marker_on_the_same_line_as_a_value():
+    """The completion marker written at the end of the last field's line (``...}[[ ## completed ## ]]``) is not read as
+    part of that field's value. A header-like text that names no output field stays in the value."""
+
+    class MySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        deck: dict = dspy.OutputField()
+        note: str = dspy.OutputField()
+
+    completion = (
+        "[[ ## note ## ]]\nsee [[ ## other ## ]] here\n"
+        '[[ ## deck ## ]]\n{"slides": [{"title": "A"}]}[[ ## completed ## ]]'
+    )
+    parsed = dspy.ChatAdapter().parse(MySignature, completion)
+    assert parsed == {"deck": {"slides": [{"title": "A"}]}, "note": "see [[ ## other ## ]] here"}
+
+
 def test_chat_adapter_parses_float_with_underscores():
     """
     This test verifies that ChatAdapter can parse float numbers with underscores.

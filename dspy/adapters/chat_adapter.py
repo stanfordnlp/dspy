@@ -216,7 +216,19 @@ class ChatAdapter(Adapter):
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         sections = [(None, [])]
 
+        lines = []
         for line in completion.splitlines():
+            # A header written after content on the same line (`...}[[ ## completed ## ]]`) starts a line of its own,
+            # where it names an output field or the completion marker.
+            for found in field_header_pattern.finditer(line):
+                if found.start() > 0 and line[: found.start()].strip():
+                    if found.group(1) in signature.output_fields or found.group(1) == "completed":
+                        lines.append(line[: found.start()])
+                        line = line[found.start() :]
+                        break
+            lines.append(line)
+
+        for line in lines:
             match = field_header_pattern.match(line.strip())
             if match:
                 # If the header pattern is found, split the rest of the line as content
