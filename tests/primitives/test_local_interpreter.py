@@ -353,17 +353,27 @@ class AddModule(dspy.Module):
         assert program(value=20).result == 42
 
 
-def test_captured_stdout_has_no_carriage_returns() -> None:
-    """Captured stdout is read as bytes, so Windows line breaks must be normalized.
+def test_captured_stdout_normalizes_crlf_bytes() -> None:
+    """Captured stdout is read as bytes, so CRLF must be normalized to LF.
 
-    Otherwise every line ending arrives as "\r\n" in the interpreter output, and from
-    there in an `RLM` run's `trajectory[...]["output"]`.
+    The bytes are written explicitly rather than with `print`, because on Linux -
+    where CI runs - `print` emits bare `\n` and the case would pass without the fix.
     """
     interpreter = dspy.LocalInterpreter()
     try:
-        output = interpreter.execute("print('one')\nprint('two')")
+        output = interpreter.execute("import os\n_ = os.write(1, b'one\\r\\ntwo\\r\\n')")
     finally:
         interpreter.shutdown()
 
-    assert "\r" not in output
-    assert output.splitlines() == ["one", "two"]
+    assert output == "one\ntwo"
+
+
+def test_captured_stdout_keeps_a_lone_carriage_return() -> None:
+    """Only the CRLF pair is rewritten; a bare `\r` (a progress line) stays."""
+    interpreter = dspy.LocalInterpreter()
+    try:
+        output = interpreter.execute("import os\n_ = os.write(1, b'spinner\\r')")
+    finally:
+        interpreter.shutdown()
+
+    assert output == "spinner\r"
