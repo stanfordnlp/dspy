@@ -166,7 +166,7 @@ class DataLoader(Dataset):
 
         if train_size is not None and isinstance(train_size, float) and (0 < train_size < 1):
             train_end = int(len(dataset_shuffled) * train_size)
-        elif train_size is not None and isinstance(train_size, int):
+        elif train_size is not None and isinstance(train_size, int) and 0 <= train_size <= len(dataset_shuffled):
             train_end = train_size
         else:
             raise ValueError(
