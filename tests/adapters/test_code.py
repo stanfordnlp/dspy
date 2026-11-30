@@ -241,3 +241,30 @@ def test_code_keeps_regex_after_for_await(language):
     source = f"```{language}\n{body}\n```\n\nSecond block:\n```{language}\n/* comment */\nconst after = 1;\n```"
 
     assert dspy.Code[language](code=source).code == body
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<T extends unknown>(value: T)",
+        "<T extends Record<string, unknown>>(value: T)",
+        "<T extends unknown>(value: T = (() => ({} as T))())",
+        "<T extends unknown>(value: T): T",
+        "<T = unknown>(value: T)",
+        "<T,>(value: T)",
+    ],
+)
+def test_code_preserves_comments_in_tsx_generic_arrows(header):
+    body = f"const identity = {header} => {{ /* comment\n```\n*/ return value; }};"
+    source = f"```tsx\n{body}\n```\n\nSecond block:\n```tsx\nconst after = 1;\n```"
+
+    assert dspy.Code["tsx"](code=source).code == body
+
+
+@pytest.mark.parametrize("language", ["jsx", "tsx"])
+def test_code_handles_jsx_with_many_quoted_attributes(language):
+    attributes = " ".join(f'data-item-{i}="value"' for i in range(80))
+    body = f"const view = <span {attributes}>/*</span>;"
+    source = f"```{language}\n{body}\n```\n\nSecond block:\n```{language}\n/* comment */\nconst after = 1;\n```"
+
+    assert dspy.Code[language](code=source).code == body

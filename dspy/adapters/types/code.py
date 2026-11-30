@@ -4,6 +4,7 @@ import tokenize
 from typing import Any, ClassVar
 
 import pydantic
+import regex
 from pydantic import create_model
 
 from dspy.adapters.types.base_type import Type
@@ -172,6 +173,16 @@ def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int,
     )
     jsx_open = re.compile(r"<(?:[A-Za-z_$][\w$:.-]*(?=[\s/>])|(?=>))")
     jsx_close = re.compile(r"</(?:[A-Za-z_$][\w$:.-]*)?\s*>")
+    # TSX generic arrows and JSX tags share the same opening angle bracket.
+    # Balanced headers distinguish nested type arguments and default expressions.
+    generic_arrow = regex.compile(
+        r'(?P<types><(?:(?&quoted)|(?&types)|=>|[^<>"\'`/]|/(?![/*]))*+>)\s*'
+        r'(?P<params>\((?:(?&quoted)|(?&params)|[^()"\'`/]|/(?![/*]))*+\))'
+        r"(?:\s*:\s*(?:(?!\r?\n[ \t]*`{3,}).)*?)?\s*=>"
+        r'(?(DEFINE)(?P<quoted>"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`'
+        r"|/\*.*?\*/|//[^\r\n]*|/(?![/*])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*))",
+        regex.DOTALL,
+    )
     spans = []
     offset = 0
     expression_start = True
@@ -263,7 +274,7 @@ def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int,
         elif kind == "other":
             if jsx and value == "<" and expression_start:
                 tag = jsx_open.match(code, match.start())
-                if tag:
+                if tag and not generic_arrow.match(code, match.start()):
                     spans.append(tag.span())
                     offset = tag.end()
                     contexts.append(("tag", 0))
