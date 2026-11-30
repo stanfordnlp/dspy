@@ -175,3 +175,40 @@ def test_code_uses_explicit_javascript_label_with_regex_quotes():
     source = f"```javascript\n{body}\n```\n\nSecond block:\n```javascript\n{body}\n```"
 
     assert dspy.Code(code=source).code == body
+
+
+@pytest.mark.parametrize("language", ["javascript", "js", "jsx", "typescript", "ts", "tsx"])
+@pytest.mark.parametrize("label", ["javascript", ""])
+@pytest.mark.parametrize("quotes", ['"""', ""])
+def test_code_preserves_fences_in_javascript_block_comments(language, label, quotes):
+    body = f"/* {quotes}\n```\n{quotes} */\nconst value = 1;"
+
+    assert dspy.Code[language](code=f"```{label}\n{body}\n```").code == body
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        'const text = "/*";',
+        "const text = '/*';",
+        "const text = `/*`;",
+        "const pattern = /[/*]/;",
+        "const pattern = /[/*]/*2;",
+        "if (ready) /[/*]/.test(value);",
+        "if (ready) {} else /[/*]/.test(value);",
+        "do /[/*]/.test(value); while (false);",
+        "// /*",
+        "const value = numerator / denominator;",
+    ],
+)
+def test_code_does_not_treat_javascript_literals_as_comments(first):
+    source = f"```javascript\n{first}\n```\n\nSecond block:\n```javascript\n/* comment */\n```"
+
+    assert dspy.Code["javascript"](code=source).code == first
+
+
+@pytest.mark.parametrize("prefix", ["", "const value = numerator / denominator; "])
+def test_code_preserves_inline_javascript_block_comments(prefix):
+    body = f"{prefix}/* comment\n```\n*/\nconst after = 1;"
+
+    assert dspy.Code["javascript"](code=f"```javascript\n{body}\n```").code == body

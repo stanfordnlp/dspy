@@ -115,8 +115,11 @@ def _filter_code(code: str, language: str = "python") -> str:
         block_language = (label[0] if label else language).lower()
         is_python = block_language in {"python", "python3", "py"}
         literal_spans = []
+        comment_spans = []
         # Quotes inside JavaScript regexes are not Python string delimiters.
-        if block_language not in {"javascript", "js", "jsx", "typescript", "ts", "tsx"}:
+        if block_language in {"javascript", "js", "jsx", "typescript", "ts", "tsx"}:
+            comment_spans = _javascript_comment_spans(content)
+        else:
             try:
                 # Spaces preserve token positions without making the fences invalid Python tokens.
                 masked = content.replace("```", "   ")
@@ -127,6 +130,8 @@ def _filter_code(code: str, language: str = "python") -> str:
                 pass
         for fence in re.finditer("```", content):
             offset = fence.start()
+            if any(start <= offset < end for start, end in comment_spans):
+                continue
             line_start = content.rfind("\n", 0, offset) + 1
             position = (content.count("\n", 0, offset) + 1, offset - line_start)
             if any(start <= position < end for start, end in literal_spans):
@@ -154,6 +159,64 @@ def _filter_code(code: str, language: str = "python") -> str:
         return match.group(1).strip()
     # Fallback case
     return code
+
+
+def _javascript_comment_spans(code: str) -> list[tuple[int, int]]:
+    """Locate block comments while skipping quoted text and regex literals."""
+    tokens = re.compile(
+        r"(?P<comment>/\*.*?(?:\*/|\Z))|(?P<line>//[^\r\n]*)"
+        r'|(?P<literal>"(?:\\[\s\S]|[^"\\\r\n])*"|\'(?:\\[\s\S]|[^\'\\\r\n])*\'|`(?:\\[\s\S]|[^`\\])*`)'
+        r"|(?P<regex>/(?![/*])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*)"
+        r"|(?P<word>[\w$]+)|(?P<other>\S)",
+        re.DOTALL,
+    )
+    spans = []
+    offset = 0
+    expression_start = True
+    previous_word = ""
+    control_parentheses = []
+    while match := tokens.search(code, offset):
+        offset = match.end()
+        kind = match.lastgroup
+        value = match.group()
+        if kind == "comment":
+            spans.append(match.span())
+            continue
+        if kind == "line":
+            continue
+        if kind == "regex" and not expression_start:
+            # A division operator must not consume the slash opening a later comment.
+            offset = match.start() + 1
+            expression_start = True
+        elif kind == "word":
+            expression_start = value in {
+                "return",
+                "throw",
+                "case",
+                "yield",
+                "await",
+                "typeof",
+                "void",
+                "delete",
+                "in",
+                "of",
+                "else",
+                "do",
+            }
+            previous_word = value
+            continue
+        elif kind == "other":
+            if value == "(":
+                control_parentheses.append(previous_word in {"if", "while", "for", "with", "switch", "catch"})
+                expression_start = True
+            elif value == ")":
+                expression_start = control_parentheses.pop() if control_parentheses else False
+            else:
+                expression_start = value != "]"
+        else:
+            expression_start = False
+        previous_word = ""
+    return spans
 
 
 # Patch __class_getitem__ directly on the class to support dspy.Code["python"] syntax
