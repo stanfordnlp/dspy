@@ -195,3 +195,73 @@ def test_none_returning_tasks_are_counted_as_complete(num_threads):
 
     assert results == [None] * len(data)
     assert update_progress.call_args == mock.call(mock.ANY, len(data), len(data))
+
+
+class _ForwardJumpClock:
+    """Wall clock jumping an hour forward per read; monotonic advancing a millisecond per read."""
+
+    def __init__(self):
+        self._wall = 1_000.0
+        self._monotonic = 0.0
+
+    def time(self):
+        self._wall += 3_600.0
+        return self._wall
+
+    def monotonic(self):
+        self._monotonic += 0.001
+        return self._monotonic
+
+    def sleep(self, seconds):
+        pass
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_a_forward_clock_jump_does_not_resubmit_a_running_task(monkeypatch):
+    """The straggler timeout is a duration, so it must not follow the wall clock.
+
+    `ParallelExecutor` records each submission's start with `time.time()` and
+    compares it against `now = time.time()`. A forward correction therefore makes
+    every in-flight item look older than `timeout`, and the executor submits it a
+    second time - the same function then runs twice for one item.
+
+    The running item is held on an event rather than on a sleep, so a straggler
+    check is guaranteed to happen while it is in flight whatever order the threads
+    are scheduled in.
+    """
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def task(item):
+        calls.append(item)
+        if item == 2:
+            started.set()
+            assert release.wait(30), "the test never released the running item"
+        return item
+
+    monkeypatch.setattr("dspy.utils.parallelizer.time", _ForwardJumpClock())
+
+    executor = ParallelExecutor(
+        num_threads=2, timeout=60, straggler_limit=3, disable_progress_bar=True
+    )
+    finished = {}
+    worker = threading.Thread(
+        target=lambda: finished.update(values=executor.execute(task, [1, 2])),
+        daemon=True,
+    )
+    worker.start()
+    assert started.wait(30), "the held item never started"
+
+    # Give the executor a full `wait()` cycle to run its straggler check while the
+    # item is still running; a resubmission appends to `calls` and ends the loop early.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and calls.count(2) == 1:
+        time.sleep(0.02)
+    release.set()
+    worker.join(30)
+
+    assert finished["values"] == [1, 2]
+    assert calls.count(2) == 1, f"the running item was executed {calls.count(2)} times"
