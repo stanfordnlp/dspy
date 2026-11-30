@@ -112,17 +112,19 @@ def _filter_code(code: str, language: str = "python") -> str:
     if opening:
         content = code[opening.end() :]
         label = opening.group(1).strip().split()
-        block_language = label[0] if label else language
-        is_python = block_language.lower() in {"python", "python3", "py"}
+        block_language = (label[0] if label else language).lower()
+        is_python = block_language in {"python", "python3", "py"}
         literal_spans = []
-        try:
-            # Spaces preserve token positions without making the fences invalid Python tokens.
-            masked = content.replace("```", "   ")
-            for token in tokenize.generate_tokens(io.StringIO(masked).readline):
-                if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
-                    literal_spans.append((token.start, token.end))
-        except (tokenize.TokenError, IndentationError):
-            pass
+        # Quotes inside JavaScript regexes are not Python string delimiters.
+        if block_language not in {"javascript", "js", "jsx", "typescript", "ts", "tsx"}:
+            try:
+                # Spaces preserve token positions without making the fences invalid Python tokens.
+                masked = content.replace("```", "   ")
+                for token in tokenize.generate_tokens(io.StringIO(masked).readline):
+                    if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
+                        literal_spans.append((token.start, token.end))
+            except (tokenize.TokenError, IndentationError):
+                pass
         for fence in re.finditer("```", content):
             offset = fence.start()
             line_start = content.rfind("\n", 0, offset) + 1

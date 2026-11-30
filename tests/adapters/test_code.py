@@ -157,3 +157,21 @@ def test_code_uses_explicit_fence_language():
 def test_code_preserves_java_text_block(label):
     body = 'String text = """\n' + "`" * 3 + '\n""";'
     assert dspy.Code["java"](code=f"```{label}\n{body}\n```").code == body
+
+
+@pytest.mark.parametrize("language", ["javascript", "js", "jsx", "typescript", "ts", "tsx"])
+@pytest.mark.parametrize("second_label", ["javascript", ""])
+@pytest.mark.parametrize("explicit_label", [False, True])
+def test_code_does_not_join_javascript_regex_blocks(language, second_label, explicit_label):
+    body = 'const quotes = /"""/;'
+    label = language if explicit_label else ""
+    source = f"```{label}\n{body}\n```\n\nSecond block:\n```{second_label}\n{body}\n```"
+
+    assert dspy.Code[language](code=source).code == body
+
+
+def test_code_uses_explicit_javascript_label_with_regex_quotes():
+    body = 'const quotes = /"""/;'
+    source = f"```javascript\n{body}\n```\n\nSecond block:\n```javascript\n{body}\n```"
+
+    assert dspy.Code(code=source).code == body
