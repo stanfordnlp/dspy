@@ -16,7 +16,7 @@ from dspy.adapters.utils import (
     translate_field_type,
 )
 from dspy.clients.base_lm import BaseLM
-from dspy.clients.call_context import adapter_fallback_scope
+from dspy.clients.call_context import adapter_fallback_scope, field_error_fallback_enabled
 from dspy.signatures.signature import Signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import AdapterFieldParseError, AdapterParseError
@@ -57,7 +57,8 @@ class ChatAdapter(Adapter):
             use_json_adapter_fallback: Whether to try JSONAdapter after an AdapterParseError.
                 Only malformed model output can trigger this extra call, and never after visible stream output.
                 A well-formed response whose field value fails to parse or validate (e.g. a value outside a
-                ``Literal``) raises ``AdapterFieldParseError`` without falling back.
+                ``Literal``) raises ``AdapterFieldParseError`` without falling back, unless the caller opted
+                the call back into the fallback (as ReAct does for its inner calls).
                 Configuration errors, engine failures and programming bugs propagate. Defaults to True.
             parallel_tool_calls: Whether to request provider-side parallel tool-call generation when native function
                 calling is active. If None, the adapter does not set the provider option.
@@ -96,7 +97,7 @@ class ChatAdapter(Adapter):
                     progress.emitted
                     or isinstance(self, JSONAdapter)
                     or not self.use_json_adapter_fallback
-                    or isinstance(e, AdapterFieldParseError)
+                    or (isinstance(e, AdapterFieldParseError) and not field_error_fallback_enabled())
                 ):
                     raise
                 return self._make_json_adapter_fallback()(lm, lm_kwargs, signature, demos, inputs)
@@ -119,7 +120,7 @@ class ChatAdapter(Adapter):
                     progress.emitted
                     or isinstance(self, JSONAdapter)
                     or not self.use_json_adapter_fallback
-                    or isinstance(e, AdapterFieldParseError)
+                    or (isinstance(e, AdapterFieldParseError) and not field_error_fallback_enabled())
                 ):
                     raise
                 return await self._make_json_adapter_fallback().acall(lm, lm_kwargs, signature, demos, inputs)

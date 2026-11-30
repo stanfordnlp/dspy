@@ -6,6 +6,7 @@ import pydantic
 import pytest
 
 import dspy
+from dspy.clients.call_context import adapter_field_error_fallback_scope
 from dspy.experimental import Citations, Document, Score
 from dspy.lm15 import AudioPart, DocumentPart, ImagePart, TextPart
 from dspy.lm15 import Message as LMMessage
@@ -2759,6 +2760,41 @@ async def test_chat_adapter_does_not_fall_back_on_field_validation_error_async()
     mock_json_adapter_acall.assert_not_called()
     assert mock_completion.call_count == 1
     assert "Failed to parse field color with value green" in str(e.value)
+
+
+def test_chat_adapter_falls_back_on_field_error_within_field_error_fallback_scope():
+    adapter = dspy.ChatAdapter()
+
+    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
+        mock_completion.return_value = _mock_completion_response("[[ ## color ## ]]\ngreen\n\n[[ ## completed ## ]]")
+        lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+
+        with mock.patch(
+            "dspy.adapters.json_adapter.JSONAdapter.__call__", return_value=[{"color": "red"}]
+        ) as mock_json_adapter_call:
+            with adapter_field_error_fallback_scope():
+                result = adapter(lm, {}, _ColorSignature, [], {"question": "Pick a color."})
+
+    mock_json_adapter_call.assert_called_once()
+    assert result == [{"color": "red"}]
+
+
+@pytest.mark.asyncio
+async def test_chat_adapter_falls_back_on_field_error_within_field_error_fallback_scope_async():
+    adapter = dspy.ChatAdapter()
+
+    with mock.patch("dspy.clients.engines.AsyncLM15Engine.complete") as mock_completion:
+        mock_completion.return_value = _mock_completion_response("[[ ## color ## ]]\ngreen\n\n[[ ## completed ## ]]")
+        lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+
+        with mock.patch(
+            "dspy.adapters.json_adapter.JSONAdapter.acall", return_value=[{"color": "red"}]
+        ) as mock_json_adapter_acall:
+            with adapter_field_error_fallback_scope():
+                result = await adapter.acall(lm, {}, _ColorSignature, [], {"question": "Pick a color."})
+
+    mock_json_adapter_acall.assert_called_once()
+    assert result == [{"color": "red"}]
 
 
 def test_chat_adapter_still_falls_back_when_field_markers_are_missing():
