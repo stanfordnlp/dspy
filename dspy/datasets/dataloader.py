@@ -178,7 +178,7 @@ class DataLoader(Dataset):
         if test_size is not None:
             if isinstance(test_size, float) and (0 < test_size < 1):
                 test_end = int(len(dataset_shuffled) * test_size)
-            elif isinstance(test_size, int):
+            elif isinstance(test_size, int) and test_size >= 0:
                 test_end = test_size
             else:
                 raise ValueError(
