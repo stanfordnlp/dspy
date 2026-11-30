@@ -9,7 +9,7 @@ import requests
 import dspy
 from dspy.primitives.prediction import Prediction
 
-_databricks_sdk_installed = find_spec("databricks.sdk") is not None
+_databricks_sdk_installed = find_spec("databricks") is not None and find_spec("databricks.sdk") is not None
 
 
 @dataclass
