@@ -171,7 +171,7 @@ class DataLoader(Dataset):
         else:
             raise ValueError(
                 "Invalid `train_size`. Please provide a float between 0 and 1 to represent the proportion of the "
-                "dataset to include in the train split or an int to represent the absolute number of samples to "
+                "dataset to include in the train split or a non-negative int no greater than the dataset size to "
                 f"include in the train split. Received `train_size`: {train_size}."
             )
 
@@ -183,7 +183,7 @@ class DataLoader(Dataset):
             else:
                 raise ValueError(
                     "Invalid `test_size`. Please provide a float between 0 and 1 to represent the proportion of the "
-                    "dataset to include in the test split or an int to represent the absolute number of samples to "
+                    "dataset to include in the test split or a non-negative int to represent the number of samples to "
                     f"include in the test split. Received `test_size`: {test_size}."
                 )
             if train_end + test_end > len(dataset_shuffled):
