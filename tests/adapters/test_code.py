@@ -254,6 +254,11 @@ def test_code_keeps_regex_after_for_await(language):
         "<T extends unknown>(value: T): [T, (arg: T) => T]",
         "<T = unknown>(value: T)",
         "<T,>(value: T)",
+        "<const T>(value: T)",
+        "<const T extends unknown>(value: T)",
+        "<T /* type */ extends unknown>(value: T)",
+        "<T // type\n extends unknown>(value: T)",
+        "<const /* type */ T>(value: T)",
     ],
 )
 def test_code_preserves_comments_in_tsx_generic_arrows(header):
@@ -279,3 +284,16 @@ def test_code_does_not_treat_jsx_callbacks_as_generic_arrows(language, expressio
     source = f"```{language}\n{body}\n```"
 
     assert dspy.Code[language](code=source).code == body
+
+
+@pytest.mark.parametrize("language", ["jsx", "tsx"])
+def test_code_does_not_treat_plain_jsx_tags_as_generic_declarations(language):
+    body = "const view = <div>(x): unknown => text\n```\nafter</div>;"
+
+    assert dspy.Code[language](code=f"```{language}\n{body}\n```").code == body
+
+
+def test_code_keeps_jsx_tags_that_resemble_typescript_type_parameters():
+    body = "const view = <T extends unknown>(value: T) => text\n```\nafter</T>;"
+
+    assert dspy.Code["jsx"](code=f"```jsx\n{body}\n```").code == body

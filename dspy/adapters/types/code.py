@@ -119,7 +119,9 @@ def _filter_code(code: str, language: str = "python") -> str:
         protected_spans = []
         # Quotes inside JavaScript regexes are not Python string delimiters.
         if block_language in {"javascript", "js", "jsx", "typescript", "ts", "tsx"}:
-            protected_spans = _javascript_protected_spans(content, jsx=block_language in {"jsx", "tsx"})
+            protected_spans = _javascript_protected_spans(
+                content, jsx=block_language in {"jsx", "tsx"}, tsx=block_language == "tsx"
+            )
         else:
             try:
                 # Spaces preserve token positions without making the fences invalid Python tokens.
@@ -162,7 +164,7 @@ def _filter_code(code: str, language: str = "python") -> str:
     return code
 
 
-def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int, int]]:
+def _javascript_protected_spans(code: str, jsx: bool = False, tsx: bool = False) -> list[tuple[int, int]]:
     """Locate block comments and JSX text, skipping quoted text and regex literals."""
     tokens = re.compile(
         r"(?P<comment>/\*.*?(?:\*/|\Z))|(?P<line>//[^\r\n]*)"
@@ -173,6 +175,8 @@ def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int,
     )
     jsx_open = re.compile(r"<(?:[A-Za-z_$][\w$:.-]*(?=[\s/>])|(?=>))")
     jsx_close = re.compile(r"</(?:[A-Za-z_$][\w$:.-]*)?\s*>")
+    trivia = r"(?:\s|/\*[\s\S]*?\*/|//[^\r\n]*(?:\r?\n|$))"
+    generic_prefix = re.compile(rf"<(?:const{trivia}+[A-Za-z_$][\w$]*\b|[A-Za-z_$][\w$]*{trivia}*(?:[,=]|\bextends\b))")
     # TSX generic arrows and JSX tags share the same opening angle bracket.
     # Balanced headers distinguish nested type arguments and default expressions.
     generic_arrow = regex.compile(
@@ -277,7 +281,10 @@ def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int,
         elif kind == "other":
             if jsx and value == "<" and expression_start:
                 tag = jsx_open.match(code, match.start())
-                if tag and not generic_arrow.match(code, match.start()):
+                is_generic_arrow = (
+                    tsx and generic_prefix.match(code, match.start()) and generic_arrow.match(code, match.start())
+                )
+                if tag and not is_generic_arrow:
                     spans.append(tag.span())
                     offset = tag.end()
                     contexts.append(("tag", 0))
