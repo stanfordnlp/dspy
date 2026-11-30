@@ -173,10 +173,18 @@ def _javascript_protected_spans(code: str, jsx: bool = False, tsx: bool = False)
         r"|(?P<word>[\w$]+)|(?P<other>\S)",
         re.DOTALL,
     )
-    jsx_open = re.compile(r"<(?:[A-Za-z_$][\w$:.-]*(?=[\s/>])|(?=>))")
-    jsx_close = re.compile(r"</(?:[A-Za-z_$][\w$:.-]*)?\s*>")
+    identifier_start = r"[$_\p{ID_Start}]"
+    identifier_part = r"[$_\u200c\u200d\p{ID_Continue}]"
+    unicode_escape = r"\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]{1,6}\})"
+    identifier = rf"(?:{identifier_start}|{unicode_escape})(?:{identifier_part}|{unicode_escape})*"
+    identifier_end = rf"(?!{identifier_part}|\\u)"
+    tag_name = rf"{identifier_start}(?:{identifier_part}|[.:-])*"
+    jsx_open = regex.compile(rf"<(?:{tag_name}(?=[\s/>])|(?=>))")
+    jsx_close = regex.compile(rf"</(?:{tag_name})?\s*>")
     trivia = r"(?:\s|/\*[\s\S]*?\*/|//[^\r\n]*(?:\r?\n|$))"
-    generic_prefix = re.compile(rf"<(?:const{trivia}+[A-Za-z_$][\w$]*\b|[A-Za-z_$][\w$]*{trivia}*(?:[,=]|\bextends\b))")
+    generic_prefix = regex.compile(
+        rf"<(?:const{trivia}+{identifier}{identifier_end}|{identifier}{trivia}*(?:[,=]|extends{identifier_end}))"
+    )
     # TSX generic arrows and JSX tags share the same opening angle bracket.
     # Balanced headers distinguish nested type arguments and default expressions.
     generic_arrow = regex.compile(

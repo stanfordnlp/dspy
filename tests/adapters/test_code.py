@@ -259,6 +259,14 @@ def test_code_keeps_regex_after_for_await(language):
         "<T /* type */ extends unknown>(value: T)",
         "<T // type\n extends unknown>(value: T)",
         "<const /* type */ T>(value: T)",
+        "<const Élément>(value: Élément)",
+        "<const $>(value: $)",
+        "<const _>(value: _)",
+        "<const \U0001d4af>(value: \U0001d4af)",
+        "<Élément extends unknown>(value: Élément)",
+        r"<const \u0041>(value: A)",
+        "<const \\u{1D4AF}>(value: \U0001d4af)",
+        "<const A\u200d>(value: A\u200d)",
     ],
 )
 def test_code_preserves_comments_in_tsx_generic_arrows(header):
@@ -297,3 +305,12 @@ def test_code_keeps_jsx_tags_that_resemble_typescript_type_parameters():
     body = "const view = <T extends unknown>(value: T) => text\n```\nafter</T>;"
 
     assert dspy.Code["jsx"](code=f"```jsx\n{body}\n```").code == body
+
+
+@pytest.mark.parametrize("language", ["jsx", "tsx"])
+@pytest.mark.parametrize("name", ["Élément", "$", "A\u200d"])
+def test_code_handles_unicode_and_dollar_jsx_names(language, name):
+    body = f"const view = <{name}>/*</{name}>;"
+    source = f"```{language}\n{body}\n```\n\nSecond block:\n```{language}\n/* comment */\nconst after = 1;\n```"
+
+    assert dspy.Code[language](code=source).code == body
