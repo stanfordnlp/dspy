@@ -113,8 +113,7 @@ class DatabricksRM(dspy.Retrieve):
             databricks_client_secret (str): Databricks service principal secret. If not specified,
                 the endpoint is resolved from the current environment (DATABRICKS_CLIENT_SECRET).
             columns (Optional[list[str]]): Extra column names to include in response,
-                in addition to the document id and text columns specified by
-                ``docs_id_column_name`` and ``text_column_name``.
+                in addition to the configured document id, text, and optional URI columns.
             filters_json (Optional[str]): A JSON string specifying additional query filters.
                 Example filters: ``{"id <": 5}`` selects records that have an ``id`` column value
                 less than 5, and ``{"id >=": 5, "id <": 10}`` selects records that have an ``id``
@@ -151,7 +150,10 @@ class DatabricksRM(dspy.Retrieve):
                 " databricks_client_secret parameters, or set the DATABRICKS_CLIENT_ID and DATABRICKS_CLIENT_SECRET"
             )
         self.databricks_index_name = databricks_index_name
-        self.columns = list({docs_id_column_name, text_column_name, *(columns or [])})
+        requested_columns = {docs_id_column_name, text_column_name, *(columns or [])}
+        if docs_uri_column_name:
+            requested_columns.add(docs_uri_column_name)
+        self.columns = list(requested_columns)
         self.filters_json = filters_json
         self.k = k
         self.docs_id_column_name = docs_id_column_name
