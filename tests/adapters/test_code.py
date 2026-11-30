@@ -212,3 +212,32 @@ def test_code_preserves_inline_javascript_block_comments(prefix):
     body = f"{prefix}/* comment\n```\n*/\nconst after = 1;"
 
     assert dspy.Code["javascript"](code=f"```javascript\n{body}\n```").code == body
+
+
+@pytest.mark.parametrize("language", ["jsx", "tsx"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "const view = <span>/*</span>;",
+        "const view = <div><span>/*</span></div>;",
+        "const view = <>/*</>;",
+        'const view = <span title="/*">text</span>;',
+        "const view = <span>{ready ? <i>/*</i> : null}</span>;",
+        "const view = <span child={<i>/*</i>}>/*</span>;",
+        "const view = <span>{/* comment\n```\n*/ value}</span>;",
+        "const view = <span>text\n```\nafter</span>;",
+        'const view = <span title="text\n```\nafter">/*</span>;',
+    ],
+)
+def test_code_does_not_treat_jsx_text_as_comments(language, body):
+    source = f"```{language}\n{body}\n```\n\nSecond block:\n```{language}\n/* comment */\nconst after = 1;\n```"
+
+    assert dspy.Code[language](code=source).code == body
+
+
+@pytest.mark.parametrize("language", ["javascript", "js", "typescript", "ts", "jsx", "tsx"])
+def test_code_keeps_regex_after_for_await(language):
+    body = "async function run(items) { for await (const item of items) /[/*]/.test(item); }"
+    source = f"```{language}\n{body}\n```\n\nSecond block:\n```{language}\n/* comment */\nconst after = 1;\n```"
+
+    assert dspy.Code[language](code=source).code == body

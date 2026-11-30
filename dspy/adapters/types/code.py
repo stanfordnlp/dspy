@@ -115,10 +115,10 @@ def _filter_code(code: str, language: str = "python") -> str:
         block_language = (label[0] if label else language).lower()
         is_python = block_language in {"python", "python3", "py"}
         literal_spans = []
-        comment_spans = []
+        protected_spans = []
         # Quotes inside JavaScript regexes are not Python string delimiters.
         if block_language in {"javascript", "js", "jsx", "typescript", "ts", "tsx"}:
-            comment_spans = _javascript_comment_spans(content)
+            protected_spans = _javascript_protected_spans(content, jsx=block_language in {"jsx", "tsx"})
         else:
             try:
                 # Spaces preserve token positions without making the fences invalid Python tokens.
@@ -130,7 +130,7 @@ def _filter_code(code: str, language: str = "python") -> str:
                 pass
         for fence in re.finditer("```", content):
             offset = fence.start()
-            if any(start <= offset < end for start, end in comment_spans):
+            if any(start <= offset < end for start, end in protected_spans):
                 continue
             line_start = content.rfind("\n", 0, offset) + 1
             position = (content.count("\n", 0, offset) + 1, offset - line_start)
@@ -161,8 +161,8 @@ def _filter_code(code: str, language: str = "python") -> str:
     return code
 
 
-def _javascript_comment_spans(code: str) -> list[tuple[int, int]]:
-    """Locate block comments while skipping quoted text and regex literals."""
+def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int, int]]:
+    """Locate block comments and JSX text, skipping quoted text and regex literals."""
     tokens = re.compile(
         r"(?P<comment>/\*.*?(?:\*/|\Z))|(?P<line>//[^\r\n]*)"
         r'|(?P<literal>"(?:\\[\s\S]|[^"\\\r\n])*"|\'(?:\\[\s\S]|[^\'\\\r\n])*\'|`(?:\\[\s\S]|[^`\\])*`)'
@@ -170,12 +170,67 @@ def _javascript_comment_spans(code: str) -> list[tuple[int, int]]:
         r"|(?P<word>[\w$]+)|(?P<other>\S)",
         re.DOTALL,
     )
+    jsx_open = re.compile(r"<(?:[A-Za-z_$][\w$:.-]*(?=[\s/>])|(?=>))")
+    jsx_close = re.compile(r"</(?:[A-Za-z_$][\w$:.-]*)?\s*>")
     spans = []
     offset = 0
     expression_start = True
     previous_word = ""
     control_parentheses = []
-    while match := tokens.search(code, offset):
+    # JSX text and embedded JavaScript expressions have separate delimiter rules.
+    contexts: list[tuple[str, int]] = [("js", 0)]
+    while offset < len(code):
+        context, depth = contexts[-1]
+        if context == "tag":
+            start = offset
+            if code[offset] in {"'", '"'}:
+                end = code.find(code[offset], offset + 1)
+                offset = end + 1 if end != -1 else len(code)
+            elif code[offset] == "{":
+                offset += 1
+                contexts.append(("js", 1))
+                expression_start = True
+                previous_word = ""
+            elif code.startswith("/>", offset):
+                offset += 2
+                contexts.pop()
+                expression_start = False
+            elif code[offset] == ">":
+                offset += 1
+                contexts[-1] = ("jsx", 0)
+            else:
+                offset += 1
+            spans.append((start, offset))
+            continue
+        if context == "jsx":
+            marker = re.search(r"[<{]", code[offset:])
+            end = offset + marker.start() if marker else len(code)
+            spans.append((offset, end))
+            if marker is None:
+                break
+            offset = end
+            opening_tag = jsx_open.match(code, offset)
+            closing_tag = jsx_close.match(code, offset)
+            if opening_tag:
+                spans.append(opening_tag.span())
+                offset = opening_tag.end()
+                contexts.append(("tag", 0))
+            elif closing_tag:
+                spans.append(closing_tag.span())
+                offset = closing_tag.end()
+                contexts.pop()
+                expression_start = False
+            elif code[offset] == "{":
+                offset += 1
+                contexts.append(("js", 1))
+                expression_start = True
+                previous_word = ""
+            else:
+                offset += 1
+            continue
+        match = tokens.search(code, offset)
+        if match is None:
+            break
         offset = match.end()
         kind = match.lastgroup
         value = match.group()
@@ -203,9 +258,26 @@ def _javascript_comment_spans(code: str) -> list[tuple[int, int]]:
                 "else",
                 "do",
             }
-            previous_word = value
+            previous_word = "for" if value == "await" and previous_word == "for" else value
             continue
         elif kind == "other":
+            if jsx and value == "<" and expression_start:
+                tag = jsx_open.match(code, match.start())
+                if tag:
+                    spans.append(tag.span())
+                    offset = tag.end()
+                    contexts.append(("tag", 0))
+                    expression_start = False
+                    previous_word = ""
+                    continue
+            if depth and value in {"{", "}"}:
+                depth += 1 if value == "{" else -1
+                contexts[-1] = ("js", depth)
+                if depth == 0:
+                    contexts.pop()
+                    expression_start = False
+                    previous_word = ""
+                    continue
             if value == "(":
                 control_parentheses.append(previous_word in {"if", "while", "for", "with", "switch", "catch"})
                 expression_start = True
