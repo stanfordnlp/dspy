@@ -8,16 +8,20 @@ in memory.  No name translation (no "arguments" vs "input" split).
 
 from __future__ import annotations
 
+from pathlib import PurePath, PureWindowsPath
 from typing import Any
 
+from .adaptation import adaptation_from_dict, adaptation_to_dict
 from .models import (
     InferenceModelInfo,
     InferencePricing,
+    PricingTier,
     ModelInfo,
     ModelOrigin,
 )
 from .types import (
     AudioDelta,
+    DataPart,
     AudioFormat,
     AudioPart,
     BatchEntry,
@@ -190,7 +194,7 @@ def part_to_dict(part: Part) -> dict[str, Any]:
         if part.file_id is not None:
             d["file_id"] = part.file_id
         if part.path is not None:
-            d["path"] = str(part.path)
+            d["path"] = _wire_path(part.path)
         if hasattr(part, "detail") and part.detail is not None:
             d["detail"] = part.detail
 
@@ -206,6 +210,17 @@ def part_to_dict(part: Part) -> dict[str, Any]:
         d["content"] = [part_to_dict(p) for p in part.content] if part.content else []
         if part.is_error:
             d["is_error"] = part.is_error
+
+    elif isinstance(part, DataPart):
+        d["value"] = part.value  # opaque, always emitted (null is a value)
+        if part.probabilities is not None:
+            # canonical data, not an opaque payload: floats stay JSON floats
+            d["probabilities"] = {
+                name: {key: float(prob) for key, prob in dist.items()}
+                for name, dist in part.probabilities.items()
+            }
+        if part.method is not None:
+            d["method"] = part.method
 
     continuation = _continuation_to_json(part.continuation)
     if continuation is not None:
@@ -231,6 +246,12 @@ def part_from_dict(d: dict[str, Any]) -> Part:
 
     if t == "citation":
         return CitationPart(text=d.get("text"), url=d.get("url"), title=d.get("title"), continuation=continuation)
+
+    if t == "data":
+        if "value" not in d:
+            raise ValueError("data part requires 'value' (null is a value; absence is not)")
+        return DataPart(value=d["value"], probabilities=d.get("probabilities"), method=d.get("method"),
+                        continuation=continuation)
 
     if t in ("image", "audio", "video", "document", "binary"):
         cls = PART_TYPES[t]
@@ -469,6 +490,7 @@ def cached_prefix_to_dict(c: CachedPrefix) -> dict[str, Any]:
     return _clean_mapping({
         "prefix": request_to_dict(c.prefix),
         "resource": cache_info_to_dict(c.resource) if c.resource is not None else None,
+        "provider": c.provider,
     })
 
 
@@ -476,6 +498,7 @@ def cached_prefix_from_dict(d: dict[str, Any]) -> CachedPrefix:
     return CachedPrefix(
         prefix=request_from_dict(d["prefix"]),
         resource=cache_info_from_dict(d["resource"]) if isinstance(d.get("resource"), dict) else None,
+        provider=d.get("provider"),
     )
 
 
@@ -490,10 +513,14 @@ def config_to_dict(c: Config) -> dict[str, Any]:
         "tool_choice": tool_choice_to_dict(c.tool_choice) if c.tool_choice else None,
         "reasoning": reasoning_to_dict(c.reasoning) if c.reasoning else None,
         "cache": cache_config_to_dict(c.cache) if c.cache else None,
+        "seed": c.seed,  # 0 is data (a seed), not emptiness — emitted
+        "frequency_penalty": c.frequency_penalty,  # 0.0 is data (explicitly none) — emitted
+        "presence_penalty": c.presence_penalty,
         "service_tier": c.service_tier,
         "user_id": c.user_id,
         "store": c.store,  # False is data (opt-out), not emptiness — emitted
         "logprobs": c.logprobs,  # 0 is data (chosen-only), not emptiness — emitted
+        "probabilities": c.probabilities,
         "extensions": c.extensions,
     })
 
@@ -526,10 +553,14 @@ def config_from_dict(d: dict[str, Any]) -> Config:
         tool_choice=tool_choice_from_dict(tool_choice) if tool_choice is not None else None,
         reasoning=reasoning_from_dict(reasoning) if reasoning is not None else None,
         cache=cache_config_from_dict(cache) if cache is not None else None,
+        seed=d.get("seed"),
+        frequency_penalty=d.get("frequency_penalty"),
+        presence_penalty=d.get("presence_penalty"),
         service_tier=d.get("service_tier"),
         user_id=d.get("user_id"),
         store=d.get("store"),
         logprobs=d.get("logprobs"),
+        probabilities=d.get("probabilities"),
         extensions=d.get("extensions"),
     )
 
@@ -591,6 +622,7 @@ def error_detail_to_dict(e: ErrorDetail) -> dict[str, Any]:
         "code": e.code,
         "message": e.message,
         "provider_code": e.provider_code,
+        "http_response": e.http_response,
     })
 
 
@@ -599,6 +631,7 @@ def error_detail_from_dict(d: dict[str, Any]) -> ErrorDetail:
         code=d["code"],
         message=d.get("message", ""),
         provider_code=d.get("provider_code"),
+        http_response=d.get("http_response", {}),
     )
 
 
@@ -614,6 +647,8 @@ def delta_to_dict(d: Delta) -> dict[str, Any]:
         out["text"] = d.text
         if d.logprobs:
             out["logprobs"] = _logprobs_to_json(d.logprobs)
+        if not d.logprobs_complete:
+            out["logprobs_complete"] = False
     elif isinstance(d, ThinkingDelta):
         out["text"] = d.text
     elif isinstance(d, AudioDelta):
@@ -654,6 +689,7 @@ def delta_from_dict(d: dict[str, Any]) -> Delta:
             text=d.get("text", ""),
             part_index=part_index,
             logprobs=_logprobs_from_json(d.get("logprobs")) or (),
+            logprobs_complete=d.get("logprobs_complete", True),
         )
     if t == "thinking":
         return ThinkingDelta(text=d.get("text", ""), part_index=part_index)
@@ -730,7 +766,10 @@ def usage_from_dict(d: dict[str, Any]) -> Usage:
 
 def stream_event_to_dict(e: StreamEvent) -> dict[str, Any]:
     if isinstance(e, StreamStartEvent):
-        return _clean_mapping({"type": e.type, "id": e.id, "model": e.model})
+        return _clean_mapping({
+            "type": e.type, "id": e.id, "model": e.model,
+            "adaptations": [adaptation_to_dict(a) for a in e.adaptations] or None,
+        })
     if isinstance(e, StreamDeltaEvent):
         return {"type": e.type, "delta": delta_to_dict(e.delta)}
     if isinstance(e, StreamEndEvent):
@@ -748,7 +787,10 @@ def stream_event_to_dict(e: StreamEvent) -> dict[str, Any]:
 def stream_event_from_dict(d: dict[str, Any]) -> StreamEvent:
     t = d["type"]
     if t == "start":
-        return StreamStartEvent(id=d.get("id"), model=d.get("model"))
+        return StreamStartEvent(
+            id=d.get("id"), model=d.get("model"),
+            adaptations=tuple(adaptation_from_dict(a) for a in d.get("adaptations") or ()),
+        )
     if t == "delta":
         return StreamDeltaEvent(delta=delta_from_dict(d["delta"]))
     if t == "end":
@@ -803,6 +845,8 @@ def response_to_dict(r: Response, *, include_provider_data: bool = False) -> dic
         "finish_reason": r.finish_reason,
         "usage": usage_to_dict(r.usage),
         "logprobs": _logprobs_to_json(r.logprobs),
+        "logprobs_complete": None if r.logprobs_complete else False,
+        "adaptations": [adaptation_to_dict(a) for a in r.adaptations] or None,
     }
     if include_provider_data and r.provider_data is not None:
         out["provider_data"] = r.provider_data
@@ -817,7 +861,9 @@ def response_from_dict(d: dict[str, Any]) -> Response:
         finish_reason=d["finish_reason"],
         usage=usage_from_dict(d["usage"]) if isinstance(d.get("usage"), dict) else Usage(),
         logprobs=_logprobs_from_json(d.get("logprobs")),
+        logprobs_complete=d.get("logprobs_complete", True),
         provider_data=d.get("provider_data"),
+        adaptations=tuple(adaptation_from_dict(a) for a in d.get("adaptations") or ()),
     )
 
 
@@ -881,6 +927,18 @@ def batch_entry_from_dict(d: dict[str, Any]) -> BatchEntry:
 
 # ─── Files ─────────────────────────────────────────────────────────
 
+def _wire_path(path: PurePath | str) -> str:
+    """A local path on the wire: ``/`` as the separator on every OS (INV-009,
+    clarified 2026-09-24), so the same request serializes identically on
+    Windows, where ``str(Path("/data/x"))`` is ``\\data\\x``; Windows reads
+    ``/`` back (``C:/Users/...``). Only a Windows path's ``\\`` is replaced: on
+    POSIX a backslash is an ordinary character in a name. (Not
+    ``as_posix()``: Python 3.10 turns ``\\data\\x`` into ``\\/data/x``.)"""
+    p = PurePath(path) if isinstance(path, str) else path
+    text = str(p)
+    return text.replace("\\", "/") if isinstance(p, PureWindowsPath) else text
+
+
 def file_upload_request_to_dict(r: FileUploadRequest) -> dict[str, Any]:
     """Bytes travel as base64 (the media-part precedent); a path-backed
     request serializes its path as a plain string, exactly like
@@ -893,7 +951,7 @@ def file_upload_request_to_dict(r: FileUploadRequest) -> dict[str, Any]:
         "bytes_data": base64.b64encode(r.bytes_data).decode("ascii") if r.bytes_data is not None else None,
         "media_type": r.media_type,
         "extensions": r.extensions,
-        "path": str(r.path) if r.path is not None else None,
+        "path": _wire_path(r.path) if r.path is not None else None,
     })
 
 
@@ -1082,6 +1140,30 @@ def video_job_from_dict(d: dict[str, Any]) -> VideoJobInfo:
 
 # ─── ModelInfo ───────────────────────────────────────────────────────
 
+def _pricing_tier_to_dict(t: PricingTier) -> dict[str, Any]:
+    return _clean_mapping({
+        "above_input_tokens": t.above_input_tokens,
+        "input_per_million": t.input_per_million,
+        "output_per_million": t.output_per_million,
+        "cache_read_per_million": t.cache_read_per_million,
+        "cache_write_per_million": t.cache_write_per_million,
+    })
+
+
+def _pricing_tier_from_dict(d: Any) -> PricingTier:
+    if not isinstance(d, dict):
+        raise TypeError("a pricing tier is a JSON object")
+    if "above_input_tokens" not in d:
+        raise ValueError("a pricing tier requires above_input_tokens")
+    return PricingTier(
+        above_input_tokens=d["above_input_tokens"],
+        input_per_million=d.get("input_per_million"),
+        output_per_million=d.get("output_per_million"),
+        cache_read_per_million=d.get("cache_read_per_million"),
+        cache_write_per_million=d.get("cache_write_per_million"),
+    )
+
+
 def _inference_pricing_to_dict(p: InferencePricing) -> dict[str, Any]:
     return _clean_mapping({
         "input_per_million": p.input_per_million,
@@ -1090,10 +1172,14 @@ def _inference_pricing_to_dict(p: InferencePricing) -> dict[str, Any]:
         "cache_write_per_million": p.cache_write_per_million,
         "currency": p.currency,
         "dimensions": p.dimensions,
+        "tiers": [_pricing_tier_to_dict(t) for t in p.tiers],
     })
 
 
 def _inference_pricing_from_dict(d: dict[str, Any]) -> InferencePricing:
+    tiers = d.get("tiers") or []
+    if not isinstance(tiers, list):
+        raise TypeError("pricing tiers is a JSON array")
     return InferencePricing(
         input_per_million=d.get("input_per_million"),
         output_per_million=d.get("output_per_million"),
@@ -1101,7 +1187,20 @@ def _inference_pricing_from_dict(d: dict[str, Any]) -> InferencePricing:
         cache_write_per_million=d.get("cache_write_per_million"),
         currency=d.get("currency", "USD"),
         dimensions=d.get("dimensions"),
+        tiers=tuple(_pricing_tier_from_dict(t) for t in tiers),
     )
+
+
+def inference_pricing_to_dict(p: InferencePricing) -> dict[str, Any]:
+    """Canonical JSON for InferencePricing (spec/types.md)."""
+    return _inference_pricing_to_dict(p)
+
+
+def inference_pricing_from_dict(d: dict[str, Any]) -> InferencePricing:
+    """InferencePricing from its canonical JSON; raises on an invalid value."""
+    if not isinstance(d, dict):
+        raise TypeError("InferencePricing is a JSON object")
+    return _inference_pricing_from_dict(d)
 
 
 def _inference_model_info_to_dict(i: InferenceModelInfo) -> dict[str, Any]:

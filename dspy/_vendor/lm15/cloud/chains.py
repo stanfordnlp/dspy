@@ -14,9 +14,18 @@ Two entry points:
   its configuration is present.  The first offline-usable rung is
   ``selected``; an ``unprobed`` rung that precedes it may still win at
   request time, and the report says so.
-- ``credential_provider(policy, ctx)`` — the AUTH-2 provider callable:
-  resolves once, caches until the AUTH-3 skew window, re-resolves after.
-  Cache key = provider id + the identity-selecting settings.
+- ``credential_provider(policy, ctx, named=None)`` — the AUTH-2 provider
+  callable: resolves once, caches until the AUTH-3 skew window,
+  re-resolves after.  Cache key = provider id + the identity-selecting
+  settings.  Its ``source`` is the ``CredentialSource`` of the rung that
+  won (AUTH-1 provenance, amended 2026-09-19): every auth error names it.
+
+Named credentials (AUTH-1, amended 2026-09-19): ``named`` is one of
+``platform`` / ``workload`` / ``environment`` / ``cli``.  It selects the
+rungs that mean that one thing on this cloud (``NAMED_RUNGS``) and the
+chain is not walked: a named credential that is absent is a
+``NotConfiguredError`` naming what was probed, never a fall-through to
+another identity.
 
 Rungs that are declared but not implemented raise ``NotConfiguredError``
 naming the gap and the fix; they never fall through silently
@@ -32,6 +41,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import subprocess
 import threading
 import urllib.parse
@@ -40,16 +50,16 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional, Tuple
 from xml.etree import ElementTree
 
 from ..credentials import ApiKey, AwsCredentials, BearerToken, CredentialValue, parse_rfc3339
-from ..errors import AuthError, NotConfiguredError
-from ..features import RUNG_KINDS, AccessPolicy
+from ..errors import _GUIDANCE_MARKER, AuthError, NotConfiguredError
+from ..features import NAMED_CREDENTIALS, RUNG_KINDS, AccessPolicy
 from . import rs256, sigv4
 
-__all__ = ["ChainContext", "Rung", "Step", "chain_for", "explain", "credential_provider",
-           "token_exchange_build", "token_exchange_parse", "RUNG_KINDS"]
+__all__ = ["ChainContext", "Rung", "Step", "CredentialSource", "chain_for", "named_rungs", "explain",
+           "credential_provider", "token_exchange_build", "token_exchange_parse", "RUNG_KINDS", "NAMED_RUNGS"]
 
 
 _SKEW = timedelta(seconds=300)  # AUTH-3
@@ -85,7 +95,10 @@ def _default_http(method: str, url: str, headers: Mapping[str, str], body: bytes
 
 def _default_run(argv: list[str], timeout: float, *, env: Mapping[str, str] | None = None) -> str:
     try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+        # A cloud CLI's output: the token is ASCII JSON; any other text may be in
+        # the console code page on Windows, so decode leniently, never crash.
+        out = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=timeout, check=False, env=env)
     except (OSError, subprocess.SubprocessError):
         raise AuthError("credential command failed") from None
     if out.returncode != 0:
@@ -178,6 +191,33 @@ class Step:
     state: str  # selected | shadowed | absent | unprobed
 
 
+@dataclass(frozen=True, slots=True)
+class CredentialSource:
+    """Where a resolved credential came from (AUTH-1 provenance).  Never
+    the value: the rung's fixture kind, its human label, the name that
+    selected it (``platform`` …) when one did, and the expiry if known."""
+
+    rung: str
+    label: str
+    named: str | None = None
+    expires_at: datetime | None = None
+
+    def describe(self, now: datetime | None = None) -> str:
+        text = self.label
+        if self.named:
+            text += f' (named credential "{self.named}")'
+        if self.expires_at is not None:
+            current = now if now is not None else datetime.now(timezone.utc)
+            left = int((self.expires_at - current).total_seconds())
+            if left <= 0:
+                text += ", expired"
+            elif left < 3600:
+                text += f", expires in {max(left // 60, 1)} min"
+            else:
+                text += f", expires in {left // 3600} h {(left % 3600) // 60} min"
+        return text
+
+
 # ─── Helpers ─────────────────────────────────────────────────────────
 
 
@@ -200,12 +240,39 @@ def _form(pairs: list[tuple[str, str]]) -> bytes:
     return urllib.parse.urlencode(pairs).encode("ascii")
 
 
-def _exchange(ctx: ChainContext, method: str, url: str, headers: Mapping[str, str], body: bytes | None, what: str) -> dict:
+# AUTH-21 (clarified 2026-09-24): a failed auth-endpoint exchange carries
+# the HTTP status and, only when the reply's ``error`` (or ``error.code`` /
+# ``error.type``) is one of these fixed words, that word — nothing else from
+# the reply.  An error description can reflect the request (a refresh token,
+# a signed assertion); a fixed word cannot.
+_OAUTH_ERROR_WORDS = frozenset({
+    "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+    "invalid_scope", "access_denied", "server_error", "temporarily_unavailable", "authorization_pending",
+    "slow_down", "expired_token",
+})
+
+
+def _oauth_error_word(data: Mapping[str, Any]) -> str | None:
+    err = data.get("error")
+    candidates = [err.get("code"), err.get("type")] if isinstance(err, dict) else [err]
+    for value in candidates:
+        if isinstance(value, str) and value in _OAUTH_ERROR_WORDS:
+            return value
+    return None
+
+
+def _exchange(ctx: ChainContext, method: str, url: str, headers: Mapping[str, str], body: bytes | None, what: str,
+              hint: str | None = None) -> dict:
+    """One token-endpoint round trip.  A refusal carries the status and a
+    fixed-vocabulary OAuth error word (AUTH-21), and, when the caller knows
+    it, the one action that fixes it (``hint``) instead of the API-key
+    guidance: the action is what the user needs, and it holds no secret."""
     assert ctx.http is not None
     status, _, raw = ctx.http(method, url, headers, body, 30.0)
     data = _json_body(raw)
     if not 200 <= status < 300:
-        raise AuthError(f"{what}: HTTP {status}")
+        word = _oauth_error_word(data)
+        raise AuthError(f"{what}: HTTP {status}" + (f" ({word})" if word else ""), credential_hint=hint, provider_code=word)
     return data
 
 
@@ -960,12 +1027,15 @@ def _gcp_from_info(ctx: ChainContext, info: Mapping[str, Any], where: str) -> Be
                 raise NotConfiguredError(f"{where}: authorized_user file lacks {k}")
         pairs = [("grant_type", "refresh_token"), ("client_id", str(info["client_id"])), ("client_secret", str(info["client_secret"])),
                  ("refresh_token", str(info["refresh_token"]))]
-        data = _exchange(ctx, "POST", str(info.get("token_uri") or _GCP_TOKEN_URL), {"content-type": "application/x-www-form-urlencoded"}, _form(pairs), "Google OAuth refresh")
+        data = _exchange(ctx, "POST", str(info.get("token_uri") or _GCP_TOKEN_URL), {"content-type": "application/x-www-form-urlencoded"}, _form(pairs),
+                         f"Google OAuth refresh ({where})", _gcp_user_login_hint(where))
         return _bearer_from_oauth(data, now, "Google OAuth")
     if kind == "service_account":
         token_uri, assertion = gcp_service_account_assertion(ctx, info)
         data = _exchange(ctx, "POST", token_uri, {"content-type": "application/x-www-form-urlencoded"},
-                         _form([("grant_type", _JWT_BEARER), ("assertion", assertion)]), "Google service account")
+                         _form([("grant_type", _JWT_BEARER), ("assertion", assertion)]), f"Google service account key ({where})",
+                         f"the key in {where} may have been deleted or disabled, or this machine's clock is off; "
+                         "create a new key (Cloud console: IAM & Admin > Service accounts > Keys) or use another identity")
         return _bearer_from_oauth(data, now, "Google service account")
     if kind == "external_account":
         return _gcp_external_account(ctx, info, where)
@@ -974,14 +1044,19 @@ def _gcp_from_info(ctx: ChainContext, info: Mapping[str, Any], where: str) -> Be
         if not isinstance(source, dict):
             raise NotConfiguredError(f"{where}: impersonated_service_account lacks source_credentials")
         base = _gcp_from_info(ctx, source, f"{where}.source_credentials")
-        return _gcp_impersonate(ctx, base, str(info["service_account_impersonation_url"]), info.get("delegates") or [])
+        return _gcp_impersonate(ctx, base, str(info["service_account_impersonation_url"]), info.get("delegates") or [], where)
     raise NotConfiguredError(f"{where}: credential type {kind!r} is not supported by lm15 "
                              "(external_account_authorized_user and gdch_service_account are stated gaps)")
 
 
-def _gcp_impersonate(ctx: ChainContext, source: BearerToken, url: str, delegates: list) -> BearerToken:
+def _gcp_impersonate(ctx: ChainContext, source: BearerToken, url: str, delegates: list, where: str) -> BearerToken:
     body = json.dumps({"delegates": list(delegates), "scope": [_GCP_SCOPE], "lifetime": "3600s"}).encode()
-    data = _exchange(ctx, "POST", url, {"content-type": "application/json", "authorization": f"Bearer {source.value}"}, body, "generateAccessToken")
+    data = _exchange(ctx, "POST", url, {"content-type": "application/json", "authorization": f"Bearer {source.value}"}, body,
+                     f"service account impersonation ({where}; generateAccessToken)",
+                     f"the service account named in {where} must exist, and the source identity needs "
+                     "roles/iam.serviceAccountTokenCreator on it "
+                     "(roles/iam.workloadIdentityUser for a workload identity pool), and the IAM Credentials API "
+                     "(iamcredentials.googleapis.com) enabled; a new grant can take several minutes to apply")
     token = data.get("accessToken")
     if not token:
         raise AuthError("generateAccessToken: no accessToken")
@@ -1032,10 +1107,13 @@ def _gcp_external_account(ctx: ChainContext, info: Mapping[str, Any], where: str
         "subjectToken": subject,
         "subjectTokenType": str(info["subject_token_type"]),
     }).encode()
-    data = _exchange(ctx, "POST", str(info.get("token_url") or _GCP_STS_URL), {"content-type": "application/json"}, body, "Google STS exchange")
+    data = _exchange(ctx, "POST", str(info.get("token_url") or _GCP_STS_URL), {"content-type": "application/json"}, body,
+                     f"Google STS exchange ({where})",
+                     "the workload identity pool refused the external token: check the provider's issuer, allowed "
+                     "audience and attribute condition, and that the subject token is fresh")
     token = _bearer_from_oauth(data, ctx.now(), "Google STS")
     if info.get("service_account_impersonation_url"):
-        return _gcp_impersonate(ctx, token, str(info["service_account_impersonation_url"]), [])
+        return _gcp_impersonate(ctx, token, str(info["service_account_impersonation_url"]), [], where)
     return token
 
 
@@ -1052,10 +1130,23 @@ def _gcp_metadata_acquire(ctx: ChainContext) -> BearerToken | None:
     return _bearer_from_oauth(_json_body(raw), ctx.now(), "GCE metadata")
 
 
+def _gcp_user_login_hint(where: str) -> str:
+    return (f"the saved Google login in {where} has expired or was revoked; run "
+            "`gcloud auth application-default login` (Google ends these sessions on its own schedule)")
+
+
 def _gcloud_acquire(ctx: ChainContext) -> BearerToken | None:
     if ctx.run is None or ctx.on_path("gcloud") is None:
         return None
-    token = ctx.run(["gcloud", "auth", "print-access-token"], 30.0).strip()
+    try:
+        token = ctx.run(["gcloud", "auth", "print-access-token"], 30.0).strip()
+    except AuthError as exc:
+        # gcloud's own words stay unread (AUTH-5: a command's stderr is not
+        # shown); the user runs the same command to see them.
+        raise AuthError("`gcloud auth print-access-token` failed: " + str(exc).split(_GUIDANCE_MARKER, 1)[0],
+                        credential_hint="run `gcloud auth print-access-token` yourself to see gcloud's reason; usually "
+                                        "`gcloud auth login` fixes it (or `gcloud auth application-default login`, "
+                                        "which lm15 reads first)") from None
     return BearerToken(token) if token else None
 
 
@@ -1114,26 +1205,100 @@ def _gcp_chain(policy: AccessPolicy) -> list[Rung]:
 # ─── Settings from the cloud profile (AUTH-10 fallbacks after env) ────
 
 
-def profile_settings(policy: AccessPolicy, ctx: ChainContext) -> Callable[[str], str | None]:
-    """The setting values the cloud's own config files carry: AWS
-    ``region`` from the active profile (`~/.aws/config`, then
-    `~/.aws/credentials`); GCP ``project`` from the ADC file's
-    ``quota_project_id`` / ``project_id``.  Nothing for Azure."""
+# Where a setting came from, beyond the caller and the setting's own env
+# variables (AUTH-10, amended 2026-09-26): the ``from`` vocabulary the
+# doctor prints and the harness pins.  ``(None, "metadata")`` means the
+# metadata server would be asked, and this context is offline (the doctor):
+# unprobed, not absent.
+SettingSource = Tuple[Optional[str], str]
 
-    def lookup(name: str) -> str | None:
+_GCLOUD_CONFIG_NAME = re.compile(r"[a-z][-a-z0-9]*")  # gcloud's own rule (named_configs.py:37); also keeps the name inside the directory
+
+
+def _gcloud_config_dir(ctx: ChainContext) -> str:
+    return (ctx.env.get("CLOUDSDK_CONFIG") or "~/.config/gcloud").rstrip("/")
+
+
+def gcloud_config_project(ctx: ChainContext) -> SettingSource | None:
+    """The project ``gcloud config get project`` prints, read from the files
+    gcloud reads (google-auth runs that command; lm15 reads the same files so
+    the doctor can say it offline): ``CLOUDSDK_CORE_PROJECT``, then
+    ``[core] project`` in ``$CLOUDSDK_CONFIG/configurations/config_<name>``,
+    ``<name>`` from ``CLOUDSDK_ACTIVE_CONFIG_NAME``, else the ``active_config``
+    file, else ``default`` (gcp-gcloud-named-configs-py.md, config.py:776-785,
+    named_configs.py:494-575; gcp-gcloud-configurations.md:397, :433-436).
+    Not read, stated: the installation-wide properties file and the
+    ``--configuration`` flag (neither exists outside a gcloud command)."""
+    value = (ctx.env.get("CLOUDSDK_CORE_PROJECT") or "").strip()
+    if value:
+        return value, "env:CLOUDSDK_CORE_PROJECT"
+    base = _gcloud_config_dir(ctx)
+    name = (ctx.env.get("CLOUDSDK_ACTIVE_CONFIG_NAME") or "").strip() or (ctx.read(f"{base}/active_config") or "").strip() or "default"
+    if not _GCLOUD_CONFIG_NAME.fullmatch(name):
+        return None
+    raw = ctx.read(f"{base}/configurations/config_{name}")
+    if not raw:
+        return None
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(raw)
+    except configparser.Error:
+        return None
+    value = (parser.get("core", "project", fallback="") or "").strip()
+    return (value, "gcloud-config") if value else None
+
+
+def _gcp_metadata_project(ctx: ChainContext) -> SettingSource | None:
+    """``project/project-id`` from the metadata server: the project a
+    Cloud Run service, GKE pod or VM runs in (gcp-google-auth-default-py.md
+    :391-420, compute-engine-py.md:395-409).  Offline, unprobed."""
+    if (ctx.env.get("NO_GCE_CHECK") or "").lower() in ("1", "true"):
+        return None
+    if ctx.http is None:
+        return None, "metadata"
+    host = ctx.env.get("GCE_METADATA_HOST") or ctx.env.get("GCE_METADATA_ROOT") or "metadata.google.internal"
+    try:
+        status, _, raw = ctx.http("GET", f"http://{host}/computeMetadata/v1/project/project-id", {"Metadata-Flavor": "Google"}, None, 1.0)
+    except Exception:  # noqa: BLE001 - not on Google Cloud: absent
+        return None
+    value = raw.decode("utf-8", "replace").strip() if status == 200 else ""
+    return (value, "metadata") if value and not any(c.isspace() or c in "/?#" for c in value) else None
+
+
+def profile_settings(policy: AccessPolicy, ctx: ChainContext) -> Callable[[str], SettingSource | None]:
+    """The setting values the cloud's own configuration carries, after the
+    caller and the setting's env variables (AUTH-10), as ``(value, from)``.
+
+    AWS ``region``: the active profile (`~/.aws/config`, then
+    `~/.aws/credentials`).  Google ``project`` (amended 2026-09-26, the
+    order google-auth and gcloud give it): the ``GOOGLE_APPLICATION_CREDENTIALS``
+    file's ``project_id`` (then its ``quota_project_id``); gcloud's active
+    configuration (``CLOUDSDK_CORE_PROJECT``, then the config file); the
+    ADC file's ``quota_project_id`` / ``project_id``; the metadata server.
+    Nothing for Azure."""
+
+    def lookup(name: str) -> SettingSource | None:
         if policy.credential_policy == "aws-chain" and name == "region":
             creds, conf, profile = _aws_config(ctx)
             value = _aws_profile_section(conf, profile).get("region")
             if not value and creds.has_section(profile):
                 value = creds[profile].get("region")
-            return value or None
+            return (value, "aws-profile") if value else None
         if policy.credential_policy == "gcp-chain" and name == "project":
-            for path in (ctx.env.get("GOOGLE_APPLICATION_CREDENTIALS"), _adc_file_path(ctx)):
-                if path:
-                    info = _gcp_credential_file(ctx, path) or {}
-                    value = info.get("quota_project_id") or info.get("project_id")
-                    if value:
-                        return str(value)
+            path = ctx.env.get("GOOGLE_APPLICATION_CREDENTIALS")
+            if path:
+                info = _gcp_credential_file(ctx, path) or {}
+                value = info.get("project_id") or info.get("quota_project_id")
+                if value:
+                    return str(value), "adc-env"
+            found = gcloud_config_project(ctx)
+            if found:
+                return found
+            info = _gcp_credential_file(ctx, _adc_file_path(ctx)) or {}
+            value = info.get("quota_project_id") or info.get("project_id")
+            if value:
+                return str(value), "adc-file"
+            return _gcp_metadata_project(ctx)
         return None
 
     return lookup
@@ -1141,7 +1306,96 @@ def profile_settings(policy: AccessPolicy, ctx: ChainContext) -> Callable[[str],
 
 # ─── Chains ──────────────────────────────────────────────────────────
 
+# What to do when a whole chain answers nothing: the one command that
+# creates a credential the chain reads, then the deployed alternatives.
+_NOTHING_FOUND_HINTS = {
+    "gcp-chain": "on a laptop: `gcloud auth application-default login`; elsewhere: set "
+                 "GOOGLE_APPLICATION_CREDENTIALS to a service-account or workload-identity file, run on Google Cloud "
+                 "with an attached service account, or pass api_keys={\"<provider>\": <token or callable>}",
+    "azure-chain": "on a laptop: `az login`; elsewhere: a managed identity, AZURE_TENANT_ID + AZURE_CLIENT_ID with a "
+                   "secret or certificate, or api_keys={\"<provider>\": <token provider>}",
+    "aws-chain": "on a laptop: `aws sso login` or `aws configure`; elsewhere: the instance or container role, "
+                 "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, or api_keys={\"<provider>\": <credentials callable>}",
+}
+
+# How a cloud door's wire refusal (HTTP 401/403 from the model endpoint,
+# after a credential was obtained) is fixed: the identity lacks a role, a
+# new grant has not applied yet, the token expired, or the key is not a
+# Vertex key.  Replaces the generic API-key guidance.  ``sent`` is what
+# the adapter knows it sent: "key", "token", or None (a callable).
+def wire_auth_hint(policy: AccessPolicy, status: int | None, sent: str | None) -> str | None:
+    if policy.credential_policy != "gcp-chain":
+        return None
+    if status == 403:
+        return ("give the identity named above the Vertex AI User role (roles/aiplatform.user) on the project and "
+                "enable the Vertex AI API (aiplatform.googleapis.com); a new project or a new grant can take a few "
+                "minutes to apply. To use another identity: `gcloud auth application-default login`, or "
+                "GOOGLE_APPLICATION_CREDENTIALS=<file>")
+    if status != 401:
+        return None
+    if sent == "key":
+        return ("Google refused this API key: use a Vertex AI key (Cloud console > APIs & Services > Credentials, "
+                "restricted to the Vertex AI API or bound to a service account); Claude on Vertex takes no keys. "
+                "If the value is an access token that does not start with `ya29.`, pass BearerToken(value)")
+    return ("Google refused this access token: it expired (they last an hour; pass a callable, or let lm15's "
+            "chain refresh it) or it is not an OAuth token. Sign in again with "
+            "`gcloud auth application-default login`")
+
 _CHAINS = {"aws-chain": _aws_chain, "azure-chain": _azure_chain, "gcp-chain": _gcp_chain}
+
+# AUTH-1 named credentials (amended 2026-09-19): the rungs each name
+# covers on each cloud.  One word, the same on every cloud; the doctor and
+# every auth error print the concrete mechanism, never just the word.
+# ``platform`` on AWS covers two rungs (the container endpoint, then IMDS):
+# both are the machine's own identity, boto3 tries them in this order, and
+# the doctor says which answered.  ``workload`` and ``environment`` on GCP
+# are the same file rung told apart by the file's ``type``
+# (``external_account`` vs ``service_account``); the wrong type is refused
+# by name, never read as the other.
+NAMED_RUNGS: dict[str, dict[str, tuple[str, ...]]] = {
+    "aws-chain": {
+        "platform": ("container", "imds"),
+        "workload": ("web-identity",),
+        "environment": ("env:AWS_ACCESS_KEY_ID",),
+        "cli": ("assume-role", "sso", "shared-credentials-file", "login", "credential_process", "config-file"),
+    },
+    "azure-chain": {
+        "platform": ("managed-identity",),
+        "workload": ("workload-identity",),
+        "environment": ("environment",),
+        "cli": ("az", "pwsh", "azd"),
+    },
+    "gcp-chain": {
+        "platform": ("metadata",),
+        "workload": ("adc-env",),
+        "environment": ("adc-env",),
+        "cli": ("adc-file", "gcloud"),
+    },
+}
+
+_GCP_NAMED_TYPES = {"workload": ("external_account",), "environment": ("service_account", "impersonated_service_account")}
+
+# What each name means on each cloud, for the doctor and for errors.
+NAMED_MEANING: dict[str, dict[str, str]] = {
+    "aws-chain": {
+        "platform": "the ECS/EKS container endpoint, else the EC2 instance role (IMDSv2)",
+        "workload": "web identity (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN) via STS",
+        "environment": "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY",
+        "cli": "the active `aws` profile (assume-role, SSO, shared files, `aws login`, credential_process)",
+    },
+    "azure-chain": {
+        "platform": "Azure managed identity",
+        "workload": "Entra workload identity (AZURE_FEDERATED_TOKEN_FILE)",
+        "environment": "an Entra service principal from AZURE_TENANT_ID / AZURE_CLIENT_ID + secret or certificate",
+        "cli": "`az`, Azure PowerShell or `azd` sign-in",
+    },
+    "gcp-chain": {
+        "platform": "the attached service account (GCE metadata server)",
+        "workload": "workload identity federation (GOOGLE_APPLICATION_CREDENTIALS, type external_account)",
+        "environment": "a service-account file (GOOGLE_APPLICATION_CREDENTIALS, type service_account)",
+        "cli": "`gcloud auth application-default login` (the ADC file) or `gcloud auth print-access-token`",
+    },
+}
 
 
 def chain_for(policy: AccessPolicy) -> list[Rung]:
@@ -1151,8 +1405,62 @@ def chain_for(policy: AccessPolicy) -> list[Rung]:
     return builder(policy)
 
 
-def explain(policy: AccessPolicy, ctx: ChainContext, *, explicit: bool) -> tuple[list[Step], bool]:
-    """The AUTH-7 walk.  ``explicit`` = an api_keys entry exists (rung 0)."""
+def _gcp_typed(rung: Rung, name: str) -> Rung:
+    """The GOOGLE_APPLICATION_CREDENTIALS rung narrowed to the file types the
+    name means; another type is refused naming the name it belongs to."""
+    allowed = _GCP_NAMED_TYPES[name]
+    other = "environment" if name == "workload" else "workload"
+
+    def kind_of(ctx: ChainContext) -> tuple[str | None, str | None]:
+        path = ctx.env.get("GOOGLE_APPLICATION_CREDENTIALS")
+        if not path:
+            return None, None
+        info = _gcp_credential_file(ctx, path)
+        return path, (str(info.get("type")) if info else None)
+
+    def probe(ctx: ChainContext):
+        path, kind = kind_of(ctx)
+        if path and kind and kind not in allowed:
+            return ("absent", f"{path} holds {kind} credentials; that is the named credential \"{other}\", not \"{name}\"")
+        return rung.probe(ctx)
+
+    def acquire(ctx: ChainContext):
+        path, kind = kind_of(ctx)
+        if path and kind and kind not in allowed:
+            raise NotConfiguredError(
+                f"{path} holds {kind} credentials; that is the named credential \"{other}\", not \"{name}\"",
+                credential_hint=f'credentials={{"<provider>": "{other}"}}',
+            )
+        return rung.acquire(ctx)
+
+    return Rung(rung.name, rung.kind, rung.source, rung.needs, probe, acquire)
+
+
+def named_rungs(policy: AccessPolicy, name: str) -> list[Rung]:
+    """The rungs a named credential covers on this door, in chain order."""
+    if name not in NAMED_CREDENTIALS:
+        from ..errors import named_credential_refusal
+
+        raise named_credential_refusal(policy.provider, name, cloud_door=True)
+    wanted = NAMED_RUNGS[policy.credential_policy][name]
+    rungs = [rung for rung in chain_for(policy) if rung.name in wanted]
+    if policy.credential_policy == "gcp-chain" and name in _GCP_NAMED_TYPES:
+        rungs = [_gcp_typed(rung, name) for rung in rungs]
+    return rungs
+
+
+def named_meaning(policy: AccessPolicy, name: str) -> str:
+    return NAMED_MEANING[policy.credential_policy][name]
+
+
+def _walk(policy: AccessPolicy, named: str | None) -> list[Rung]:
+    return named_rungs(policy, named) if named else chain_for(policy)
+
+
+def explain(policy: AccessPolicy, ctx: ChainContext, *, explicit: bool, named: str | None = None) -> tuple[list[Step], bool]:
+    """The AUTH-7 walk.  ``explicit`` = an api_keys entry exists (rung 0).
+    With ``named``, only the rungs the name covers are walked (the rest
+    are not steps at all: a named credential never falls through)."""
     steps: list[Step] = []
     selected = False
     if explicit:
@@ -1160,7 +1468,7 @@ def explain(policy: AccessPolicy, ctx: ChainContext, *, explicit: bool) -> tuple
         selected = True
     else:
         steps.append(Step("api_keys", "explicit api_keys entry", "not provided", "absent"))
-    for rung in chain_for(policy):
+    for rung in _walk(policy, named):
         try:
             verdict, detail = rung.probe(ctx)
         except NotConfiguredError as exc:
@@ -1179,13 +1487,31 @@ def explain(policy: AccessPolicy, ctx: ChainContext, *, explicit: bool) -> tuple
     return steps, selected or any(s.state == "unprobed" for s in steps)
 
 
-def resolve(policy: AccessPolicy, ctx: ChainContext) -> CredentialValue:
-    """Walk the chain online; the first rung that yields wins.  A rung that
-    is configured and fails raises. Azure developer commands are the
-    AUTH-1 exception: try all three before reporting their failure.
-    Deployed Azure credentials and AWS/GCP failures never fall through."""
+def _source_of(rung: Rung, value: CredentialValue, named: str | None) -> CredentialSource:
+    return CredentialSource(rung=rung.name, label=rung.source, named=named, expires_at=getattr(value, "expires_at", None))
+
+
+def _probed_summary(policy: AccessPolicy, ctx: ChainContext, rungs: list[Rung]) -> str:
+    parts = []
+    for rung in rungs:
+        try:
+            _, detail = rung.probe(ctx)
+        except NotConfiguredError as exc:
+            detail = str(exc).splitlines()[0]
+        parts.append(f"{rung.source}: {detail}")
+    return "; ".join(parts)
+
+
+def resolve(policy: AccessPolicy, ctx: ChainContext, *, named: str | None = None) -> tuple[CredentialValue, CredentialSource]:
+    """Walk the chain online; the first rung that yields wins, and the
+    result names the rung (AUTH-1 provenance).  A rung that is configured
+    and fails raises.  Azure developer commands are the AUTH-1 exception:
+    try all three before reporting their failure.  Deployed Azure
+    credentials and AWS/GCP failures never fall through.  With ``named``,
+    only that name's rungs run and nothing else is tried."""
     developer_failed = False
-    for rung in chain_for(policy):
+    rungs = _walk(policy, named)
+    for rung in rungs:
         try:
             got = rung.acquire(ctx)
         except AuthError:
@@ -1194,34 +1520,61 @@ def resolve(policy: AccessPolicy, ctx: ChainContext) -> CredentialValue:
                 continue
             raise
         if got is not None:
-            return got
+            return got, _source_of(rung, got, named)
     if developer_failed:
         raise AuthError("Azure developer credentials failed; sign in with az, Azure PowerShell, or azd",
                         provider=policy.provider)
+    if named:
+        raise NotConfiguredError(
+            f'{policy.provider}: named credential "{named}" \u2014 {named_meaning(policy, named)} \u2014 answered nothing '
+            f"({_probed_summary(policy, ctx, rungs)}). This door was told to use that identity only; it will not try "
+            f"the rest of the {policy.credential_policy} chain.",
+            provider=policy.provider,
+            credential_hint=f'credentials={{"{policy.provider}": "<platform|workload|environment|cli>"}} names one identity; '
+                            f"omit it to walk the {policy.credential_policy} chain",
+        )
     raise NotConfiguredError(
         f"{policy.provider}: no credential found in the {policy.credential_policy} chain"
-        + (f"; set {policy.env_keys[0]} or configure the cloud SDK" if policy.env_keys else "; configure the cloud SDK"),
+        f" ({_probed_summary(policy, ctx, rungs)})",
         provider=policy.provider,
         env_keys=policy.env_keys,
+        credential_hint=_nothing_found_hint(policy),
     )
+
+
+def _nothing_found_hint(policy: AccessPolicy) -> str | None:
+    hint = _NOTHING_FOUND_HINTS.get(policy.credential_policy)
+    if hint and policy.env_keys:
+        hint = f"set {policy.env_keys[0]}, or {hint}"
+    return hint.replace("<provider>", policy.provider) if hint else None
 
 
 class _CachingProvider:
     """AUTH-2/AUTH-3: resolve once, hand out until the skew window, then
-    re-resolve.  In memory only; never written to a foreign file."""
+    re-resolve.  In memory only; never written to a foreign file.
+    ``source`` is where the last resolution came from (AUTH-1 provenance);
+    ``None`` until the first request."""
 
-    def __init__(self, policy: AccessPolicy, ctx: ChainContext) -> None:
+    def __init__(self, policy: AccessPolicy, ctx: ChainContext, named: str | None = None) -> None:
         self._policy = policy
         self._ctx = ctx
+        self._named = named
         self._lock = threading.Lock()
         self._value: CredentialValue | None = None
+        self.source: CredentialSource | None = None
+
+    @property
+    def named(self) -> str | None:
+        return self._named
 
     def __call__(self) -> CredentialValue:
         with self._lock:
             if self._value is None or self._value.is_expired(self._ctx.now()):
-                value = resolve(self._policy, self._ctx)
+                value, source = resolve(self._policy, self._ctx, named=self._named)
+                self.source = source
                 if value.is_expired(self._ctx.now()):
-                    raise AuthError("cloud credential is expired; renew the configured credential source",
+                    raise AuthError("cloud credential is expired; renew the configured credential source"
+                                    f" (credential came from: {source.describe(self._ctx.now())})",
                                     provider=self._policy.provider)
                 # CLI output without an expiry cannot safely be cached forever.
                 self._value = value if isinstance(value, (ApiKey, AwsCredentials)) or value.expires_at is not None else None
@@ -1241,8 +1594,10 @@ def cache_key(policy: AccessPolicy, ctx: ChainContext) -> str:
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
 
-def credential_provider(policy: AccessPolicy, ctx: ChainContext) -> Callable[[], CredentialValue]:
-    return _CachingProvider(policy, ctx)
+def credential_provider(policy: AccessPolicy, ctx: ChainContext, named: str | None = None) -> Callable[[], CredentialValue]:
+    if named is not None:
+        named_rungs(policy, named)  # an unknown name fails at construction, not on the first request
+    return _CachingProvider(policy, ctx, named)
 
 
 # ─── Harness ops (PROTOCOL.md token_exchange_build / token_exchange_parse) ──

@@ -17,9 +17,12 @@ from __future__ import annotations
 import dataclasses
 
 from dataclasses import dataclass, field, fields
-from typing import Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, get_args
 
 from .types import JsonObject
+
+if TYPE_CHECKING:  # the generated __init__ signatures
+    from collections.abc import Mapping, Sequence
 
 
 # ─── Shared helpers ──────────────────────────────────────────────────
@@ -191,6 +194,7 @@ OPENAI_RESPONSES_PRESETS: dict[str, OpenAIResponsesCompat] = {
         cache_control="none",
         tool_result_media="reject",  # MAP-10: no receipt on this door — reject until one exists
     ),
+    "lmstudio": None,  # type: ignore[dict-item]  # filled below: ollama's policy object
     "vllm": OpenAIResponsesCompat(
         developer_role="system",
         max_output_tokens_field="max_tokens",
@@ -278,8 +282,19 @@ OPENAI_RESPONSES_PRESETS: dict[str, OpenAIResponsesCompat] = {
 
 # Default base URLs for the Responses presets that name a server (the
 # registry's access policies point here so each URL has one copy).
+OPENAI_RESPONSES_PRESETS["lmstudio"] = OPENAI_RESPONSES_PRESETS["ollama"]
+
+# A server's OpenAI root is one address whichever OpenAI-shaped path is
+# used; the local engines' roots are the chat table's.  A preset that names
+# a server absent here (qwen, deepseek, zai: no documented Responses root)
+# is REFUSED at construction without an explicit base_url — never sent to
+# the OpenAI cloud (preset_base_url below, 2026-09-11).
 OPENAI_RESPONSES_PRESET_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
+    "ollama": "http://localhost:11434/v1",
+    "lmstudio": "http://localhost:1234/v1",
+    "vllm": "http://localhost:8000/v1",
+    "sglang": "http://localhost:30000/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     # dev.meta.ai overview.md: one base URL for every Meta Model API surface.
     "meta": "https://api.meta.ai/v1",
@@ -323,7 +338,7 @@ class ResolvedOpenAIResponsesCompat:
 _CHAT_OVERRIDABLE: frozenset[str] = frozenset({
     "instruction_role", "max_tokens_field", "stream_usage", "thinking_format", "thinking_replay",
     "assistant_reasoning_content", "strict_tools", "cache_control", "user_field",
-    "forced_tool_choice", "json_schema", "reasoning_efforts", "tool_result_media",
+    "forced_tool_choice", "json_schema", "reasoning_efforts", "tool_result_media", "reasoning_off", "reasoning_usage",
 })
 
 OpenAIChatInstructionRole = Literal["auto", "developer", "system"]
@@ -374,11 +389,26 @@ OpenAIChatUserField = Literal["auto", "user", "user_id", "safety_identifier"]
 # ignores the rest silently (live 2026-09-03: mode=required answered text,
 # mode=none called the tool) — a silent widen is worse than an error (MAP-8).
 OpenAIChatForcedToolChoice = Literal["auto", "send", "reject"]
+# What an explicit reasoning-off becomes.  "send" puts the dial's off word
+# on the wire (MAP-5).  "lowest" is for a model that cannot stop reasoning
+# on a server that ACCEPTS the off word and reasons anyway — a paid no-op
+# with nothing on the response to say so (Together gpt-oss: reasoning hidden,
+# ~60 reasoning tokens billed; DeepInfra gpt-oss: run as low; Together
+# GLM-5.3: ignored — live 2026-09-26).  "lowest" sends the lowest level
+# instead (the first of reasoning_efforts, else "low") and records the
+# substitution (MAP-13 decision 2026-09-14 §4.2, xAI's rule).  A server that
+# refuses the off word loudly needs nothing here.
+OpenAIChatReasoningOff = Literal["auto", "send", "lowest"]
 # Whether the server honours response_format.type=json_schema.  "reject"
 # raises before the wire.  DeepSeek answers 400 (loud, nothing to do); Z.AI
 # answers 200 with free-form, fenced JSON that ignores the schema (live
 # 2026-09-03) — silent, so the adapter must refuse.
 OpenAIChatJsonSchema = Literal["auto", "send", "reject"]
+# MAP-14 §4: can the server score named tokens (``logprob_token_ids`` on
+# the completions endpoint) so lm15 can deliver a distribution over
+# declared keys?  Receipted on vLLM 0.29.0 (honoured) and 0.25.1 (200,
+# silently absent) 2026-09-17; the response-side check catches the latter.
+OpenAIChatTokenScoring = Literal["auto", "none", "logprob_token_ids"]
 # The server's native reasoning-effort levels, when the server does NOT
 # refuse the others.  MAP-7 rule 2: a word with no native level raises
 # client-side rather than downgrading silently.  Most servers answer 400 to
@@ -387,6 +417,15 @@ OpenAIChatJsonSchema = Literal["auto", "send", "reject"]
 # 2026-09-03), so the preset lists the three.  `off` is never in the list:
 # the off switch is thinking_format's business.
 OpenAIChatReasoningEfforts = tuple[str, ...]
+# MAP-19: how the server counts reasoning in its usage.  "in_completion":
+# `completion_tokens` already includes `completion_tokens_details.
+# reasoning_tokens`, the dialect's own rule (OpenAI's schema; receipts with
+# total_tokens = prompt + completion and reasoning > 0 from DeepSeek,
+# Fireworks, Groq, Meta, Moonshot, Parasail, Together, Z.AI and Azure).
+# "separate": reasoning is counted beside the completion (xAI: total_tokens =
+# prompt + completion + reasoning on every recorded body), so canonical
+# output is their sum.  Usage only: nothing on the request changes.
+OpenAIChatReasoningUsage = Literal["auto", "in_completion", "separate"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,8 +451,11 @@ class OpenAIChatCompat:
     cache_control: OpenAICacheControl | None = None
     user_field: OpenAIChatUserField | None = None
     forced_tool_choice: OpenAIChatForcedToolChoice | None = None
+    reasoning_off: OpenAIChatReasoningOff | None = field(default=None, kw_only=True)
     json_schema: OpenAIChatJsonSchema | None = None
+    token_scoring: OpenAIChatTokenScoring | None = field(default=None, kw_only=True)
     reasoning_efforts: OpenAIChatReasoningEfforts | None = field(default=None, kw_only=True)
+    reasoning_usage: OpenAIChatReasoningUsage | None = field(default=None, kw_only=True)
     routing: JsonObject | None = None
     extensions: JsonObject | None = None
     # Per-model-family overrides on a door that forwards knobs to many
@@ -422,7 +464,38 @@ class OpenAIChatCompat:
     # json_schema, gpt-oss ignores both, Gemma ignores tool_choice).  Each
     # entry is (model-id prefix, {knob: value}); the first matching prefix
     # wins; the knobs are the fields above.  Resolved per request.
-    model_overrides: tuple[tuple[str, dict[str, str]], ...] = field(default=(), kw_only=True)
+    # A knob's value: a policy word, or a level list for reasoning_efforts.
+    model_overrides: tuple[tuple[str, dict[str, str | tuple[str, ...]]], ...] = field(default=(), kw_only=True)
+
+    # BEGIN generated by tools/gen_init_signatures.py: do not edit
+    if TYPE_CHECKING:
+        def __init__(
+            self,
+            instruction_role: OpenAIChatInstructionRole | None = ...,
+            max_tokens_field: OpenAIChatMaxTokensField | None = ...,
+            stream_usage: OpenAIChatStreamUsage | None = ...,
+            tool_result_name: OpenAIToolResultName | None = ...,
+            assistant_after_tool_result: OpenAIChatAssistantAfterToolResult | None = ...,
+            thinking_format: OpenAIChatThinkingFormat | None = ...,
+            thinking_replay: OpenAIChatThinkingReplay | None = ...,
+            assistant_reasoning_content: OpenAIChatAssistantReasoningContent | None = ...,
+            strict_tools: OpenAIStrictTools | None = ...,
+            builtin_tools: OpenAIChatBuiltinTools | None = ...,
+            cache_control: OpenAICacheControl | None = ...,
+            user_field: OpenAIChatUserField | None = ...,
+            forced_tool_choice: OpenAIChatForcedToolChoice | None = ...,
+            json_schema: OpenAIChatJsonSchema | None = ...,
+            routing: dict[str, Any] | None = ...,
+            extensions: dict[str, Any] | None = ...,
+            *,
+            tool_result_media: ToolResultMedia | None = ...,
+            reasoning_off: OpenAIChatReasoningOff | None = ...,
+            token_scoring: OpenAIChatTokenScoring | None = ...,
+            reasoning_efforts: OpenAIChatReasoningEfforts | None = ...,
+            reasoning_usage: OpenAIChatReasoningUsage | None = ...,
+            model_overrides: Sequence[tuple[str, Mapping[str, str | Sequence[str]]]] = ...,
+        ) -> None: ...
+    # END generated
 
     def __post_init__(self) -> None:
         overrides = []
@@ -456,8 +529,11 @@ class OpenAIChatCompat:
         _check_literal_or_none(self.tool_result_media, ToolResultMedia, "tool_result_media")
         _check_literal_or_none(self.cache_control, OpenAICacheControl, "cache_control")
         _check_literal_or_none(self.user_field, OpenAIChatUserField, "user_field")
+        _check_literal_or_none(self.token_scoring, OpenAIChatTokenScoring, "token_scoring")
         _check_literal_or_none(self.forced_tool_choice, OpenAIChatForcedToolChoice, "forced_tool_choice")
+        _check_literal_or_none(self.reasoning_off, OpenAIChatReasoningOff, "reasoning_off")
         _check_literal_or_none(self.json_schema, OpenAIChatJsonSchema, "json_schema")
+        _check_literal_or_none(self.reasoning_usage, OpenAIChatReasoningUsage, "reasoning_usage")
         if self.reasoning_efforts is not None:
             from .types import REASONING_EFFORTS
 
@@ -474,7 +550,10 @@ class OpenAIChatCompat:
         """This compat with the first matching ``model_overrides`` entry applied."""
         for prefix, knobs in self.model_overrides:
             if model.startswith(prefix):
-                return dataclasses.replace(self, model_overrides=(), **knobs)
+                # Each knob was checked against _CHAT_OVERRIDABLE and its own
+                # literal (or tuple) at construction.
+                changes: dict[str, Any] = dict(knobs)
+                return dataclasses.replace(self, model_overrides=(), **changes)
         return self
 
     @classmethod
@@ -496,6 +575,33 @@ def _preset_key(name: str) -> str:
     return _OPENAI_CHAT_PRESET_ALIASES.get(key, key)
 
 
+def preset_base_url(table: dict[str, str], name: str, *, dialect: str, default_preset: str) -> str:
+    """The address a preset name supplies for one dialect.
+
+    A name that names a server supplies that server's root.  The dialect's
+    own default (``default_preset``: ``openai`` / ``anthropic``) is the
+    only name that resolves to the cloud default.  Any other name with no
+    entry in ``table`` is refused with :class:`NotConfiguredError`: a
+    request meant for a named server must never be sent to the OpenAI
+    cloud with whatever key is around because a table lacked a row
+    (2026-09-11; before, ``compat="lmstudio"`` did exactly that).
+    """
+    key = _preset_key(name)
+    try:
+        return table[key]
+    except KeyError:
+        pass
+    if key == default_preset:
+        return table[default_preset]
+    from .errors import NotConfiguredError
+
+    raise NotConfiguredError(
+        f"compat {name!r} names a server whose {dialect} address lm15 does not "
+        f"know; pass base_url= (the server's OpenAI-compatible root, e.g. "
+        f"'http://localhost:PORT/v1')"
+    )
+
+
 # Spelling aliases → canonical preset key.  Every alias is permanent.  One
 # map serves all three dialect tables: a name means the same server in each.
 _OPENAI_CHAT_PRESET_ALIASES: dict[str, str] = {
@@ -504,8 +610,7 @@ _OPENAI_CHAT_PRESET_ALIASES: dict[str, str] = {
     "chat_completions": "openai",
     "responses": "openai",
     "openai_responses": "openai",
-    "lmstudio": "ollama",
-    "lm_studio": "ollama",
+    "lm_studio": "lmstudio",
     "dashscope_qwen": "qwen",
     "z_ai": "zai",
 }
@@ -528,8 +633,31 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         cache_control="openai",
         tool_result_media="reject",  # MAP-10: text-only tool row; gpt-5.4 received the USER image and not the tool image
     ),
-    # ollama / LM Studio: max_tokens, no reasoning dial on the wire.
+    # ollama: max_tokens; reasoning_effort (and `reasoning: {effort}`) on
+    # the wire, mapped to Ollama's `think` by openai/openai.go
+    # `thinkFromReasoningEffort` (lm15-contract/research/tool-result-content/
+    # sources/ollama.txt:536-560): none → think:false, minimal → low,
+    # low|medium|high|max verbatim, xhigh → max; an unknown word is a 400.
+    # Until 2026-09-14 this said thinking_format="none" with "no receipt";
+    # THEORY.md §3.17.  Source receipt; live receipt still owed.
     "ollama": OpenAIChatCompat(
+        instruction_role="system",
+        max_tokens_field="max_tokens",
+        stream_usage="include",
+        thinking_format="reasoning_effort",
+        reasoning_efforts=("minimal", "low", "medium", "high", "xhigh", "max"),
+        tool_result_name="omit",
+        strict_tools="omit",
+        cache_control="none",
+        tool_result_media="reject",  # MAP-10: openai.go builds image rows without ToolCallID; no receipt — reject until one exists
+    ),
+    # LM Studio: its own policy at http://localhost:1234/v1
+    # (OPENAI_CHAT_PRESET_BASE_URLS).  HYPOTHESIS, no receipt (THEORY.md
+    # §3.17): lmstudio.ai lists max_tokens and no reasoning dial, so
+    # thinking_format="none" — under MAP-13 a set dial is dropped and
+    # recorded, never refused on this unverified line.  Until 2026-09-11
+    # the name was an alias of "ollama".
+    "lmstudio": OpenAIChatCompat(
         instruction_role="system",
         max_tokens_field="max_tokens",
         stream_usage="include",
@@ -537,7 +665,7 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         tool_result_name="omit",
         strict_tools="omit",
         cache_control="none",
-        tool_result_media="reject",  # MAP-10: openai.go builds image rows without ToolCallID; no receipt — reject until one exists
+        tool_result_media="reject",
     ),
     # Groq: server-executed builtin tools (browser_search / code_interpreter,
     # live 2026-09-01); reasoning_effort dial; no cache_control field.
@@ -576,6 +704,9 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         strict_tools="omit",
         cache_control="none",
         tool_result_media="images",  # MAP-10: image tool results received (grok-4.20); documents 400 "use /v1/responses"
+        # MAP-19: total_tokens = prompt + completion + reasoning on all eight
+        # recorded xAI bodies (goldens/xai/*, e.g. structured_output 254 + 9 + 111 = 374).
+        reasoning_usage="separate",
     ),
     "vllm": OpenAIChatCompat(
         instruction_role="system",
@@ -586,6 +717,9 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         strict_tools="omit",
         cache_control="none",
         tool_result_media="reject",  # MAP-10: parser carries it; no server reachable in the pass — reject until a receipt
+        # MAP-14 §4, receipts/2026-09-17-judgments/vllm-0.29-lfm-trie.json (honoured)
+        # and vllm-0.25.1-qwen-trie-negative.json (silently absent; caught on parse).
+        token_scoring="logprob_token_ids",
     ),
     "sglang": OpenAIChatCompat(
         instruction_role="system",
@@ -749,6 +883,133 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         reasoning_efforts=("low", "high", "max"),
         tool_result_media="images",  # MAP-10: image tool results received (kimi-k2.6); a file part is 400
     ),
+    # ─── Open-model inference hosts (changes/2026-09-26-inference-hosts-live.md) ───
+    #
+    # DeepInfra, Together AI, Fireworks AI and Parasail each serve many
+    # vendors' open models behind one Chat Completions root.  One policy fits
+    # the four, measured live 2026-09-26 on gpt-oss, DeepSeek V4.1, GLM-5.3,
+    # Qwen3 and Llama 3.3 (lm15-contract/research/providers/<id>/README.md):
+    #
+    # - thinking_format="reasoning_effort": the one dial all four honour for
+    #   effort; "none" is the documented off (DeepInfra reasoning.md, Together
+    #   reasoning.md).  Fireworks rejects the `reasoning: {...}` object (400
+    #   "Extra inputs"), so the OpenRouter shape is wrong there.  Whether a
+    #   MODEL can stop reasoning is the model's business: Fireworks and
+    #   Parasail refuse "none" loudly where it cannot (gpt-oss, GLM-5.3);
+    #   DeepInfra and Together accept it and reason anyway on those models.
+    #   Stated in each dossier; not guessed from model names here.
+    # - thinking_replay="native": reasoning goes back as `reasoning_content`.
+    #   A code word planted in a replayed trace was recalled through that
+    #   field on every host that reads a replay at all; Fireworks rejects the
+    #   alternative `reasoning` field (400), so one field serves all four.
+    #   The dialect default ("as_text") would paste the trace into the
+    #   visible assistant text of the next request.
+    # - max_completion_tokens: honoured by all four (finish_reason "length"
+    #   at the cap); stream_options.include_usage honoured by all four.
+    # - cache_control="none": caching is automatic on all four; none takes the
+    #   OpenAI key/retention pair in the shape this dialect sends (DeepInfra's
+    #   retention is prompt_cache_options.ttl 5m|1h, a mapping not made yet),
+    #   so a key or a long retention is dropped WITH a record (MAP-13).
+    # - tool_result_media (MAP-10, live 2026-09-26, research/providers/
+    #   media_tool_results.py): Fireworks (GLM-5.3-Flash) and Parasail
+    #   (Qwen3-VL-8B) read an image inside a tool result -> "images"
+    #   (documents untested, so they raise).  DeepInfra answers 422 "Input
+    #   should be a valid string" on messages.2.tool.content -> "reject".
+    #   Together: open cell (the account hit its credit limit during the
+    #   pass; its serverless vision model is Kimi-K3) -> "reject" until a
+    #   receipt.
+    "deepinfra": OpenAIChatCompat(
+        instruction_role="system",
+        max_tokens_field="max_completion_tokens",
+        stream_usage="include",
+        thinking_format="reasoning_effort",
+        thinking_replay="native",
+        tool_result_name="omit",
+        strict_tools="omit",
+        cache_control="none",
+        tool_result_media="reject",
+        # Forced tool choice depends on the model here.  Survey of 24 models
+        # (research/providers/deepinfra/tool_choice_survey.py, live
+        # 2026-09-26: required twice, a named function, none, and an
+        # unprompted-call control): the 14 below honour all three forms;
+        # Llama 3.x, Qwen3-235B-2507, Qwen3-Coder, Qwen3-30B/14B, Mistral
+        # Small, Gemma 4 and gpt-oss ignore them (text, no call); Qwen3.8-
+        # Flash answers 500; MiniMax M2.7, GLM-4.7 and Seed 2.0 ignore
+        # `none`.  MAP-8: a silent cell raises, so the host default is reject
+        # (an untested model is refused, never silently ignored) and only the
+        # receipted models are let through.  Ratified 2026-09-26.  The ids are
+        # prefixes, so a suffixed variant of a listed model (-Turbo, -0731)
+        # inherits its entry.
+        forced_tool_choice="reject",
+        model_overrides=(
+            ("openai/gpt-oss", {"reasoning_off": "lowest"}),
+            *((model, {"forced_tool_choice": "send"}) for model in (
+                "deepseek-ai/DeepSeek-V3.2",
+                "deepseek-ai/DeepSeek-V4-Flash",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                "zai-org/GLM-5.3-Flash",
+                "moonshotai/Kimi-K2.6",
+                "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+                "Qwen/Qwen3.6-27B",
+                "Qwen/Qwen3-Next-80B-A3B-Instruct",
+                "nvidia/NVIDIA-Nemotron-3.5-Lightning",
+                "ibm-granite/granite-4.2-8b",
+                "XiaomiMiMo/MiMo-V2.6-Flash",
+                "tencent/Hy3",
+                "google/gemini-3.1-flash-lite",
+                "anthropic/claude-haiku-4-5",
+            )),
+        ),
+    ),
+    # Together, gpt-oss only (live 2026-09-26; Llama and DeepSeek behave):
+    # - a forced tool choice answers HTTP 500 "Internal server error" every
+    #   time.  A 500 is classed retryable, so a caller's retry loop would
+    #   spin on a request that cannot succeed: refuse it before the wire.
+    # - an effort word outside low|medium|high (xhigh, max, and even
+    #   "bogus") is accepted and run at the default, medium — fewer reasoning
+    #   tokens than `high` for a request that asked for `max`.  Declaring the
+    #   levels clamps to the nearest one with a record (MAP-13), as for
+    #   Moonshot's kimi-k3.  DeepSeek on Together refuses unknown words
+    #   loudly (400), and the other three hosts map xhigh/max to high or
+    #   refuse, so nothing is declared host-wide.
+    "together": OpenAIChatCompat(
+        instruction_role="system",
+        max_tokens_field="max_completion_tokens",
+        stream_usage="include",
+        thinking_format="reasoning_effort",
+        thinking_replay="native",
+        tool_result_name="omit",
+        strict_tools="omit",
+        cache_control="none",
+        tool_result_media="reject",
+        model_overrides=(
+            ("openai/gpt-oss", {"forced_tool_choice": "reject", "reasoning_efforts": ("low", "medium", "high"),
+                                "reasoning_off": "lowest"}),
+            ("zai-org/GLM-5.3", {"reasoning_off": "lowest"}),
+        ),
+    ),
+    "fireworks": OpenAIChatCompat(
+        instruction_role="system",
+        max_tokens_field="max_completion_tokens",
+        stream_usage="include",
+        thinking_format="reasoning_effort",
+        thinking_replay="native",
+        tool_result_name="omit",
+        strict_tools="omit",
+        cache_control="none",
+        tool_result_media="images",
+    ),
+    "parasail": OpenAIChatCompat(
+        instruction_role="system",
+        max_tokens_field="max_completion_tokens",
+        stream_usage="include",
+        thinking_format="reasoning_effort",
+        thinking_replay="native",
+        tool_result_name="omit",
+        strict_tools="omit",
+        cache_control="none",
+        tool_result_media="images",
+    ),
 }
 
 
@@ -756,9 +1017,12 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
 # Used by OpenAIChatLM when a compat preset is given by name and no
 # explicit base_url overrides it; the provider registry's access policies
 # point here so there is one copy of each URL.
+
 OPENAI_CHAT_PRESET_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
     "ollama": "http://localhost:11434/v1",
+    # lmstudio.ai docs (Local Server): "http://localhost:1234/v1".
+    "lmstudio": "http://localhost:1234/v1",
     "groq": "https://api.groq.com/openai/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "xai": "https://api.x.ai/v1",
@@ -775,6 +1039,14 @@ OPENAI_CHAT_PRESET_BASE_URLS: dict[str, str] = {
     # platform.kimi.ai api--overview.md: the OpenAI-compatible root (Chat
     # Completions and Responses); the Anthropic wire lives at /anthropic.
     "moonshotai": "https://api.moonshot.ai/v1",
+    # The open-model inference hosts, each its documented OpenAI-compatible root:
+    # docs.deepinfra.com chat--overview.md (the /v1/openai root, not /v1),
+    # docs.together.ai openai-compatibility.md, docs.fireworks.ai
+    # openai-compatibility.md, docs.parasail.io authentication.md.
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
+    "together": "https://api.together.ai/v1",
+    "fireworks": "https://api.fireworks.ai/inference/v1",
+    "parasail": "https://api.parasail.io/v1",
 }
 
 
@@ -807,8 +1079,11 @@ class ResolvedOpenAIChatCompat:
     cache_control: Literal["none", "openai", "openai_implicit", "anthropic"] = "openai"
     user_field: Literal["user", "user_id"] = "user"
     forced_tool_choice: Literal["send", "reject"] = "send"
+    reasoning_off: Literal["send", "lowest"] = field(default="send", kw_only=True)
     json_schema: Literal["send", "reject"] = "send"
+    token_scoring: Literal["none", "logprob_token_ids"] = field(default="none", kw_only=True)
     reasoning_efforts: tuple[str, ...] | None = field(default=None, kw_only=True)
+    reasoning_usage: Literal["in_completion", "separate"] = field(default="in_completion", kw_only=True)
     routing: JsonObject | None = None
     extensions: JsonObject | None = None
 
@@ -829,6 +1104,9 @@ _CHAT_AUTO_DEFAULTS: dict[str, str] = {
     "user_field": "user",
     "forced_tool_choice": "send",
     "json_schema": "send",
+    "token_scoring": "none",
+    "reasoning_off": "send",
+    "reasoning_usage": "in_completion",
 }
 
 
@@ -843,7 +1121,7 @@ def merge_openai_chat_compat(
     if override is None:
         return base
 
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     for f in fields(OpenAIChatCompat):
         value = getattr(override, f.name)
         if f.name == "extensions":
@@ -940,6 +1218,24 @@ class AnthropicCompat:
     reasoning_efforts: tuple[str, ...] | None = field(default=None, kw_only=True)
     model_prefixes: tuple[str, ...] | None = None
     extensions: JsonObject | None = None
+
+    # BEGIN generated by tools/gen_init_signatures.py: do not edit
+    if TYPE_CHECKING:
+        def __init__(
+            self,
+            thinking_format: AnthropicThinkingFormat | None = ...,
+            cache_control: AnthropicCacheControl | None = ...,
+            structured_output: AnthropicStructuredOutput | None = ...,
+            parallel_tool_calls: AnthropicParallelToolCalls | None = ...,
+            model_prefixes: Sequence[str] | None = ...,
+            extensions: dict[str, Any] | None = ...,
+            *,
+            thinking_replay: AnthropicThinkingReplay | None = ...,
+            sampling_params: AnthropicSamplingParams | None = ...,
+            tool_result_media: ToolResultMedia | None = ...,
+            reasoning_efforts: tuple[str, ...] | None = ...,
+        ) -> None: ...
+    # END generated
 
     def __post_init__(self) -> None:
         _check_literal_or_none(self.tool_result_media, ToolResultMedia, "tool_result_media")
@@ -1103,7 +1399,7 @@ def merge_openai_responses_compat(
     if override is None:
         return base
 
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     for f in fields(OpenAIResponsesCompat):
         value = getattr(override, f.name)
         if f.name == "extensions":

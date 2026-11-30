@@ -8,8 +8,10 @@ import os
 import re
 import urllib.parse
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Callable, ClassVar, Iterator, Mapping
 
+from ..adaptation import AdaptationPolicy, adapt, check_policy
 from ..errors import (
     AuthError,
     BillingError,
@@ -19,22 +21,29 @@ from ..errors import (
     ProviderError,
     RateLimitError,
     ServerError,
+    StreamAssemblyError,
     TimeoutError,
     UnsupportedFeatureError,
     UnsupportedModelError,
+    is_pinned_auth_failure,
+    is_pinned_model_not_found,
     canonical_error_code,
     map_http_error,
 )
 from ..access import OPENAI_API, auth_header
 from ..auth import extract_chatgpt_account_id
-from ..compat import OPENAI_RESPONSES_PRESET_BASE_URLS, OpenAIResponsesCompat, _preset_key
+from ..compat import OPENAI_RESPONSES_PRESET_BASE_URLS, OpenAIResponsesCompat, preset_base_url
 from ..features import ProviderManifest
+from ..judgments import note_unmeasurable_probabilities, replace_text_with_data, request_judgments
+from ._managed import operation, require_unmanaged_live
 from ..result import materialize_response
 from ..live import WebSocketLiveSession, require_websocket_sync_connect
 from ..profiles import ProviderProfile, ResolvedOpenAIResponsesCompat, resolve_openai_responses_compat
 from ..sse import SSEEvent
 from ..transports import TransportRequest
 from ..types import (
+    FinishReason,
+    JsonObject,
     continuation_data,
     VideoGenerationRequest,
     VideoJobInfo,
@@ -107,6 +116,8 @@ from .base import (
     resolve_credential_value,
 )
 from .common import (
+    usage_from_responses,
+    check_message_media,
     tool_result_error_text,
     tool_result_output_openai,
     iso_utc,
@@ -117,7 +128,9 @@ from .common import (
     parse_json_object,
     part_to_openai_input,
     path_id,
+    tool_description,
     unnamed_tool_call_error,
+    with_partial_usage,
     parts_to_text,
 )
 
@@ -197,15 +210,39 @@ def _cache_breakpoint_index(request: Request, cache_control: str) -> int | None:
         return None
     if cache_control != "openai":
         return None
-    return min(cache_cfg.prefix_until_index, len(request.messages) - 1)
+    asked = min(cache_cfg.prefix_until_index, len(request.messages) - 1)
+    # MAP-13: the wire carries the mark on a text block of a user/developer
+    # message only.  A mark asked for elsewhere walks back to the nearest
+    # eligible message ("cache up to here" — the nearest boundary before
+    # "here" is the obvious answer); with none, the mark is dropped and
+    # implicit caching still applies.
+    for index in range(asked, -1, -1):
+        msg = request.messages[index]
+        if msg.role in ("assistant", "tool") or not msg.parts or not isinstance(msg.parts[-1], TextPart):
+            continue
+        if index != asked:
+            adapt("config.cache.prefix_until_index", "substituted",
+                  f"message {asked} is a {request.messages[asked].role} message or does not end with "
+                  "text; the Responses wire marks text blocks of user/developer messages only, so the "
+                  "mark moved to the nearest eligible message before it",
+                  asked=asked, applied=index)
+        return index
+    adapt("config.cache.prefix_until_index", "dropped",
+          f"no user/developer message ending with text at or before message {asked}; the Responses "
+          "wire marks text blocks only (implicit caching still applies)",
+          asked=asked)
+    return None
 
 
-def _has_explicit_breakpoint(request: Request, cache_control: str) -> bool:
+def _has_explicit_breakpoint(request: Request, cache_control: str, *, breakpoint_index: int | None = None) -> bool:
     """True when this request places a prompt_cache_breakpoint (prefix="stable"
-    or prefix_until_index) — the cases where explicit mode belongs with it."""
+    or prefix_until_index) — the cases where explicit mode belongs with it.
+    ``breakpoint_index`` is the build's one computation of the index (it
+    records an adaptation when the mark moves; computing it twice recorded
+    it twice — greptile on dspy#10409)."""
     # prefix="stable" places its mark on the system prompt; with no system
     # there is no mark, and explicit mode with no mark would cache nothing.
-    return _cache_breakpoint_index(request, cache_control) is not None or (
+    return breakpoint_index is not None or (
         _cache_stable_prefix(request, cache_control) and bool(request.system)
     )
 
@@ -219,7 +256,7 @@ def _cache_stable_prefix(request: Request, cache_control: str) -> bool:
     )
 
 
-def _cache_common_payload(request: Request, payload: dict, cache_control: str, provider: str) -> None:
+def _cache_common_payload(request: Request, payload: dict, cache_control: str, provider: str, *, breakpoint_index: int | None = None) -> None:
     """Shared MAP-6 fields for both OpenAI dialects: off switch, key, retention.
 
     ``cache_control="openai_implicit"`` forwards the key and the retention
@@ -229,7 +266,30 @@ def _cache_common_payload(request: Request, payload: dict, cache_control: str, p
     swallows silently — Meta, live 2026-09-03).
     """
     cache_cfg = request.config.cache
-    if cache_cfg is None or cache_control not in ("openai", "openai_implicit"):
+    if cache_cfg is None:
+        return
+    if cache_control not in ("openai", "openai_implicit"):
+        # MAP-6 rule 7: a stored-cache resource on a provider without that
+        # tier RAISES. Dropping it would silently send the request without
+        # the prompt prefix the resource holds (MAP-13: refuse when a guess
+        # could hurt). Found 2026-09-24 by lm15-rs, which already refused.
+        if cache_cfg.resource is not None:
+            raise UnsupportedFeatureError(
+                f"{provider}: cache.resource is not supported — this provider has no stored-cache "
+                "tier; sending without it would drop the prompt prefix the resource holds",
+                provider=provider, feature="config.cache.resource",
+            )
+        # MAP-13: the key and the lifetime have no home on a server without
+        # OpenAI's cache fields; dropped and recorded (implicit caching, where
+        # the server has it, still applies).
+        if cache_cfg.key is not None:
+            adapt("config.cache.key", "dropped",
+                  "this server has no cache affinity field; implicit caching still applies",
+                  asked=cache_cfg.key, provider=provider)
+        if cache_cfg.retention == "long":
+            adapt("config.cache.retention", "dropped",
+                  "this server has no in-request cache lifetime knob; implicit caching still applies",
+                  asked="long", provider=provider)
         return
     if cache_control == "openai_implicit":
         if cache_cfg.mode != "off":
@@ -241,7 +301,7 @@ def _cache_common_payload(request: Request, payload: dict, cache_control: str, p
             raise UnsupportedFeatureError(
                 f"{provider}: cache.resource is not supported — this provider has no stored-cache "
                 "tier; it caches every prompt prefix automatically",
-                provider=provider,
+                provider=provider, feature="config.cache.resource",
             )
         return
     if cache_cfg.mode == "off":
@@ -260,7 +320,7 @@ def _cache_common_payload(request: Request, payload: dict, cache_control: str, p
         # prompt_cache_retention: "24h"; every pinned 5.6 body already
         # echoes 24h as its default. Sending it is honest and harmless.
         payload["prompt_cache_retention"] = "24h"
-    if openai_model_has_cache_options(request.model) and _has_explicit_breakpoint(request, cache_control):
+    if openai_model_has_cache_options(request.model) and _has_explicit_breakpoint(request, cache_control, breakpoint_index=breakpoint_index):
         # A placed breakpoint means "cache up to here". Without explicit
         # mode the 5.6 class also writes the volatile suffix at 1.25x on
         # every warm call (pinned: openai.prompt_cache_breakpoint wrote 18
@@ -271,7 +331,7 @@ def _cache_common_payload(request: Request, payload: dict, cache_control: str, p
         raise UnsupportedFeatureError(
             f"{provider}: cache.resource is not supported — this provider has no stored-cache "
             "tier; it caches by marks on blocks (prefix / prefix_until_index) and automatically",
-            provider=provider,
+            provider=provider, feature="config.cache.resource",
         )
 
 
@@ -307,7 +367,7 @@ def _response_format_to_openai_text(format_config: dict[str, Any]) -> dict[str, 
     return {"format": fmt}
 
 
-def _finish_from_status(data: dict[str, Any], *, has_tool_call: bool = False) -> str:
+def _finish_from_status(data: dict[str, Any], *, has_tool_call: bool = False) -> FinishReason:
     if has_tool_call:
         return "tool_call"
     status = str(data.get("status") or "").lower()
@@ -406,18 +466,168 @@ def _live_usage_from_response(response: dict[str, Any]) -> Usage | None:
     usage_data = response.get("usage") if isinstance(response, dict) else None
     if not isinstance(usage_data, dict):
         return None
-    u_in = usage_data.get("input_token_details") or usage_data.get("input_tokens_details") or {}
-    u_out = usage_data.get("output_token_details") or usage_data.get("output_tokens_details") or {}
-    return Usage(
-        input_tokens=usage_data.get("input_tokens"),
-        output_tokens=usage_data.get("output_tokens"),
-        total_tokens=usage_data.get("total_tokens"),
-        reasoning_tokens=u_out.get("reasoning_tokens"),
-        cache_read_tokens=u_in.get("cached_tokens"),
-        cache_write_tokens=u_in.get("cache_write_tokens"),
-        input_audio_tokens=u_in.get("audio_tokens"),
-        output_audio_tokens=u_out.get("audio_tokens"),
-    )
+    return usage_from_responses(usage_data)
+
+
+def _sse_payload(raw_event: SSEEvent) -> Any:
+    return json.loads(raw_event.data) if raw_event.data and raw_event.data != "[DONE]" else None
+
+
+class _FinalCopies:
+    """What one stream's fragments delivered, per part slot and channel (MAP-20).
+
+    A final copy is the provider restating a value it may also have sent
+    in fragments. ``remainder`` is what the fragments did not deliver: the
+    whole value when none came, the rest when they are its beginning,
+    nothing when they are all of it. Fragments that are not its beginning
+    contradict it and the stream is refused: lm15 does not choose.
+    """
+
+    __slots__ = ("_seen",)
+
+    def __init__(self) -> None:
+        self._seen: dict[tuple[int, str], str] = {}
+
+    def saw(self, index: int, channel: str, text: str) -> None:
+        if text:
+            key = (index, channel)
+            self._seen[key] = self._seen.get(key, "") + text
+
+    def remainder(self, index: int, channel: str, final: str, *, json_value: bool = False) -> str:
+        key = (index, channel)
+        got = self._seen.get(key, "")
+        if final.startswith(got):
+            self._seen[key] = final
+            return final[len(got):]
+        if json_value and _same_json(got, final):
+            # The same JSON value, members in the same order: the text
+            # differs (whitespace, escapes), the arguments do not.
+            return ""
+        raise StreamAssemblyError(
+            f"the streamed {channel} of part {index} is not the beginning of the provider's final copy "
+            f"of it ({len(got)} characters streamed, {len(final)} in the final copy); lm15 does not choose "
+            "between them (MAP-20)",
+            part_index=index,
+        )
+
+
+def _same_json(a: str, b: str) -> bool:
+    def number(text: str) -> tuple[str, Decimal]:
+        # JSON numbers can differ in spelling, but are never JSON booleans.
+        return ("number", Decimal(text))
+
+    def load(text: str) -> Any:
+        return json.loads(text, object_pairs_hook=lambda pairs: ("object", tuple(pairs)),
+                          parse_int=number, parse_float=number)
+
+    try:
+        return load(a) == load(b)
+    except ValueError:
+        return False
+
+
+def _arguments_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _message_final_text(item: JsonObject) -> str:
+    """The text a message item's fragments add up to: its output_text and
+    refusal contents in order (both stream as text into the item's slot)."""
+    out = []
+    contents = item.get("content")
+    for content in contents if isinstance(contents, list) else []:
+        if not isinstance(content, dict):
+            continue
+        if content.get("type") in ("output_text", "text"):
+            out.append(str(content.get("text") or ""))
+        elif content.get("type") == "refusal":
+            out.append(str(content.get("refusal") or content.get("text") or ""))
+    return "".join(out)
+
+
+class _ResponsesStreamReader:
+    """One OpenAI Responses stream (MAP-20).
+
+    ``response.output_item.done`` is each item's final copy. At it the
+    reader emits what the item's fragments did not deliver: a function
+    call's ``arguments`` (the Codex backend sends parallel calls' arguments
+    only there, receipts/2026-11-05-stream-final-copy), a message's text, a
+    reasoning item's summary. A reasoning summary's parts are joined with a
+    newline, as the complete path joins them (INV-051); the newline is
+    emitted before the first fragment of each later part.
+    """
+
+    __slots__ = ("_lm", "_request", "_copies", "_summary_part", "_named")
+
+    def __init__(self, lm: "OpenAILM", request: Request) -> None:
+        self._lm = lm
+        self._request = request
+        self._copies = _FinalCopies()
+        self._summary_part: dict[int, int] = {}
+        self._named: set[int] = set()
+
+    def feed(self, raw_event: SSEEvent) -> Iterator[StreamEvent]:
+        # The per-event mapping stays the dialect's own (and a subclass's
+        # override of it); the reader only adds what MAP-20 needs.
+        events = list(self._lm.parse_stream_events(self._request, raw_event))
+        payload = _sse_payload(raw_event)
+        if not isinstance(payload, dict):
+            return iter(events)
+        et = payload.get("type")
+        index = int(payload.get("output_index", 0) or 0)
+        if et == "response.reasoning_summary_text.delta":
+            part = int(payload.get("summary_index", 0) or 0)
+            at = self._summary_part.get(index, 0)
+            if part > at:
+                self._summary_part[index] = part
+                events = [_prefix_thinking(event, "\n" * (part - at)) for event in events]
+            for event in events:
+                if isinstance(event, StreamDeltaEvent) and isinstance(event.delta, ThinkingDelta):
+                    self._copies.saw(index, "summary", event.delta.text)
+        elif et in ("response.output_text.delta", "response.refusal.delta"):
+            self._copies.saw(index, "text", str(payload.get("delta") or ""))
+        elif et in ("response.output_item.added", "response.function_call_arguments.delta"):
+            for event in events:
+                if isinstance(event, StreamDeltaEvent) and isinstance(event.delta, ToolCallDelta):
+                    self._copies.saw(index, "arguments", event.delta.input)
+                    if event.delta.name:
+                        self._named.add(index)
+        elif et == "response.output_item.done" and isinstance(payload.get("item"), dict):
+            events = self._complete(index, payload["item"]) + events
+        return iter(events)
+
+    def _complete(self, index: int, item: JsonObject) -> list[StreamEvent]:
+        kind = item.get("type")
+        if kind == "function_call":
+            rest = self._copies.remainder(index, "arguments", _arguments_text(item.get("arguments")), json_value=True)
+            if not rest and index in self._named:
+                return []
+            name = str(item.get("name") or "") or None
+            if name:
+                self._named.add(index)
+            return [StreamDeltaEvent(delta=ToolCallDelta(
+                input=rest, part_index=index,
+                id=str(item.get("call_id") or item.get("id") or "") or None, name=name,
+            ))]
+        if kind == "message":
+            rest = self._copies.remainder(index, "text", _message_final_text(item))
+            return [StreamDeltaEvent(delta=TextDelta(text=rest, part_index=index))] if rest else []
+        summary = item.get("summary")
+        if kind == "reasoning" and isinstance(summary, list):
+            final = "\n".join(str(x.get("text") if isinstance(x, dict) else x) for x in summary)
+            rest = self._copies.remainder(index, "summary", final)
+            return [StreamDeltaEvent(delta=ThinkingDelta(text=rest, part_index=index))] if rest else []
+        return []
+
+
+def _prefix_thinking(event: StreamEvent, prefix: str) -> StreamEvent:
+    if isinstance(event, StreamDeltaEvent) and isinstance(event.delta, ThinkingDelta):
+        return StreamDeltaEvent(delta=ThinkingDelta(text=prefix + event.delta.text, part_index=event.delta.part_index))
+    return event
 
 
 @dataclass(slots=True)
@@ -449,20 +659,38 @@ class OpenAILM(BaseProviderLM):
     access: ProviderManifest | None = field(default=None, repr=False)
     credentials_path: "str | os.PathLike[str] | None" = field(default=None, repr=False)
     settings: "Mapping[str, str] | None" = field(default=None, kw_only=True)
+    # A named cloud identity ("platform", "workload", "environment", "cli";
+    # AUTH-1) on a cloud door, instead of api_key=.
+    credential: str | None = field(default=None, kw_only=True)
     clock: "Callable[[], datetime] | None" = field(default=None, repr=False, kw_only=True)
     account_id: str | None = None
 
+    # MAP-13 policy: "note" (adapt and record), "silent", or "refuse".
+    adaptations: AdaptationPolicy = field(default="note", kw_only=True)
     provider: str = field(default="openai", init=False)
     manifest: ClassVar[ProviderManifest] = OPENAI_API
     _compat_base: OpenAIResponsesCompat | None = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
-        self._bind_access(self.access, credentials_path=self.credentials_path, default_base_url=_DEFAULT_BASE_URL, settings=self.settings)
+        check_policy(self.adaptations)
+        if self.profile is not None:
+            import warnings
+
+            warnings.warn(
+                "OpenAILM(profile=...) is deprecated and will be removed in lm15 1.0.0: pass compat= "
+                "(and base_url=) instead; per-request policy goes in Config.extensions['openai_responses_compat']",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+        self._bind_access(self.access, credentials_path=self.credentials_path, default_base_url=_DEFAULT_BASE_URL, settings=self.settings,
+                          credential=self.credential)
         compat = self.compat if self.compat is not None else self._registry_compat()
         if isinstance(compat, str):
             self._compat_base = OpenAIResponsesCompat.preset(compat)
             if self.base_url == _DEFAULT_BASE_URL:
-                self.base_url = OPENAI_RESPONSES_PRESET_BASE_URLS.get(_preset_key(compat), _DEFAULT_BASE_URL)
+                self.base_url = preset_base_url(
+                    OPENAI_RESPONSES_PRESET_BASE_URLS, compat, dialect="Responses", default_preset="openai"
+                )
         elif isinstance(compat, OpenAIResponsesCompat):
             self._compat_base = compat
         elif compat is not None:
@@ -484,6 +712,9 @@ class OpenAILM(BaseProviderLM):
     _response_error_code_map: ClassVar[dict[str, type[ProviderError]]] = {
         "server_error": ServerError,
         "rate_limit_exceeded": RateLimitError,
+        # Azure documents these on Responses error frames even under HTTP 200.
+        "no_capacity": RateLimitError,
+        "too_many_requests": RateLimitError,
         "invalid_prompt": InvalidRequestError,
         "vector_store_timeout": TimeoutError,
         "invalid_image": InvalidRequestError,
@@ -533,6 +764,15 @@ class OpenAILM(BaseProviderLM):
         profile: ProviderProfile,
         transport: SyncTransport | None = None,
     ) -> "OpenAILM":
+        """DEPRECATED (1.0.0rc2; removed in 1.0.0): ``OpenAILM(api_key=..., compat=..., base_url=...)``."""
+        import warnings
+
+        warnings.warn(
+            "OpenAILM.from_profile is deprecated and will be removed in lm15 1.0.0: "
+            "use OpenAILM(api_key=..., compat=<preset or OpenAIResponsesCompat>, base_url=...)",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         endpoint = profile.endpoint("inference")
         base_url = endpoint.base_url if endpoint and endpoint.base_url else "https://api.openai.com/v1"
         return cls(
@@ -574,6 +814,8 @@ class OpenAILM(BaseProviderLM):
 
     def _error_detail(self, provider_code: str, message: str) -> ErrorDetail:
         cls = self._stream_error_code_map.get(provider_code, ProviderError)
+        if is_pinned_model_not_found(provider_code, message):  # MAP-15
+            cls = UnsupportedModelError
         return ErrorDetail(
             code=canonical_error_code(cls),
             message=message or provider_code or "provider error",
@@ -599,6 +841,8 @@ class OpenAILM(BaseProviderLM):
 
             provider_code = code or err_type or None
 
+            if is_pinned_auth_failure(provider_code, msg):  # MAP-18
+                return self._provider_error(AuthError, msg, status=status, provider_code=provider_code)
             if code == "context_length_exceeded":
                 return self._provider_error(
                     ContextLengthError,
@@ -608,7 +852,7 @@ class OpenAILM(BaseProviderLM):
                 )
             if code in self._model_error_codes or (
                 status == 404 and self._is_model_error(msg, code, err_type)
-            ):
+            ) or is_pinned_model_not_found(provider_code, msg):  # MAP-15
                 return self._provider_error(
                     UnsupportedModelError,
                     msg,
@@ -812,13 +1056,15 @@ class OpenAILM(BaseProviderLM):
         return "auto"
 
     def _payload(self, request: Request, stream: bool) -> dict[str, Any]:
+        check_message_media(request, dialect="openai", provider=self.provider)
         compat = self._compat(request)
+        breakpoint_index = _cache_breakpoint_index(request, compat.cache_control)  # once: it may record
         payload: dict[str, Any] = {
             "model": request.model,
             "input": self._build_input(
                 request.messages,
                 compat,
-                breakpoint_index=_cache_breakpoint_index(request, compat.cache_control),
+                breakpoint_index=breakpoint_index,
             ),
             "stream": stream,
         }
@@ -843,16 +1089,26 @@ class OpenAILM(BaseProviderLM):
         if request.config.top_p is not None:
             payload["top_p"] = request.config.top_p
         if request.config.stop:
-            raise UnsupportedFeatureError(
-                f"{self.provider}: config.stop has no field on the Responses wire (the Chat Completions "
-                "dialect carries `stop`); a silent omission would run the model past the sequence",
-                provider=self.provider,
-            )
+            # MAP-13 client_side: the Responses wire has no stop field; the
+            # text is cut at the first sequence after the wire (complete)
+            # or as it streams (the source is closed at the cut).
+            adapt("config.stop", "client_side",
+                  "the Responses wire has no stop field; the reply is streamed and the connection "
+                  "closed at the first stop sequence (whether the provider then stops generating, "
+                  "and billing, is its own behaviour); the usage report rides only the final frame, "
+                  "so it is not reported when the cut happens (never estimated)",
+                  asked=list(request.config.stop), applied=list(request.config.stop), provider=self.provider)
         if request.config.top_k is not None:
-            raise UnsupportedFeatureError(
-                f"{self.provider}: config.top_k has no field on the Responses wire (Anthropic and Gemini carry it)",
-                provider=self.provider,
-            )
+            adapt("config.top_k", "dropped",
+                  "the Responses wire has no top_k (Anthropic and Gemini carry it)",
+                  asked=request.config.top_k, provider=self.provider)
+        for name in ("seed", "frequency_penalty", "presence_penalty"):
+            if getattr(request.config, name) is not None:
+                # The Responses API dropped these from the Chat Completions
+                # wire (no field in the reference); the chat dialect carries them.
+                adapt(f"config.{name}", "dropped",
+                      f"the Responses wire has no {name} field (the Chat Completions dialect carries it)",
+                      asked=getattr(request.config, name), provider=self.provider)
         if request.config.logprobs is not None:
             # Verified live 2026-09-01: include triggers per-token logprobs;
             # top_logprobs (0–20) controls the alternatives count.
@@ -862,10 +1118,10 @@ class OpenAILM(BaseProviderLM):
             tools_wire: list[dict[str, Any]] = []
             for tool in request.tools:
                 if isinstance(tool, FunctionTool):
-                    tool_payload = {
+                    tool_payload: dict[str, Any] = {
                         "type": "function",
                         "name": tool.name,
-                        "description": tool.description,
+                        **tool_description(tool.description),
                         "parameters": tool.parameters,
                     }
                     if compat.strict_tools == "include":
@@ -880,6 +1136,10 @@ class OpenAILM(BaseProviderLM):
         if request.config.tool_choice and request.config.tool_choice.parallel is not None:
             payload["parallel_tool_calls"] = request.config.tool_choice.parallel
         if request.config.response_format:
+            # MAP-14: the judgment convention goes verbatim (strict honours
+            # anyOf/const/title, receipted 2026-09-17); probabilities cannot
+            # be measured here.
+            note_unmeasurable_probabilities(request, self.provider)
             payload["text"] = _response_format_to_openai_text(request.config.response_format)
         if request.config.reasoning:
             reasoning = request.config.reasoning
@@ -889,19 +1149,17 @@ class OpenAILM(BaseProviderLM):
                 # 2026-09-02: gpt-5.6-sol rejects minimal, gpt-5.4-mini
                 # rejects max).  No budget exists on this wire.
                 if reasoning.thinking_budget is not None:
-                    raise UnsupportedFeatureError(
-                        f"{self.provider}: reasoning.thinking_budget is not supported — this wire "
-                        "has no thinking token budget; use effort (Anthropic's manual class and "
-                        "Gemini take a budget)",
-                        provider=self.provider,
-                    )
+                    # MAP-13: effort carries the intent (MAP-7 rule 5); no
+                    # budget field exists on this wire.
+                    adapt("config.reasoning.thinking_budget", "dropped",
+                          "this wire has no thinking token budget; effort carries the intent "
+                          "(Anthropic's manual class and Gemini take a budget)",
+                          asked=reasoning.thinking_budget, provider=self.provider)
                 effort = reasoning.effort
                 if reasoning.summary in ("concise", "detailed") and compat.reasoning_format != "responses_reasoning":
-                    raise UnsupportedFeatureError(
-                        f"{self.provider}: reasoning.summary={reasoning.summary!r} is an OpenAI Responses "
-                        "detail level; this wire has no summary levels (use 'auto')",
-                        provider=self.provider,
-                    )
+                    adapt("config.reasoning.summary", "substituted",
+                          "this wire has no summary detail levels; 'auto' is what it shows",
+                          asked=reasoning.summary, applied="auto", provider=self.provider)
                 if compat.reasoning_format == "responses_reasoning":
                     reasoning_payload: dict[str, Any] = {"effort": effort}
                     if reasoning.summary is not None:
@@ -945,7 +1203,7 @@ class OpenAILM(BaseProviderLM):
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         # Prompt caching (MAP-6): off switch, key, retention, resource.
-        _cache_common_payload(request, payload, compat.cache_control, self.provider)
+        _cache_common_payload(request, payload, compat.cache_control, self.provider, breakpoint_index=breakpoint_index)
 
         if compat.routing is not None:
             payload["provider"] = compat.routing
@@ -975,7 +1233,21 @@ class OpenAILM(BaseProviderLM):
         if self._codex:
             # Backend facts (live 2026-08-31): the Codex backend is
             # streaming-only, rejects store=true and every max-token knob,
-            # and expects instructions to be present.
+            # and expects instructions to be present.  An explicit cap or
+            # store=True is refused, never stripped: dropping a cap means
+            # unbounded spend (MAP-13 rule 4; Rust and R refuse the same).
+            if request.config.max_tokens is not None:
+                raise UnsupportedFeatureError(
+                    f"{self.provider}: config.max_tokens: this backend has no output cap; "
+                    "dropping it risks unbounded paid generation",
+                    provider=self.provider, feature="config.max_tokens",
+                )
+            if request.config.store is True:
+                raise UnsupportedFeatureError(
+                    f"{self.provider}: config.store: this backend cannot store a retrievable "
+                    "response; the program may depend on retrieval",
+                    provider=self.provider, feature="config.store",
+                )
             if self.access.system_prefix:
                 payload.setdefault("instructions", self.access.system_prefix)
             payload["store"] = False
@@ -986,6 +1258,7 @@ class OpenAILM(BaseProviderLM):
         return payload
 
     def build_request(self, request: Request, stream: bool) -> TransportRequest:
+        request = self._wire_request(request)
         return self._emit(
             method="POST",
             url=f"{self.base_url.rstrip('/')}/responses",
@@ -994,19 +1267,22 @@ class OpenAILM(BaseProviderLM):
             model=request.model,
             headers=self._headers(),
             payload=self._payload(request, stream=stream),
-            read_timeout=120.0 if stream else 60.0,
         )
 
     # ─── Response parsing ───────────────────────────────────────────
 
     def parse_response(self, request: Request, response: HttpResponse) -> Response:
+        request = self._wire_request(request)
         data = response.json()
 
         resp_error = data.get("error") if isinstance(data, dict) else None
         if isinstance(resp_error, dict):
-            raise self._response_error(
-                str(resp_error.get("code") or ""),
-                str(resp_error.get("message") or resp_error),
+            raise with_partial_usage(
+                self._response_error(
+                    str(resp_error.get("code") or ""),
+                    str(resp_error.get("message") or resp_error),
+                ),
+                data, model=request.model, parse_usage=usage_from_responses,
             )
 
         parts: list[Any] = []
@@ -1051,7 +1327,10 @@ class OpenAILM(BaseProviderLM):
                         _record_unmapped(unmapped, f"output[{item_index}].content[{content_index}]", ctype)
             elif item_type == "function_call":
                 if not item.get("name"):
-                    raise unnamed_tool_call_error(self.provider, f"output[{item_index}]")
+                    raise with_partial_usage(
+                        unnamed_tool_call_error(self.provider, f"output[{item_index}]"),
+                        data, model=request.model, parse_usage=usage_from_responses,
+                    )
                 parts.append(
                     ToolCallPart(
                         id=str(item.get("call_id") or item.get("id") or f"call_{len(parts)}"),
@@ -1086,19 +1365,7 @@ class OpenAILM(BaseProviderLM):
         if not parts:
             parts = [TextPart(text=str(data.get("output_text") or ""))]
 
-        usage_data = data.get("usage", {}) or {}
-        input_details = usage_data.get("input_tokens_details") or {}
-        output_details = usage_data.get("output_tokens_details") or {}
-        usage = Usage(
-            input_tokens=usage_data.get("input_tokens"),
-            output_tokens=usage_data.get("output_tokens"),
-            total_tokens=usage_data.get("total_tokens"),
-            reasoning_tokens=output_details.get("reasoning_tokens"),
-            cache_read_tokens=input_details.get("cached_tokens"),
-            cache_write_tokens=input_details.get("cache_write_tokens"),
-            input_audio_tokens=input_details.get("audio_tokens"),
-            output_audio_tokens=output_details.get("audio_tokens"),
-        )
+        usage = usage_from_responses(data.get("usage"))
 
         has_tool = any(isinstance(part, ToolCallPart) for part in parts)
         # D8 (2026-09-06): Response.id carries the response id; no
@@ -1106,7 +1373,7 @@ class OpenAILM(BaseProviderLM):
         return Response(
             id=str(data.get("id")) if data.get("id") else None,
             model=str(data.get("model") or request.model),
-            message=Message(role="assistant", parts=tuple(parts)),
+            message=Message(role="assistant", parts=replace_text_with_data(parts, request_judgments(request))),
             finish_reason=_finish_from_status(data, has_tool_call=has_tool),
             usage=usage,
             logprobs=tuple(logprob_seq) if logprob_seq else None,
@@ -1114,7 +1381,16 @@ class OpenAILM(BaseProviderLM):
         )
 
     def parse_stream_events(self, request: Request, raw_event: SSEEvent) -> Iterator[StreamEvent]:
-        payload = json.loads(raw_event.data) if raw_event.data and raw_event.data != "[DONE]" else None
+        """Map ONE raw event on its own. A whole stream is read with
+        :meth:`stream_reader`, which also completes each item's fragments
+        from its final copy (MAP-20); this per-event mapping cannot."""
+        request = self._wire_request(request)
+        yield from self._stream_events(request, raw_event, _sse_payload(raw_event))
+
+    def stream_reader(self, request: Request) -> "_ResponsesStreamReader":
+        return _ResponsesStreamReader(self, request)
+
+    def _stream_events(self, request: Request, raw_event: SSEEvent, payload: Any) -> Iterator[StreamEvent]:
         if isinstance(payload, dict) and payload.get("type") in {"response.output_item.added", "response.output_item.done"}:
             item = payload.get("item")
             if isinstance(item, dict) and item.get("type") == "reasoning":
@@ -1225,27 +1501,22 @@ class OpenAILM(BaseProviderLM):
                 )
             )
 
-        if et == "response.completed":
-            response = payload.get("response", {}) if isinstance(payload.get("response"), dict) else {}
-            usage_data = response.get("usage", {}) if isinstance(response, dict) else {}
-            input_details = usage_data.get("input_tokens_details") or {}
-            output_details = usage_data.get("output_tokens_details") or {}
-            usage = Usage(
-                input_tokens=usage_data.get("input_tokens"),
-                output_tokens=usage_data.get("output_tokens"),
-                total_tokens=usage_data.get("total_tokens"),
-                reasoning_tokens=output_details.get("reasoning_tokens"),
-                cache_read_tokens=input_details.get("cached_tokens"),
-                cache_write_tokens=input_details.get("cache_write_tokens"),
-                input_audio_tokens=input_details.get("audio_tokens"),
-                output_audio_tokens=output_details.get("audio_tokens"),
-            )
-            output = response.get("output", []) if isinstance(response, dict) else []
-            has_tool = any(isinstance(item, dict) and item.get("type") == "function_call" for item in output)
+        if et in ("response.completed", "response.incomplete"):
+            # A turn cut short (the output limit, a content filter) ends with
+            # response.incomplete, not response.completed (live 2026-11-05,
+            # cases/meta/streaming_incomplete.json); its finish reason reads
+            # from status and incomplete_details as on the complete path
+            # (INV-051). Before 2026-11-05 it was ignored and the stream had
+            # no end event (MAP-3: StreamAssemblyError).
+            raw_response = payload.get("response")
+            final: dict[str, Any] = raw_response if isinstance(raw_response, dict) else {}
+            usage = usage_from_responses(final.get("usage"))
+            output = final.get("output")
+            has_tool = isinstance(output, list) and any(isinstance(item, dict) and item.get("type") == "function_call" for item in output)
             return StreamEndEvent(
-                finish_reason="tool_call" if has_tool else "stop",
+                finish_reason=_finish_from_status(final, has_tool_call=has_tool),
                 usage=usage,
-                provider_data=response if isinstance(response, dict) else None,
+                provider_data=final,
             )
 
         if et in {"response.error", "error"}:
@@ -1262,6 +1533,7 @@ class OpenAILM(BaseProviderLM):
 
     # ─── Streaming over OpenAI Realtime for live models ──────────────
 
+    @operation
     def complete(self, request: Request) -> Response:
         if self._codex:
             # Streaming-first backend: materialize the stream so callers get
@@ -1269,9 +1541,11 @@ class OpenAILM(BaseProviderLM):
             return materialize_response(self.stream(request), request)
         return BaseProviderLM.complete(self, request)
 
+    @operation
     def stream(self, request: Request) -> Iterator[StreamEvent]:
-        if not self._codex and self._should_use_live_completion(request):
-            yield from self._stream_via_live_completion(request)
+        wire = self._wire_request(request)
+        if not self._codex and self._should_use_live_completion(wire):
+            yield from self._stream_via_live_completion(wire)
             return
         # BaseProviderLM.stream applies the MAP-3 coalescer: the Codex
         # backend sends response.completed (usage) and then [DONE], two
@@ -1287,9 +1561,11 @@ class OpenAILM(BaseProviderLM):
         return "realtime" in model_name or "-live" in model_name
 
     def _stream_via_live_completion(self, request: Request) -> Iterator[StreamEvent]:
+        require_unmanaged_live(self)
         ws = self._live_connect(self._live_url(request.model), self._live_headers())
         saw_tool_call = False
         usage = Usage()
+        copies = _FinalCopies()
         try:
             ws.send(json.dumps(self._live_session_update_from_request(request)))
             for frame in self._live_message_frames_for_request(request):
@@ -1298,7 +1574,7 @@ class OpenAILM(BaseProviderLM):
             yield StreamStartEvent(model=request.model)
             while True:
                 raw = ws.recv()
-                for event in self._decode_live_completion_stream_events(request, raw):
+                for event in self._decode_live_completion_stream_events(request, raw, copies):
                     if event.type == "delta":
                         if isinstance(event.delta, ToolCallDelta):
                             saw_tool_call = True
@@ -1358,7 +1634,7 @@ class OpenAILM(BaseProviderLM):
         frames.append(response_create)
         return frames
 
-    def _decode_live_completion_stream_events(self, request: Request, raw: str | bytes) -> list[StreamEvent]:
+    def _decode_live_completion_stream_events(self, request: Request, raw: str | bytes, copies: _FinalCopies) -> list[StreamEvent]:
         try:
             payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
         except Exception:
@@ -1374,34 +1650,36 @@ class OpenAILM(BaseProviderLM):
         if et == "response.output_audio.delta":
             delta = str(payload.get("delta") or "")
             return [StreamDeltaEvent(delta=AudioDelta(data=delta, media_type="audio/wav"))] if delta else []
-        if et in {"response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.output_item.done"}:
-            if et in {"response.output_item.added", "response.output_item.done"}:
-                item = payload.get("item", {}) if isinstance(payload.get("item"), dict) else {}
-                if item.get("type") != "function_call":
-                    return []
-                call_id = str(item.get("call_id") or item.get("id") or "")
-                name = str(item.get("name") or "tool")
-                arguments = item.get("arguments") or ""
+        if et in {"response.output_item.added", "response.output_item.done"}:
+            # MAP-20: output_item.done is the call's final copy; it adds what
+            # the fragments did not deliver. Before 2026-11-05 every frame
+            # added the whole input again (added + deltas + both done frames:
+            # the arguments three times over).
+            item = payload.get("item", {}) if isinstance(payload.get("item"), dict) else {}
+            if item.get("type") != "function_call":
+                return []
+            index = int(payload.get("output_index", 0) or 0)
+            arguments = _arguments_text(item.get("arguments"))
+            if et == "response.output_item.added":
+                copies.saw(index, "arguments", arguments)
             else:
-                call_id = str(payload.get("call_id") or payload.get("id") or "")
-                name = str(payload.get("name") or "tool")
-                arguments = payload.get("delta") if et.endswith("delta") else payload.get("arguments")
-            return [StreamDeltaEvent(delta=ToolCallDelta(input=arguments if isinstance(arguments, str) else json.dumps(arguments or {}), id=call_id or None, name=name))]
+                arguments = copies.remainder(index, "arguments", arguments, json_value=True)
+            return [StreamDeltaEvent(delta=ToolCallDelta(
+                input=arguments, part_index=index,
+                id=str(item.get("call_id") or item.get("id") or "") or None, name=str(item.get("name") or "") or None,
+            ))]
+        if et == "response.function_call_arguments.delta":
+            index = int(payload.get("output_index", 0) or 0)
+            delta = str(payload.get("delta") or "")
+            copies.saw(index, "arguments", delta)
+            return [StreamDeltaEvent(delta=ToolCallDelta(
+                input=delta, part_index=index, id=str(payload.get("call_id") or "") or None,
+            ))] if delta else []
+        # response.function_call_arguments.done restates output_item.done's
+        # arguments: read once, there (MAP-20).
         if et in {"response.done", "response.completed"}:
             response = payload.get("response", {}) if isinstance(payload.get("response"), dict) else {}
-            usage_data = response.get("usage", {}) if isinstance(response, dict) else {}
-            u_in = usage_data.get("input_token_details") or usage_data.get("input_tokens_details") or {}
-            u_out = usage_data.get("output_token_details") or usage_data.get("output_tokens_details") or {}
-            usage = Usage(
-                input_tokens=usage_data.get("input_tokens"),
-                output_tokens=usage_data.get("output_tokens"),
-                total_tokens=usage_data.get("total_tokens"),
-                reasoning_tokens=u_out.get("reasoning_tokens"),
-                cache_read_tokens=u_in.get("cached_tokens"),
-                cache_write_tokens=u_in.get("cache_write_tokens"),
-                input_audio_tokens=u_in.get("audio_tokens"),
-                output_audio_tokens=u_out.get("audio_tokens"),
-            )
+            usage = usage_from_responses(response.get("usage") if isinstance(response, dict) else None)
             return [StreamEndEvent(finish_reason="stop", usage=usage, provider_data=response if isinstance(response, dict) else None)]
         if et in {"error", "response.error"}:
             err = payload.get("error")
@@ -1417,6 +1695,7 @@ class OpenAILM(BaseProviderLM):
     # ─── Live sessions ──────────────────────────────────────────────
 
     def live(self, config: LiveConfig):
+        require_unmanaged_live(self)
         self._require("live")
         ws = self._live_connect(self._live_url(config.model), self._live_headers())
         for frame in self._live_setup_frames(config):
@@ -1498,7 +1777,7 @@ class OpenAILM(BaseProviderLM):
             session["audio"] = audio
         if config.tools:
             session["tools"] = [
-                {"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters}
+                {"type": "function", "name": t.name, **tool_description(t.description), "parameters": t.parameters}
                 for t in config.tools
                 if isinstance(t, FunctionTool)
             ]
@@ -1634,7 +1913,6 @@ class OpenAILM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/models",
             params=params,
             headers=self._headers(),
-            read_timeout=30.0,
         )
 
     def _models_from_body(self, body: str):
@@ -1677,7 +1955,6 @@ class OpenAILM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/files",
             headers=list(self._headers(content_type=content_type).items()),
             body=body,
-            read_timeout=300.0,
         )
 
     def _file_info_from_body(self, body: str) -> FileInfo:
@@ -1704,7 +1981,7 @@ class OpenAILM(BaseProviderLM):
     def _file_get_request(self, file_id: str) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}",
-            headers=self._headers(), read_timeout=60.0,
+            headers=self._headers(),
         )
 
     def _file_list_request(self, limit: int, cursor: str | None) -> TransportRequest:
@@ -1713,7 +1990,7 @@ class OpenAILM(BaseProviderLM):
             params["after"] = cursor
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/files",
-            params=params, headers=self._headers(), read_timeout=60.0,
+            params=params, headers=self._headers(),
         )
 
     def _file_page_from_list_body(self, body: str) -> FilePage:
@@ -1726,13 +2003,13 @@ class OpenAILM(BaseProviderLM):
     def _file_delete_request(self, file_id: str) -> TransportRequest:
         return self._emit(
             method="DELETE", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}",
-            headers=self._headers(), read_timeout=60.0,
+            headers=self._headers(),
         )
 
     def _file_download_request(self, file_id: str) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}/content",
-            headers=self._headers(), read_timeout=300.0,
+            headers=self._headers(),
         )
 
     # ─── Batch hooks (Batch API over /v1/responses) ──────────────────
@@ -1744,6 +2021,7 @@ class OpenAILM(BaseProviderLM):
     # results so entry order always equals submission order.
 
     def _batch_upload_request(self, request: BatchRequest) -> TransportRequest:
+        self._batch_preflight(request)
         lines = []
         for i, nested in enumerate(request.requests):
             lines.append(json.dumps({
@@ -1762,10 +2040,10 @@ class OpenAILM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/files",
             headers=list(self._headers(content_type=content_type).items()),
             body=body,
-            read_timeout=300.0,
         )
 
     def _batch_submit_request(self, request: BatchRequest, upload_body: dict[str, Any] | None) -> TransportRequest:
+        self._batch_preflight(request)
         input_file_id = (upload_body or {}).get("id")
         if not isinstance(input_file_id, str) or not input_file_id:
             raise ProviderError("openai: batch input file upload returned no id", provider=self.provider)
@@ -1783,7 +2061,6 @@ class OpenAILM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/batches",
             headers=self._headers(),
             payload=payload,
-            read_timeout=120.0,
         )
 
     def _batch_job_from_body(self, body: str) -> BatchJobInfo:
@@ -1806,13 +2083,13 @@ class OpenAILM(BaseProviderLM):
     def _batch_status_request(self, batch_id: str) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/batches/{path_id(batch_id)}",
-            headers=self._headers(), read_timeout=60.0,
+            headers=self._headers(),
         )
 
     def _batch_cancel_request(self, batch_id: str) -> TransportRequest:
         return self._emit(
             method="POST", url=f"{self.base_url.rstrip('/')}/batches/{path_id(batch_id)}/cancel",
-            headers=self._headers(), read_timeout=60.0,
+            headers=self._headers(),
         )
 
     def _batch_result_fetches(self, status_body: dict[str, Any]) -> tuple[TransportRequest, ...]:
@@ -1822,7 +2099,7 @@ class OpenAILM(BaseProviderLM):
             if isinstance(file_id, str) and file_id:
                 fetches.append(self._emit(
                     method="GET", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}/content",
-                    headers=self._headers(), read_timeout=300.0,
+                    headers=self._headers(),
                 ))
         return tuple(fetches)
 
@@ -1880,7 +2157,7 @@ class OpenAILM(BaseProviderLM):
     def _batch_list_request(self, limit: int) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/batches",
-            params={"limit": int(limit)}, headers=self._headers(), read_timeout=60.0,
+            params={"limit": int(limit)}, headers=self._headers(),
         )
 
     def _batch_jobs_from_list_body(self, body: str) -> tuple[BatchJobInfo, ...]:
@@ -1916,7 +2193,7 @@ class OpenAILM(BaseProviderLM):
         payload: dict[str, Any] = {"model": request.model, "prompt": request.prompt, **(request.extensions or {})}
         if request.seconds is not None:
             payload["seconds"] = str(request.seconds)  # the wire wants a string enum
-        return self._emit(method="POST", url=f"{self.base_url.rstrip('/')}/videos", headers=self._headers(), payload=payload, read_timeout=120.0)
+        return self._emit(method="POST", url=f"{self.base_url.rstrip('/')}/videos", headers=self._headers(), payload=payload)
 
     def _video_job_from_body(self, body: str, video_id: "str | None" = None) -> VideoJobInfo:
         return self._video_job_info(json.loads(body))
@@ -1940,14 +2217,13 @@ class OpenAILM(BaseProviderLM):
         )
 
     def _video_status_request(self, video_id: str) -> TransportRequest:
-        return self._emit(method="GET", url=f"{self.base_url.rstrip('/')}/videos/{path_id(video_id)}", headers=self._headers(), read_timeout=60.0)
+        return self._emit(method="GET", url=f"{self.base_url.rstrip('/')}/videos/{path_id(video_id)}", headers=self._headers())
 
     def _video_result_fetch(self, status_body: dict[str, Any]) -> TransportRequest:
         return self._emit(
             method="GET",
             url=f"{self.base_url.rstrip('/')}/videos/{path_id(str(status_body.get('id')))}/content",
             headers=self._headers(),
-            read_timeout=600.0,
         )
 
     def _video_part(self, status_body: dict[str, Any], fetched: "HttpResponse | None") -> VideoPart:
@@ -1961,7 +2237,7 @@ class OpenAILM(BaseProviderLM):
     def _video_list_request(self, limit: int, model: str | None) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/videos",
-            params={"limit": int(limit)}, headers=self._headers(), read_timeout=60.0,
+            params={"limit": int(limit)}, headers=self._headers(),
         )
 
     def _video_jobs_from_list_body(self, body: str) -> tuple[VideoJobInfo, ...]:
@@ -1988,7 +2264,7 @@ class OpenAILM(BaseProviderLM):
         if not request.images:
             payload = {"model": request.model, "prompt": request.prompt, "size": request.size, **(request.extensions or {})}
             payload = {k: v for k, v in payload.items() if v is not None}
-            return self._emit(method="POST", url=f"{base}/images/generations", headers=self._headers(), payload=payload, read_timeout=300.0)
+            return self._emit(method="POST", url=f"{base}/images/generations", headers=self._headers(), payload=payload)
         # Edits are multipart: the wire takes uploaded bytes only.
         for part in request.images:
             if part.data is None and part.path is None:
@@ -2013,7 +2289,6 @@ class OpenAILM(BaseProviderLM):
             url=f"{base}/images/edits",
             headers=list(self._headers(content_type=content_type).items()),
             body=body,
-            read_timeout=300.0,
         )
 
     def _image_generation_from_response(self, request: ImageGenerationRequest, resp: HttpResponse) -> ImageGenerationResponse:
@@ -2028,12 +2303,7 @@ class OpenAILM(BaseProviderLM):
                 images.append(ImagePart(media_type=media_type or "application/octet-stream", data=str(item["b64_json"])))
             elif item.get("url"):
                 images.append(ImagePart(media_type=media_type or "application/octet-stream", url=str(item["url"])))
-        usage_obj = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        usage = Usage(
-            input_tokens=usage_obj.get("input_tokens"),
-            output_tokens=usage_obj.get("output_tokens"),
-            total_tokens=usage_obj.get("total_tokens"),
-        )
+        usage = usage_from_responses(data.get("usage"))
         # Captured: the images response carries no id and no model echo.
         return ImageGenerationResponse(images=tuple(images), usage=usage, provider_data=data)
 
@@ -2043,7 +2313,7 @@ class OpenAILM(BaseProviderLM):
             payload["voice"] = request.voice
         if request.format is not None:
             payload["response_format"] = request.format
-        return self._emit(method="POST", url=f"{self.base_url.rstrip('/')}/audio/speech", headers=self._headers(), payload=payload, read_timeout=300.0)
+        return self._emit(method="POST", url=f"{self.base_url.rstrip('/')}/audio/speech", headers=self._headers(), payload=payload)
 
     def _speech_generation_from_response(self, request: SpeechGenerationRequest, resp: HttpResponse) -> SpeechGenerationResponse:
         content_type = (resp.header("content-type") or "").split(";", 1)[0].strip()

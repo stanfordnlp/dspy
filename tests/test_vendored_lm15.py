@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def test_public_exports_are_the_vendored_objects():
     import dspy
@@ -15,13 +17,39 @@ def test_public_exports_are_the_vendored_objects():
 
     assert importlib.import_module("dspy.lm15") is dspy.lm15
     assert Request is vendored.Request
-    assert lm15.__all__ == vendored.__all__
-    for name in lm15.__all__:
+    # Every vendored export is the vendored object; the facade also exposes
+    # provider registration, compatibility and pricing types.
+    assert lm15.__all__[: len(vendored.__all__)] == vendored.__all__
+    for name in vendored.__all__:
         assert getattr(lm15, name) is getattr(vendored, name)
+    # Login descriptors must not collide with the provider implementation package.
+    assert lm15.login_providers.meta.id == "meta"
+    assert lm15.login_providers.xai.id == "xai"
+    assert lm15.providers.XaiLM is lm15.XaiLM
+    assert set(lm15.__all__) - set(vendored.__all__) == {
+        "AnthropicCompat", "InferencePricing", "ModelSupport", "OpenAIChatCompat", "OpenAIResponsesCompat",
+        "PricingTier", "ProviderDefinition",
+        "RegisteredProvider", "register_provider", "registered_providers", "unregister_provider",
+    }
+    from dspy._vendor.lm15 import compat, registry
+
+    assert lm15.OpenAIChatCompat is compat.OpenAIChatCompat
+    assert lm15.ProviderDefinition is registry.ProviderDefinition
     request = Request(model="example", messages=(lm15.Message.user("Hello"),))
     restored = pickle.loads(pickle.dumps(request))
     assert type(restored) is Request
     assert restored == request
+
+
+def test_public_pricing_tiers_estimate_canonical_usage():
+    from dspy.lm15 import InferencePricing, PricingTier, Usage
+
+    pricing = InferencePricing(tiers=(PricingTier(
+        above_input_tokens=100, input_per_million=2, output_per_million=7,
+        cache_read_per_million=0.5, cache_write_per_million=4,
+    ),))
+    usage = Usage(input_tokens=101, output_tokens=30, cache_read_tokens=40, cache_write_tokens=20, reasoning_tokens=10)
+    assert pricing.estimate(usage) == pytest.approx(392e-6)
 
 
 def test_openai_converters_are_available_without_provider_calls():
@@ -51,6 +79,30 @@ def test_vendored_lm15_carries_provenance_and_license():
         assert len(marker[key]) == 40
         assert all(char in "0123456789abcdef" for char in marker[key])
     assert "MIT" in (pkg.parent / "lm15-LICENSE").read_text()
+
+
+def test_engine_error_boundaries_and_stream_guard_ship_in_wheel():
+    import dspy
+    from dspy.clients.engines.stream_guard import checked_stream
+    from dspy.lm15 import StreamAssemblyError, StreamDeltaEvent, StreamStartEvent, TextDelta
+
+    class BrokenEngine:
+        calls = 0
+
+        def complete(self, request):
+            self.calls += 1
+            raise RuntimeError("network invariant failed")
+
+    engine = BrokenEngine()
+    lm = dspy.LM("custom", engine=engine, cache=False, num_retries=3)
+    with pytest.raises(dspy.LMUnexpectedError) as caught:
+        lm("hello")
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert engine.calls == 1
+    assert issubclass(dspy.LMLockTimeoutError, dspy.LMError)
+    assert issubclass(dspy.LMStreamAssemblyError, dspy.LMUnexpectedError)
+    with pytest.raises(StreamAssemblyError, match="without a completion event"):
+        list(checked_stream(iter([StreamStartEvent(), StreamDeltaEvent(TextDelta("partial"))])))
 
 
 def test_version_ignores_an_unrelated_installed_distribution(tmp_path):
