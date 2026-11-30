@@ -106,32 +106,35 @@ class Code(Type):
 
 def _filter_code(code: str, language: str = "python") -> str:
     """Extract code from markdown code blocks, stripping any language identifier."""
-    # Tokenization keeps Python strings and comments out of fence selection,
-    # including multiline strings and fences that close on the same line as code.
+    # Protect quoted text before selecting a fence. Only Python uses inline
+    # candidates; other languages retain line-delimited closing boundaries.
     opening = re.search(r"```([^\n]*)\n", code)
     if opening:
         content = code[opening.end() :]
         label = opening.group(1).strip().split()
         block_language = label[0] if label else language
-        if block_language.lower() in {"python", "python3", "py"}:
-            literal_spans = []
-            try:
-                # Spaces preserve token positions without making the fences invalid Python tokens.
-                masked = content.replace("```", "   ")
-                for token in tokenize.generate_tokens(io.StringIO(masked).readline):
-                    if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
-                        literal_spans.append((token.start, token.end))
-            except (tokenize.TokenError, IndentationError):
-                pass
-            for fence in re.finditer("```", content):
-                offset = fence.start()
-                position = (content.count("\n", 0, offset) + 1, offset - content.rfind("\n", 0, offset) - 1)
-                if not any(start <= position < end for start, end in literal_spans):
-                    return content[:offset].strip()
-        else:
-            fence = re.search(r"^[ \t]*```[ \t]*\r?$", content, re.MULTILINE)
-            if fence:
-                return content[: fence.start()].strip()
+        is_python = block_language.lower() in {"python", "python3", "py"}
+        literal_spans = []
+        try:
+            # Spaces preserve token positions without making the fences invalid Python tokens.
+            masked = content.replace("```", "   ")
+            for token in tokenize.generate_tokens(io.StringIO(masked).readline):
+                if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
+                    literal_spans.append((token.start, token.end))
+        except (tokenize.TokenError, IndentationError):
+            pass
+        for fence in re.finditer("```", content):
+            offset = fence.start()
+            line_start = content.rfind("\n", 0, offset) + 1
+            position = (content.count("\n", 0, offset) + 1, offset - line_start)
+            if any(start <= position < end for start, end in literal_spans):
+                continue
+            if not is_python:
+                line_end = content.find("\n", offset)
+                line_end = len(content) if line_end == -1 else line_end
+                if content[line_start:offset].strip() or content[offset + 3 : line_end].strip():
+                    continue
+            return content[:offset].strip()
 
     # Retain permissive parsing for inline fences and same-line closing fences.
     # Case 1: format like:

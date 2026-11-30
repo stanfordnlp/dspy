@@ -72,6 +72,7 @@ The code is a simple print statement.
         'print("``` and ```")\nprint("after")',
         'print("before")  # ```\nprint("after")',
         'text = """\n```example\n"""\nprint(text)',
+        'text = """\n```\n"""\nprint(text)',
         'print(f"``` {1 + 1}")\nprint("after")',
     ],
 )
@@ -150,3 +151,9 @@ def test_code_preserves_javascript_regex(language, label):
 def test_code_uses_explicit_fence_language():
     body = "const fence = /" + "`" * 3 + "/;"
     assert dspy.Code(code=f"```javascript\n{body}\n```").code == body
+
+
+@pytest.mark.parametrize("label", ["java", ""])
+def test_code_preserves_java_text_block(label):
+    body = 'String text = """\n' + "`" * 3 + '\n""";'
+    assert dspy.Code["java"](code=f"```{label}\n{body}\n```").code == body
