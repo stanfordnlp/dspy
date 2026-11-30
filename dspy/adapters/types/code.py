@@ -92,39 +92,46 @@ class Code(Type):
             return data
 
         if isinstance(data, str):
-            return {"code": _filter_code(data)}
+            return {"code": _filter_code(data, cls.language)}
 
         if isinstance(data, dict):
             if "code" not in data:
                 raise ValueError("`code` field is required for `dspy.Code`")
             if not isinstance(data["code"], str):
                 raise ValueError(f"`code` field must be a string, but received type: {type(data['code'])}")
-            return {"code": _filter_code(data["code"])}
+            return {"code": _filter_code(data["code"], cls.language)}
 
         raise ValueError(f"Received invalid value for `dspy.Code`: {data}")
 
 
-def _filter_code(code: str) -> str:
+def _filter_code(code: str, language: str = "python") -> str:
     """Extract code from markdown code blocks, stripping any language identifier."""
     # Tokenization keeps Python strings and comments out of fence selection,
     # including multiline strings and fences that close on the same line as code.
-    opening = re.search(r"```[^\n]*\n", code)
+    opening = re.search(r"```([^\n]*)\n", code)
     if opening:
         content = code[opening.end() :]
-        literal_spans = []
-        try:
-            # Spaces preserve token positions without making the fences invalid Python tokens.
-            masked = content.replace("```", "   ")
-            for token in tokenize.generate_tokens(io.StringIO(masked).readline):
-                if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
-                    literal_spans.append((token.start, token.end))
-        except (tokenize.TokenError, IndentationError):
-            pass
-        for fence in re.finditer("```", content):
-            offset = fence.start()
-            position = (content.count("\n", 0, offset) + 1, offset - content.rfind("\n", 0, offset) - 1)
-            if not any(start <= position < end for start, end in literal_spans):
-                return content[:offset].strip()
+        label = opening.group(1).strip().split()
+        block_language = label[0] if label else language
+        if block_language.lower() in {"python", "python3", "py"}:
+            literal_spans = []
+            try:
+                # Spaces preserve token positions without making the fences invalid Python tokens.
+                masked = content.replace("```", "   ")
+                for token in tokenize.generate_tokens(io.StringIO(masked).readline):
+                    if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
+                        literal_spans.append((token.start, token.end))
+            except (tokenize.TokenError, IndentationError):
+                pass
+            for fence in re.finditer("```", content):
+                offset = fence.start()
+                position = (content.count("\n", 0, offset) + 1, offset - content.rfind("\n", 0, offset) - 1)
+                if not any(start <= position < end for start, end in literal_spans):
+                    return content[:offset].strip()
+        else:
+            fence = re.search(r"^[ \t]*```[ \t]*\r?$", content, re.MULTILINE)
+            if fence:
+                return content[: fence.start()].strip()
 
     # Retain permissive parsing for inline fences and same-line closing fences.
     # Case 1: format like:

@@ -138,3 +138,15 @@ def test_code_preserves_backticks_from_predict():
 )
 def test_code_preserves_backticks_in_other_languages(language, body):
     assert dspy.Code[language](code=f"```{language}\n{body}\n```").code == body
+
+
+@pytest.mark.parametrize("language", ["javascript", "js"])
+@pytest.mark.parametrize("label", ["javascript", ""])
+def test_code_preserves_javascript_regex(language, label):
+    body = "const fence = /" + "`" * 3 + "/;"
+    assert dspy.Code[language](code=f"```{label}\n{body}\n```").code == body
+
+
+def test_code_uses_explicit_fence_language():
+    body = "const fence = /" + "`" * 3 + "/;"
+    assert dspy.Code(code=f"```javascript\n{body}\n```").code == body
