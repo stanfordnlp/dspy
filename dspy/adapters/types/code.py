@@ -104,6 +104,15 @@ class Code(Type):
 
 def _filter_code(code: str) -> str:
     """Extract code from markdown code blocks, stripping any language identifier."""
+    # Prefer a line-delimited closing fence to backticks inside strings or comments.
+    opening = re.search(r"```[^\n]*\n", code)
+    if opening:
+        content = code[opening.end() :]
+        fence = re.search(r"^[ \t]*```([^\n]*)$", content, re.MULTILINE)
+        if fence and not fence.group(1).strip():
+            return content[: fence.start()].strip()
+
+    # Retain permissive parsing for inline fences and same-line closing fences.
     # Case 1: format like:
     # ```python
     # {code_block}

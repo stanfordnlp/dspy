@@ -61,3 +61,66 @@ The code is a simple print statement.
 """
     code = dspy.Code(code=dirty_code_with_reasoning)
     assert code.code == "print('Hello, world!')"
+
+
+@pytest.mark.parametrize("language", ["python", ""])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        'print("```")\nprint("after")',
+        'print("``` and ```")\nprint("after")',
+        'print("before")  # ```\nprint("after")',
+    ],
+)
+def test_code_preserves_backticks_inside_fenced_code(language, newline, body):
+    body = body.replace("\n", newline)
+    source = f"```{language}{newline}{body}{newline}```"
+
+    parsed = dspy.Code(code=source)
+
+    assert parsed.code == body
+    compile(parsed.code, "<generated-code>", "exec")
+
+
+@pytest.mark.parametrize("inline_closing", [False, True])
+def test_code_extracts_first_block(inline_closing):
+    body = 'print("first")' if inline_closing else 'print("```")'
+    closing = "```" if inline_closing else "\n```"
+    source = f"First block:\n```python\n{body}{closing}\n\nSecond block:\n```python\nprint('second')\n```"
+
+    assert dspy.Code(code=source).code == body
+
+
+def test_code_preserves_backticks_with_indented_closing_fence():
+    body = 'print("```")'
+    source = f"Here is the code:\n```python\n{body}\n  ``` \t\nExplanation."
+
+    assert dspy.Code.model_validate(source).code == body
+
+
+def test_code_preserves_backticks_in_nested_model():
+    code_type = dspy.Code["python"]
+
+    class Wrapper(pydantic.BaseModel):
+        code: code_type
+
+    body = 'print("```")'
+    parsed = Wrapper.model_validate({"code": f"```python\n{body}\n```"})
+
+    assert parsed.code.code == body
+
+
+def test_code_preserves_backticks_from_predict():
+    from dspy.utils import DummyLM
+
+    class GenerateCode(dspy.Signature):
+        question: str = dspy.InputField()
+        code: dspy.Code = dspy.OutputField()
+
+    body = 'print("```")\nprint("after")'
+    lm = DummyLM([{"code": f"```python\n{body}\n```"}])
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        prediction = dspy.Predict(GenerateCode)(question="Print a Markdown fence, then after.")
+
+    assert prediction.code.code == body
