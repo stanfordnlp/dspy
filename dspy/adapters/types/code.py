@@ -178,9 +178,12 @@ def _javascript_protected_spans(code: str, jsx: bool = False) -> list[tuple[int,
     generic_arrow = regex.compile(
         r'(?P<types><(?:(?&quoted)|(?&types)|=>|[^<>"\'`/]|/(?![/*]))*+>)\s*'
         r'(?P<params>\((?:(?&quoted)|(?&params)|[^()"\'`/]|/(?![/*]))*+\))'
-        r"(?:\s*:\s*(?:(?!\r?\n[ \t]*`{3,}).)*?)?\s*=>"
+        r"(?:\s*:\s*(?:(?&quoted)|(?&params)|(?&braces)|(?&brackets)|(?&types)"
+        r'|(?!(?:=>|\r?\n[ \t]*`{3,}))[^(){}\[\]<>"\'`/]|/(?![/*]))*+)?\s*=>'
         r'(?(DEFINE)(?P<quoted>"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`'
-        r"|/\*.*?\*/|//[^\r\n]*|/(?![/*])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*))",
+        r"|/\*.*?\*/|//[^\r\n]*|/(?![/*])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[a-z]*))"
+        r'(?(DEFINE)(?P<braces>\{(?:(?&quoted)|(?&braces)|[^{}"\'`/]|/(?![/*]))*+\})'
+        r'(?P<brackets>\[(?:(?&quoted)|(?&brackets)|[^\[\]"\'`/]|/(?![/*]))*+\]))',
         regex.DOTALL,
     )
     spans = []

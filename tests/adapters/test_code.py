@@ -250,6 +250,8 @@ def test_code_keeps_regex_after_for_await(language):
         "<T extends Record<string, unknown>>(value: T)",
         "<T extends unknown>(value: T = (() => ({} as T))())",
         "<T extends unknown>(value: T): T",
+        "<T extends unknown>(value: T): { transform: (arg: T) => T }",
+        "<T extends unknown>(value: T): [T, (arg: T) => T]",
         "<T = unknown>(value: T)",
         "<T,>(value: T)",
     ],
@@ -266,5 +268,14 @@ def test_code_handles_jsx_with_many_quoted_attributes(language):
     attributes = " ".join(f'data-item-{i}="value"' for i in range(80))
     body = f"const view = <span {attributes}>/*</span>;"
     source = f"```{language}\n{body}\n```\n\nSecond block:\n```{language}\n/* comment */\nconst after = 1;\n```"
+
+    assert dspy.Code[language](code=source).code == body
+
+
+@pytest.mark.parametrize("language", ["jsx", "tsx"])
+@pytest.mark.parametrize("expression", ["{items.map(x => x)}", "items.map(x => x)"])
+def test_code_does_not_treat_jsx_callbacks_as_generic_arrows(language, expression):
+    body = f"const view = <div>(x): {expression}\n```\nafter</div>;"
+    source = f"```{language}\n{body}\n```"
 
     assert dspy.Code[language](code=source).code == body
