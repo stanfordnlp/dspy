@@ -51,5 +51,11 @@ def current_datetime() -> str:
     return "2025-07-23T09:10:10.0+00:00"
 
 
+@mcp.tool()
+def greet(name: str, greeting: str = "Hello") -> str:
+    """Greet someone with an optional greeting"""
+    return f"{greeting}, {name}!"
+
+
 if __name__ == "__main__":
     mcp.run()
