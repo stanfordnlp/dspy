@@ -71,6 +71,8 @@ The code is a simple print statement.
         'print("```")\nprint("after")',
         'print("``` and ```")\nprint("after")',
         'print("before")  # ```\nprint("after")',
+        'text = """\n```example\n"""\nprint(text)',
+        'print(f"``` {1 + 1}")\nprint("after")',
     ],
 )
 def test_code_preserves_backticks_inside_fenced_code(language, newline, body):
@@ -84,10 +86,11 @@ def test_code_preserves_backticks_inside_fenced_code(language, newline, body):
 
 
 @pytest.mark.parametrize("inline_closing", [False, True])
-def test_code_extracts_first_block(inline_closing):
+@pytest.mark.parametrize("second_language", ["python", ""])
+def test_code_extracts_first_block(inline_closing, second_language):
     body = 'print("first")' if inline_closing else 'print("```")'
     closing = "```" if inline_closing else "\n```"
-    source = f"First block:\n```python\n{body}{closing}\n\nSecond block:\n```python\nprint('second')\n```"
+    source = f"First block:\n```python\n{body}{closing}\n\nSecond block:\n```{second_language}\nprint('second')\n```"
 
     assert dspy.Code(code=source).code == body
 
@@ -124,3 +127,14 @@ def test_code_preserves_backticks_from_predict():
         prediction = dspy.Predict(GenerateCode)(question="Print a Markdown fence, then after.")
 
     assert prediction.code.code == body
+
+
+@pytest.mark.parametrize(
+    ("language", "body"),
+    [
+        ("java", 'System.out.println("```");'),
+        ("cpp", 'std::cout << "```" << std::endl;'),
+    ],
+)
+def test_code_preserves_backticks_in_other_languages(language, body):
+    assert dspy.Code[language](code=f"```{language}\n{body}\n```").code == body

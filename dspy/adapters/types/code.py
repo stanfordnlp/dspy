@@ -1,4 +1,6 @@
+import io
 import re
+import tokenize
 from typing import Any, ClassVar
 
 import pydantic
@@ -104,13 +106,25 @@ class Code(Type):
 
 def _filter_code(code: str) -> str:
     """Extract code from markdown code blocks, stripping any language identifier."""
-    # Prefer a line-delimited closing fence to backticks inside strings or comments.
+    # Tokenization keeps Python strings and comments out of fence selection,
+    # including multiline strings and fences that close on the same line as code.
     opening = re.search(r"```[^\n]*\n", code)
     if opening:
         content = code[opening.end() :]
-        fence = re.search(r"^[ \t]*```([^\n]*)$", content, re.MULTILINE)
-        if fence and not fence.group(1).strip():
-            return content[: fence.start()].strip()
+        literal_spans = []
+        try:
+            # Spaces preserve token positions without making the fences invalid Python tokens.
+            masked = content.replace("```", "   ")
+            for token in tokenize.generate_tokens(io.StringIO(masked).readline):
+                if tokenize.tok_name[token.type] in {"STRING", "COMMENT", "FSTRING_MIDDLE"}:
+                    literal_spans.append((token.start, token.end))
+        except (tokenize.TokenError, IndentationError):
+            pass
+        for fence in re.finditer("```", content):
+            offset = fence.start()
+            position = (content.count("\n", 0, offset) + 1, offset - content.rfind("\n", 0, offset) - 1)
+            if not any(start <= position < end for start, end in literal_spans):
+                return content[:offset].strip()
 
     # Retain permissive parsing for inline fences and same-line closing fences.
     # Case 1: format like:
