@@ -52,10 +52,20 @@ class EvaluationResult(Prediction):
 
     - score: An float value (e.g., 67.30) representing the overall performance
     - results: a list of (example, prediction, score) tuples for each example in devset
+    - failures: counts of examples that were not scored normally, split into
+      ``program`` (the program raised), ``metric`` (the metric raised) and
+      ``unfinished`` (never run, e.g. after ``max_errors`` was reached)
     """
 
-    def __init__(self, score: float, results: list[tuple["dspy.Example", "dspy.Example", Any]]):
-        super().__init__(score=score, results=results)
+    def __init__(
+        self,
+        score: float,
+        results: list[tuple["dspy.Example", "dspy.Example", Any]],
+        failures: dict[str, int] | None = None,
+    ):
+        if failures is None:
+            failures = {"program": 0, "metric": 0, "unfinished": 0}
+        super().__init__(score=score, results=results, failures=failures)
 
     def __repr__(self):
         return f"EvaluationResult(score={self.score}, results=<list of {len(self.results)} results>)"
@@ -78,7 +88,7 @@ class Evaluate:
         display_table: bool | int = False,
         max_errors: int | None = None,
         provide_traceback: bool | None = None,
-        failure_score: float = 0.0,
+        failure_score: float | None = 0.0,
         timeout: float = 120,
         straggler_limit: int = 3,
         save_as_csv: str | None = None,
@@ -96,7 +106,10 @@ class Evaluate:
             max_errors (Optional[int]): The maximum number of errors to allow before
                 stopping evaluation. If ``None``, inherits from ``dspy.settings.max_errors``.
             provide_traceback (Optional[bool]): Whether to provide traceback information during evaluation.
-            failure_score (float): The default score to use if evaluation fails due to an exception.
+            failure_score (Optional[float]): The score given to an example whose program or metric raised
+                an exception. Defaults to ``0.0``. Pass ``None`` to leave such examples out of the average
+                instead (their per-example score is then ``None``). Either way, the counts are reported in
+                ``EvaluationResult.failures``.
             timeout (float): Per-example straggler timeout, in seconds, passed to the underlying
                 parallel executor. When fewer than ``straggler_limit`` examples remain, any that
                 have been running for longer than ``timeout`` are resubmitted once. Set to ``0``
@@ -183,19 +196,51 @@ class Evaluate:
             straggler_limit=self.straggler_limit,
         )
 
+        metric_exceptions = []
+
         def process_item(example):
             prediction = program(**example.inputs())
-            score = metric(example, prediction)
+            try:
+                score = metric(example, prediction)
+            except Exception as e:
+                metric_exceptions.append(e)
+                raise
             return prediction, score
 
         results = executor.execute(process_item, devset)
         assert len(devset) == len(results)
 
+        failed = [r is None for r in results]
+        exceptions_map = getattr(executor, "exceptions_map", {})
+        num_metric = sum(1 for e in exceptions_map.values() if any(e is m for m in metric_exceptions))
+        num_raised = len(exceptions_map)
+        failures = {
+            "program": num_raised - num_metric,
+            "metric": num_metric,
+            "unfinished": sum(failed) - num_raised,
+        }
+        if any(failed):
+            how = (
+                "left out of the average"
+                if self.failure_score is None
+                else f"scored as failure_score={self.failure_score}"
+            )
+            logger.warning(
+                f"{sum(failed)} of {len(devset)} examples were not scored normally "
+                f"(program errors: {failures['program']}, metric errors: {failures['metric']}, "
+                f"unfinished: {failures['unfinished']}) and were {how}."
+            )
+
         results = [((dspy.Prediction(), self.failure_score) if r is None else r) for r in results]
         results = [(example, prediction, score) for example, (prediction, score) in zip(devset, results, strict=False)]
-        ncorrect, ntotal = sum(score for *_, score in results), len(devset)
+        if self.failure_score is None:
+            scores = [score for (*_, score), is_failed in zip(results, failed, strict=True) if not is_failed]
+        else:
+            scores = [score for *_, score in results]
+        ncorrect, ntotal = sum(scores), len(scores)
 
-        logger.info(f"Average Metric: {ncorrect} / {ntotal} ({round(100 * ncorrect / ntotal, 1)}%)")
+        if ntotal:
+            logger.info(f"Average Metric: {ncorrect} / {ntotal} ({round(100 * ncorrect / ntotal, 1)}%)")
 
         if display_table:
             if importlib.util.find_spec("pandas") is not None:
@@ -237,8 +282,9 @@ class Evaluate:
                 json.dump(data, f)
 
         return EvaluationResult(
-            score=round(100 * ncorrect / ntotal, 2),
+            score=round(100 * ncorrect / ntotal, 2) if ntotal else float("nan"),
             results=results,
+            failures=failures,
         )
 
     @staticmethod
