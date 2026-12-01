@@ -507,6 +507,7 @@ class ToolCalls(Type):
             data["tool_call_results"] = TypeAdapter(type(self.tool_call_results)).dump_python(
                 self.tool_call_results,
                 mode="json",
+                fallback=str,
             )
         return data
 
