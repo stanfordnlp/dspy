@@ -107,9 +107,14 @@ class ReAct(Module):
     def _make_react_signature(self) -> type[Signature]:
         fields = {}
         for name, field in self.signature.input_fields.items():
+            input_kwargs = {"desc": field.json_schema_extra.get("desc")}
+            if field.default_factory is not None:
+                input_kwargs["default_factory"] = field.default_factory
+            elif not field.is_required():
+                input_kwargs["default"] = field.default
             fields[name] = (
                 _optional_annotation(field.annotation),
-                dspy.InputField(desc=field.json_schema_extra.get("desc")),
+                dspy.InputField(**input_kwargs),
             )
 
         fields["history"] = (dspy.History, dspy.InputField())

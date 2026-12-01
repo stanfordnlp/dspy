@@ -360,3 +360,21 @@ async def test_react_v2_compatibility_name_warns_and_saved_state_loads_into_reac
         assert result.answer == 42
         assert result.termination_reason == "forced_submit"
         assert result.history.messages[0]["question"] == "6 times 7?"
+
+
+def test_react_v2_preserves_default_factory_on_rebuilt_input_fields():
+    def rnd() -> int:
+        return 4
+
+    class Add(dspy.Signature):
+        """Return y=x+1"""
+        x: int = dspy.InputField(default_factory=rnd)
+        y: int = dspy.OutputField()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        agent = dspy.ReActV2(signature=Add, tools=[])
+
+    field = agent.react.signature.input_fields["x"]
+    assert field.default_factory is rnd
+    assert field.default_factory() == 4
