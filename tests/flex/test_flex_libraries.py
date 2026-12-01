@@ -804,6 +804,16 @@ def test_what_a_wheel_installs_is_left_to_it(shop, tmp_path, monkeypatch):
     assert needed == [] and files == []
     assert "flexshop/fast.py" in {name for _, name in own}
 
+    # A checkout of it here, like the source the wheel was built from, stays here: its files would replace the wheel's.
+    (tmp_path / "flexwheel").mkdir()
+    (tmp_path / "flexwheel" / "__init__.py").write_text("VALUE = 0\n")
+    importlib.invalidate_caches()
+    sandbox_bundle._library_plans.clear()  # the plans above, made before it was here
+    _, _, own = sandbox_bundle._library_plan({}, ("flexshop.fast",))
+    assert "flexwheel/__init__.py" in {name for _, name in own}  # without the wheel, it is your own code
+    _, _, own = sandbox_bundle._library_plan({}, ("flexshop.fast", "flexwheel"), provided)
+    assert not any(name.startswith("flexwheel") for _, name in own)
+
 
 def test_a_wheel_of_a_package_the_sandbox_has_already_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_bundle, "_plan", lambda deno_dir, packages: ({}, ["pydantic"], []))

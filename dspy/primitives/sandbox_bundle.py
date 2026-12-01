@@ -538,8 +538,7 @@ def _library_plan(
             f"{', '.join(absent)} cannot be imported in this environment, so the Pyodide sandbox cannot have it. "
             "Install it here, or use an interpreter whose own environment has it."
         )
-    sources, tops = _libraries.reach(here)
-    tops -= wheel_tops
+    sources, tops = _libraries.reach(here, wheel_tops)  # a copy here of what a wheel installs would replace it
     providers = _libraries.providers()
     own = {_normalize(dist.metadata["Name"]) for dist in _distributions()}  # in the bundle already
     origins: dict[str, tuple[str | None, bool]] = dict.fromkeys(from_wheels, ("wheel", True))

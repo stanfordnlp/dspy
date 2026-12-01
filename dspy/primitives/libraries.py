@@ -148,15 +148,17 @@ _digests: dict[tuple[str, int, int], str] = {}
 # -- what libraries reach ---------------------------------------------------------------------------------------------
 
 
-def reach(modules: Iterable[str]) -> tuple[dict[str, Path], set[str]]:
+def reach(modules: Iterable[str], elsewhere: Iterable[str] = ()) -> tuple[dict[str, Path], set[str]]:
     """What importing ``modules`` leads to in this environment, read from their source without importing them.
 
     Returns the source files of code that no installed package provides (a project's own), by their path relative
     to the folder of their top-level package, and the top-level names of the installed packages they import.
     Imports are followed through the project's own files only: an installed package stands for itself and for what
     its metadata requires (``requirements``). An import inside a function counts. An import by a computed name is
-    not seen: name such a module among ``modules``.
+    not seen: name such a module among ``modules``. An import of a top-level module that comes from ``elsewhere``,
+    like a wheel, is passed over, even where this environment has a copy of it.
     """
+    elsewhere = set(elsewhere)
     known = providers()
     tops: dict[str, tuple[str | None, list[Path]]] = {}
     files: dict[str, Path] = {}
@@ -169,6 +171,8 @@ def reach(modules: Iterable[str]) -> tuple[dict[str, Path], set[str]]:
             continue
         seen.add(name)
         parts = name.split(".")
+        if parts[0] in elsewhere:
+            continue
         if parts[0] not in tops:
             tops[parts[0]] = _resolve(parts[0], known)
         kind, roots = tops[parts[0]]
