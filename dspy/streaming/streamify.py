@@ -192,10 +192,11 @@ def streamify(
         callbacks.append(status_streaming_callback)
 
     async def generator(args, kwargs, stream: "MemoryObjectSendStream"):
-        with settings.context(send_stream=stream, callbacks=callbacks, stream_listeners=stream_listeners):
-            prediction = await program(*args, **kwargs)
+        async with stream:
+            with settings.context(send_stream=stream, callbacks=callbacks, stream_listeners=stream_listeners):
+                prediction = await program(*args, **kwargs)
 
-        await stream.send(prediction)
+            await stream.send(prediction)
 
     async def async_streamer(*args, **kwargs):
         try:
@@ -212,7 +213,7 @@ def streamify(
 
     async def _stream_program(args, kwargs):
         send_stream, receive_stream = anyio.create_memory_object_stream(16)
-        async with anyio.create_task_group() as tg, send_stream, receive_stream:
+        async with anyio.create_task_group() as tg, receive_stream:
             tg.start_soon(generator, args, kwargs, send_stream)
 
             async for value in receive_stream:
