@@ -19,6 +19,20 @@ Delta = StreamingChoices = ModelResponseStream = dict
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("result", [[dspy.Prediction(answer="one")], None])
+async def test_streamify_finishes_after_a_non_prediction_result(result):
+    class Batch(dspy.Module):
+        def forward(self):
+            return result
+
+    stream = dspy.streamify(Batch())()
+    with anyio.fail_after(2):
+        assert await anext(stream) == result
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+
+@pytest.mark.anyio
 async def test_streamify_yields_expected_response_chunks(openai_test_server):
     api_base, _ = openai_test_server
     lm = dspy.LM(
