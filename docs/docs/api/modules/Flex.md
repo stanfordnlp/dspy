@@ -136,11 +136,13 @@ The optimizer can then wire your tools into `dspy.RLM(..., tools=[...])` / `dspy
 
 ## Your Own Libraries
 
-The code can also import your own code, such as your project's abstractions or your company's SDK. Pass it as `libraries`:
+The code can also import your own code, such as your project's abstractions or your company's SDK. Name it among the `libraries` of the interpreter the code runs in, once for your project:
 
 ```python
 import shopkit                      # a package of your project
 from shopkit.cart import Cart
+
+dspy.configure(interpreter_factory=lambda: dspy.PythonInterpreter(libraries=[shopkit]))
 
 class Checkout(dspy.Signature):
     """Total an order."""
@@ -148,10 +150,10 @@ class Checkout(dspy.Signature):
     cart: Cart = dspy.InputField()
     total_cents: int = dspy.OutputField()
 
-checkout = dspy.Flex(Checkout, libraries=[shopkit])
+checkout = dspy.Flex(Checkout)
 ```
 
-A library is a module, or a single class or function, to point the optimizer at one part of a large package (`libraries=[Cart, shopkit.vat_rate]`). A name works too, for a library that only the interpreter has: `"shopkit.pricing"`, or `"shopkit.cart:Cart"` for a class.
+A library is a module, or a single class or function, to point the optimizer at one part of a large package (`libraries=[Cart, shopkit.vat_rate]`). A name works too, for a library that only the interpreter has: `"shopkit.pricing"`, or `"shopkit.cart:Cart"` for a class. A `Flex` that needs other libraries than the rest of your project gets an `interpreter_factory` of its own.
 
 The interpreter makes the libraries importable, and everything else follows from what it has:
 
@@ -161,11 +163,12 @@ The interpreter makes the libraries importable, and everything else follows from
 
 Where the code runs decides what a library can do there:
 
-- `dspy.PythonInterpreter` (the default) copies what the libraries reach into its sandbox, and no more: the Python source files of your own code that importing them leads to, and the installed packages those import, as your environment has them where Pyodide can run them, otherwise as Pyodide builds them. Imports are read from the source, so one made by a computed name is not seen: name such a module among the libraries. Of your own code, only code is copied. A data file next to it may hold anything, so it stays on the host: a library that reads data files of its own gets them as an input or through a tool, or runs in another interpreter. A library with compiled code that Pyodide doesn't ship is refused with an error. The sandbox runs Pyodide's Python, and Pyodide's version of a compiled package and of what needs one, which can differ from your environment's: a warning names each of those the libraries reach. It has no network or host files: anything that needs them goes through your [tools](#tools).
-- `dspy.LocalInterpreter` imports the libraries from your environment, so any library works, with your credentials, network and files. It isolates nothing.
-- An interpreter of your own is taken to have the libraries in its environment. If it has to do something to provide them, it defines `provide_libraries(modules)`.
+- `dspy.PythonInterpreter` copies what the libraries reach into its sandbox, and no more: the Python source files of your own code that importing them leads to, and the installed packages those import, as your environment has them where Pyodide can run them, otherwise as Pyodide builds them. Imports are read from the source, so one made by a computed name is not seen: name such a module among the libraries. Of your own code, only code is copied. A data file next to it may hold anything, so it stays on the host: a library that reads data files of its own gets them as an input or through a tool, or runs in another interpreter. The sandbox runs Pyodide's Python, and Pyodide's version of a compiled package and of what needs one, which can differ from your environment's: a warning names each of those the libraries reach. It has no network or host files: anything that needs them goes through your [tools](#tools).
+- A package with compiled code that Pyodide doesn't ship goes into the sandbox as a wheel built for its Pyodide. Build one with `pyodide build` (from the `pyodide-build` package) in the package's source, and add the `.whl` file to the libraries: `dspy.PythonInterpreter(libraries=[shopkit, "wheels/fastcrc-1.0-cp313-cp313-pyemscripten_2025_0_wasm32.whl"])`. A wheel is installed as it is, without what it requires, and is not documented for the optimizer: name its modules among the libraries for that. Without the wheel, an error names a library with such code, and a warning each package it imports that has some.
+- `dspy.LocalInterpreter(libraries=[shopkit])` imports the libraries from your environment, so any library works, with your credentials, network and files. It isolates nothing, so run it in a VM rather than on your own machine.
+- An interpreter of your own names its libraries as `libraries`, if it has any.
 
-A `dspy.InterpreterPool` needs no setup for libraries: a `Flex` tells the pool it uses, which starts its interpreters with them from then on.
+A `dspy.InterpreterPool` of interpreters with libraries starts each with them: `dspy.InterpreterPool(lambda: dspy.PythonInterpreter(libraries=[shopkit]))`.
 
 ### What the code was validated against
 
@@ -179,7 +182,7 @@ optimized.environment
 #  "sources": {"shopkit": {"shopkit/cart.py": "ece11f4c56706929", "shopkit/vat.py": "cd0a1b3c5df5ba96", ...}}}
 ```
 
-`dspy.GEPA` records it for the code it returns. It is saved with the program, and forgotten when the code changes. It covers what the libraries you declared reach, so declare everything the code imports. The first call of a program whose recorded environment differs from the one it now runs in warns, once, and says what differs:
+`dspy.GEPA` records it for the code it returns. It is saved with the program, and forgotten when the code changes. It covers what the libraries you named reach, so name everything the code imports. The first call of a program whose recorded environment differs from the one it now runs in warns, once, and says what differs:
 
 ```text
 dspy.Flex Checkout: its code was validated against another environment (shopkit/vat.py changed). Run your
@@ -223,13 +226,14 @@ The interpreter is a **runtime dependency and is not serialized**. Reconstructin
 
 The saved state also holds the [environment the code was validated against](#what-the-code-was-validated-against), if one is recorded: what the libraries resolved to in the interpreter, and a fingerprint of each tool. A program loaded from JSON or from a pickle warns on its first call when that differs from the environment it now runs in.
 
+It holds the interpreter's libraries too, each wheel with a hash of its contents. A loaded program whose interpreter is the default `dspy.PythonInterpreter` runs it with them, so `dspy.Flex(signature)` and `load` are all it takes. An interpreter of yours must have them: on its first call, a loaded program refuses one that lacks a library, or has another wheel of one, and says which. Once the code changes, as when you optimize it again, what it was validated with no longer holds, and nothing is refused.
+
 ## Constructor Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `signature` | `str \| Signature` | required | Declares the module's inputs and outputs (e.g. `"invoice -> total_cents: int"`). |
 | `tools` | `list[Callable \| dspy.Tool]` | `None` | Tools the generated code may call. With tools, the baseline is a `dspy.RLM`; without, a `dspy.Predict`. |
-| `libraries` | `list[module \| class \| function \| str]` | `None` | What the generated code may import besides dspy and the standard library. See [Your Own Libraries](#your-own-libraries). |
 | `interpreter_factory` | `Callable[[], CodeInterpreter]` | `PythonInterpreter` | Zero-arg factory returning a fresh `CodeInterpreter` for each interpreter session; defaults to `dspy.PythonInterpreter` (needs Deno), and `dspy.configure(interpreter_factory=...)` replaces that default. A bare interpreter instance is not accepted. Supported Python, libraries, and security boundaries are interpreter-dependent. |
 | `max_predictor_calls` | `int \| None` | `100` | Maximum number of LM calls the generated code can make in one `forward`, a guard against runaway loops. `None` removes the limit. |
 

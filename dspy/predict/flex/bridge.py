@@ -6,7 +6,7 @@ every ``forward``:
 1. creates a fresh interpreter from the Flex's ``interpreter_factory``, or from
    ``dspy.settings.interpreter_factory`` when Flex uses its default (``BridgeRuntime.forward``);
 2. imports the real dspy there, wired to the host by a ``SandboxSession`` (``dspy.primitives.facade``) over the
-   Flex's tools, custom types and LM-call budget, with the Flex's libraries importable;
+   Flex's tools, custom types and LM-call budget, with the interpreter's libraries importable;
 3. imports the program's files (``module_src``) as a package and drives its ``forward`` with the call's inputs.
 
 User tools passed to ``dspy.Flex(tools=...)`` are bound by name so sandbox code can call them
@@ -27,7 +27,7 @@ from pydantic import TypeAdapter
 import dspy
 from dspy.adapters.utils import annotation_allows_none
 from dspy.predict.flex import program
-from dspy.primitives.code_interpreter import CodeInterpreterError, _create_interpreter
+from dspy.primitives.code_interpreter import CodeInterpreterError, _create_interpreter, resolve_interpreter_factory
 from dspy.primitives.facade import SandboxSession, _typed, from_wire
 from dspy.primitives.sandbox_guest import CALL_TOOL
 
@@ -97,21 +97,41 @@ class BridgeRuntime:
             ctx.context_names(),
             custom_types=ctx.custom_types(),
             reserve=_Budget(self._max_predictor_calls).reserve,
-            interpreter_factory=self._factory,
-            libraries=ctx.library_modules(),
+            interpreter_factory=self._flex._factory(),
             tool_calls=tool_calls,
         )
 
-    def run(self, code: str, variables: dict[str, Any]) -> Any:
-        """Run ``code`` in a fresh interpreter set up as a forward's, with dspy and the libraries importable, and
-        return what it evaluates to."""
-        session = self.session()
-        interp = _create_interpreter(self._factory, self._flex._flex_ctx.library_modules())
-        try:
-            session.install(interp, import_dspy=True)
+    def interpreter(self) -> Any:
+        """A fresh interpreter for the Flex's code (``Flex._factory``)."""
+        return _create_interpreter(self._flex._factory())
+
+    def inspect(self, use: Callable[[Any, Callable[[str, dict[str, Any]], Any]], Any]) -> Any:
+        """``use(interpreter, execute)`` with a fresh interpreter for the Flex's code, where ``execute(code,
+        variables)`` runs ``code`` once dspy is set up there, as for a forward, and returns what it evaluates to. That
+        happens only if it is called. The default interpreter names no libraries, so it is not even made: ``use``
+        gets ``None``, and an interpreter is made if it calls ``execute`` all the same."""
+        from dspy.primitives.python_interpreter import PythonInterpreter
+
+        factory = self._flex._factory()
+        interp = None if resolve_interpreter_factory(factory) is PythonInterpreter else _create_interpreter(factory)
+        session = None
+
+        def execute(code: str, variables: dict[str, Any]) -> Any:
+            nonlocal interp, session
+            if interp is None:
+                interp = _create_interpreter(factory)
+            if session is None:
+                session = self.session()
+                session.install(interp, import_dspy=True)
             return interp.execute(code, variables=variables)
+
+        try:
+            return use(interp, execute)
         finally:
-            self._close(session, interp)
+            if session is not None:
+                session.close()
+            if interp is not None:
+                self._shutdown(interp)
 
     def test(self, module_src: str) -> dict[str, Any]:
         """Import the program ``module_src`` and run its tests in a fresh interpreter set up as a forward's, where
@@ -121,11 +141,11 @@ class BridgeRuntime:
             ctx.context_names(),
             custom_types=ctx.custom_types(),
             reserve=_refuse("call the LM"),
-            interpreter_factory=self._factory,
-            libraries=ctx.library_modules(),
+            interpreter_factory=self._flex._factory(),
         )
-        interp = _create_interpreter(self._factory, ctx.library_modules())
+        interp = self.interpreter()
         try:
+            self._flex._check_libraries(interp)
             session.install(interp, import_dspy=True)
             interp.tools[CALL_TOOL] = _refuse("call a tool")
             code = (
@@ -138,9 +158,13 @@ class BridgeRuntime:
             self._close(session, interp)
         return json.loads(result) if isinstance(result, str) else result
 
-    @staticmethod
-    def _close(session: SandboxSession, interp: Any) -> None:
+    @classmethod
+    def _close(cls, session: SandboxSession, interp: Any) -> None:
         session.close()
+        cls._shutdown(interp)
+
+    @staticmethod
+    def _shutdown(interp: Any) -> None:
         try:
             interp.shutdown()
         except Exception:
@@ -151,8 +175,9 @@ class BridgeRuntime:
         inputs = {name: _typed(value, fields.get(name)) for name, value in inputs.items()}
         tool_calls: list[dict[str, Any]] = []
         session = self.session(tool_calls)
-        interp = _create_interpreter(self._factory, self._flex._flex_ctx.library_modules())
+        interp = self.interpreter()
         try:
+            self._flex._check_libraries(interp)
             session.install(interp, import_dspy=True)
             self._flex._check_environment_once(interp)
             code = (

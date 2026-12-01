@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 import logging
 import threading
+from pathlib import Path
 from typing import Any, Callable
 
 from dspy.adapters.types.tool import Tool
@@ -21,7 +23,7 @@ from dspy.primitives.code_interpreter import (
     _validate_interpreter_factory,
     resolve_interpreter_factory,
 )
-from dspy.primitives.libraries import spec_of
+from dspy.primitives.libraries import specs_of, wheel_digest, wheels_of
 from dspy.primitives.module import Module
 from dspy.primitives.python_interpreter import PythonInterpreter
 from dspy.signatures.signature import Signature, ensure_signature
@@ -54,20 +56,18 @@ class Flex(Module, Parameter):
     The optimizer-authored code runs isolated; only provided-tool calls and LM calls go back to the
     host, which makes the real LM calls.
 
-    The code can also import your own code, such as your project's abstractions or an SDK: pass it as ``libraries``.
-    The interpreter makes them importable, the optimizer gets their API as the interpreter has them, next to DSPy's
-    modules, and writes code that uses what fits. What the code was validated against is recorded with it
-    (``environment``): each package's version and a hash of each of your own source files the libraries reach, read
-    in the interpreter. Running it next to something else warns once, and ``check_environment`` lists what differs.
+    The code can also import your own code, such as your project's abstractions or an SDK: name it among the
+    interpreter's ``libraries``, once for every module that runs there, as in
+    ``dspy.configure(interpreter_factory=lambda: dspy.PythonInterpreter(libraries=[shopkit]))``. The interpreter makes
+    them importable, the optimizer gets their API as the interpreter has them, next to DSPy's modules, and writes code
+    that uses what fits. What the code was validated against is recorded with it (``environment``): each package's
+    version and a hash of each of your own source files the libraries reach, read in the interpreter. Running it next
+    to something else warns once, and ``check_environment`` lists what differs. The libraries are saved with the code:
+    a loaded module runs its default interpreter with them, and refuses one of yours that lacks one of them.
 
     Args:
         signature: A ``dspy.Signature`` class or string declaring inputs/outputs.
         tools: ``dspy.Tool`` instances or named callables.
-        libraries: What the code may import besides dspy and the standard library: modules, or single classes and
-            functions, to point it at one part of a large package. A name works too (``"shopkit.pricing"``, or
-            ``"shopkit.cart:Cart"`` for a class), for a library only the interpreter has. A value of a library's
-            class is an object of that class in the interpreter. Whatever needs your network, credentials or state
-            stays a tool.
         interpreter_factory: Zero-argument callable returning a fresh ``CodeInterpreter`` for each
             interpreter session. Defaults to ``dspy.PythonInterpreter`` (sandbox, requires Deno).
             ``dspy.configure(interpreter_factory=...)`` replaces the default.
@@ -80,7 +80,6 @@ class Flex(Module, Parameter):
         signature: Any,
         *,
         tools: list[Any] | None = None,
-        libraries: list[Any] | None = None,
         interpreter_factory: Callable[[], CodeInterpreter] = PythonInterpreter,
         max_predictor_calls: int | None = 100,
     ):
@@ -88,14 +87,13 @@ class Flex(Module, Parameter):
 
         self._signature_cls = ensure_signature(signature)
         self._name = getattr(self._signature_cls, "__name__", None) or "Flex"
-        self._flex_ctx = FlexContext(
-            signature_cls=self._signature_cls,
-            tools=list(tools or []),
-            libraries=list(dict.fromkeys(spec_of(library) for library in libraries or [])),
-        )
+        self._flex_ctx = FlexContext(signature_cls=self._signature_cls, tools=list(tools or []))
 
         self._module_src: str | None = None
         self._environment: dict[str, Any] | None = None
+        # The libraries of the interpreter the code was validated in: their specs, and each wheel by name, path and
+        # hash (``_libraries_of``). Saved with the code, and kept when it changes, as the interpreter it runs in is.
+        self._libraries: list[Any] | None = None
         self.lm = None
 
         _validate_interpreter_factory(interpreter_factory)
@@ -116,7 +114,7 @@ class Flex(Module, Parameter):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
         self.__dict__.setdefault("_environment", None)  # a module pickled before it recorded one
-        self._flex_ctx.__dict__.setdefault("libraries", [])
+        self.__dict__.setdefault("_libraries", None)
         self._rebuild_bridge()
         if self._module_src is not None:
             self._bridge.bind(self._module_src, self._class_name())
@@ -143,23 +141,26 @@ class Flex(Module, Parameter):
         file of your own code they reach (``sources``), and a fingerprint of each tool (``tools``).
 
         ``dspy.GEPA`` records it for the code it returns, and ``pin`` records it for the code as it is now. It is
-        saved with the module and forgotten when the code changes.
+        saved with the module and forgotten when the code changes. The interpreter's libraries are saved with it.
         """
         return copy.deepcopy(self._environment)
 
     def pin(self) -> dict[str, Any] | None:
-        """Record the environment the code runs in now as the one it was validated against, and return it.
+        """Record the environment the code runs in now, and the interpreter's libraries, as what it was validated
+        against, and return the environment.
 
-        Call it when your evaluation still passes after a change that ``check_environment`` reported. With
-        ``libraries``, this asks an interpreter.
+        Call it when your evaluation still passes after a change that ``check_environment`` reported, or after you
+        changed the interpreter's libraries. With libraries, this asks an interpreter.
         """
-        self._environment = self._resolve_environment() or None
+        record, libraries = self._resolve()
+        self._environment = record or None
+        self._libraries = libraries or None
         return self.environment
 
     def check_environment(self) -> list[str]:
         """What differs between the recorded environment and the one the code runs in now, in words, such as
-        ``"shopkit/vat.py changed"`` or ``"regex is 2026.7.19, was 2024.11.6"``. Empty if nothing differs or nothing
-        is recorded. With ``libraries``, this asks an interpreter.
+        ``"shopkit/vat.py changed"`` or ``"regex is 2026.7.19, was 2024.11.6"``, or a library the interpreter no
+        longer names. Empty if nothing differs or nothing is recorded. With libraries, this asks an interpreter.
 
         The first call of the module after loading does the same and warns. In CI, assert that this is empty.
         """
@@ -178,6 +179,8 @@ class Flex(Module, Parameter):
         }
         if self._environment:
             state["environment"] = copy.deepcopy(self._environment)
+        if self._libraries:
+            state["libraries"] = copy.deepcopy(self._libraries)
         return state
 
     def load_state(self, state: dict[str, Any], *, allow_unsafe_lm_state: bool = False) -> None:
@@ -194,44 +197,100 @@ class Flex(Module, Parameter):
             self.lm = None
         environment = state.get("environment")
         self._environment = copy.deepcopy(environment) if isinstance(environment, dict) and environment else None
+        libraries = state.get("libraries")
+        self._libraries = copy.deepcopy(libraries) if isinstance(libraries, list) and libraries else None
 
-    def _ask(self, question: str, argument: Any, interpreter: Any = None) -> str:
-        """What ``dspy.primitives.libraries`` answers to ``question`` in the interpreter this module's code runs in:
-        in ``interpreter``, one set up for a forward, or else in a new one."""
-        code, variables = _ASK.format(question=question), {"__dspy_argument": argument}
-        if interpreter is None:
-            answer = self._bridge.run(code, variables)
-        else:
-            answer = interpreter.execute(code, variables=variables)
+    @staticmethod
+    def _ask(question: str, argument: Any, execute: Callable[[str, dict[str, Any]], Any]) -> str:
+        """What ``dspy.primitives.libraries`` answers to ``question`` in an interpreter set up for this module's code,
+        whose ``execute`` runs code there."""
+        answer = execute(_ASK.format(question=question), {"__dspy_argument": argument})
         if not isinstance(answer, str):
             raise CodeInterpreterError(f"The interpreter did not describe its environment (it returned {answer!r}).")
         return answer
 
-    def _library_reference(self) -> str | None:
-        """The libraries' API as the interpreter has them, for the code optimizer."""
-        libraries = self._flex_ctx.libraries
-        return self._ask("reference", libraries) if libraries else None
+    def _library_reference(self) -> tuple[list[str], str | None]:
+        """The interpreter's libraries (their specs), and their API as the interpreter has them, for the code
+        optimizer. An interpreter that names none is not started."""
 
-    def _resolve_environment(self) -> dict[str, Any]:
-        """What the code runs against now: what the libraries resolve to in the interpreter, and each tool's
-        fingerprint."""
-        libraries = self._flex_ctx.libraries
-        record: dict[str, Any] = json.loads(self._ask("describe", libraries)) if libraries else {}
+        def ask(interpreter: Any, execute: Callable[[str, dict[str, Any]], Any]) -> tuple[list[str], str | None]:
+            specs = specs_of(interpreter)
+            return specs, self._ask("reference", specs, execute) if specs else None
+
+        return self._bridge.inspect(ask)
+
+    def _resolve(self) -> tuple[dict[str, Any], list[Any]]:
+        """What the code runs against now: what the interpreter's libraries resolve to there and each tool's
+        fingerprint, and the libraries themselves, to save with the code (``_libraries_of``)."""
+
+        def ask(interpreter: Any, execute: Callable[[str, dict[str, Any]], Any]) -> tuple[dict[str, Any], list[Any]]:
+            libraries = _libraries_of(interpreter)
+            # With wheels alone, the record has the interpreter's Python, so that they are checked too.
+            record: dict[str, Any] = json.loads(self._ask("describe", specs_of(interpreter), execute)) if libraries else {}
+            return record, libraries
+
+        record, libraries = self._bridge.inspect(ask)
         if tools := {name: _fingerprint(tool) for name, tool in self._flex_ctx.context_names().items()}:
             record["tools"] = tools
-        return record
+        return record, libraries
+
+    def _resolve_environment(self) -> dict[str, Any]:
+        """What the code runs against now (see ``_resolve``)."""
+        return self._resolve()[0]
+
+    def _library_changes(self, interpreter: Any) -> list[str]:
+        """The libraries saved with the code that ``interpreter`` lacks or has another wheel of."""
+        if not self._libraries:
+            return []
+        specs = set(specs_of(interpreter))
+        wheels = {wheel.name: wheel for wheel in wheels_of(interpreter)}
+        changes = []
+        for library in self._libraries:
+            if isinstance(library, str):
+                if library not in specs:
+                    changes.append(f"{library} is not among its interpreter's libraries")
+            elif isinstance(library, dict) and isinstance(library.get("wheel"), str):
+                wheel = wheels.get(library["wheel"])
+                if wheel is None:
+                    changes.append(f"{library['wheel']} is not among its interpreter's libraries")
+                elif wheel_digest(wheel) != library.get("sha256"):
+                    changes.append(f"{library['wheel']} changed")
+        return changes
+
+    def _check_libraries(self, interpreter: Any) -> None:
+        """Refuse to run the code in ``interpreter`` if it lacks a library the code was validated with, or has
+        another wheel of one. Once the code changes, what it was validated with no longer holds, and nothing is
+        refused."""
+        if not self._environment or not (changes := self._library_changes(interpreter)):
+            return
+        named = [library if isinstance(library, str) else library.get("wheel") for library in self._libraries or ()]
+        raise CodeInterpreterError(
+            f"dspy.Flex {self._name}: its code was validated with the libraries {', '.join(map(str, named))}, and its "
+            f"interpreter differs: {'; '.join(changes)}. Give the interpreter those libraries, as in "
+            "dspy.PythonInterpreter(libraries=[...]); if your evaluation passes in this one, call pin(); or optimize "
+            "the module again."
+        )
 
     def _changes(self, interpreter: Any = None) -> list[str]:
-        """How the environment the code runs in now differs from the recorded one."""
+        """How the environment the code runs in now differs from the recorded one: in ``interpreter``, one set up for
+        a forward, or else in a new one."""
         record = self._environment
         if not record:
             return []
-        changes: list[str] = []
-        if "python" in record and not self._flex_ctx.libraries:
-            changes.append("it was validated with libraries, and now has none")
-        elif "python" in record:
-            found = json.loads(self._ask("verify", record, interpreter))
-            changes += differences(record, found["python"], found["versions"], found["hashes"])
+
+        def compare(interpreter: Any, execute: Callable[[str, dict[str, Any]], Any]) -> list[str]:
+            if "python" in record and not _libraries_of(interpreter):
+                return ["it was validated with libraries, and now has none"]
+            changes = self._library_changes(interpreter)
+            if "python" in record:
+                found = json.loads(self._ask("verify", record, execute))
+                changes += differences(record, found["python"], found["versions"], found["hashes"])
+            return changes
+
+        if interpreter is None:
+            changes = self._bridge.inspect(compare)
+        else:
+            changes = compare(interpreter, lambda code, variables: interpreter.execute(code, variables=variables))
         tools = {name: _fingerprint(tool) for name, tool in self._flex_ctx.context_names().items()}
         for name, was in (record.get("tools") or {}).items():
             if name not in tools:
@@ -240,11 +299,13 @@ class Flex(Module, Parameter):
                 changes.append(f"tool {name} changed")
         return changes
 
-    def _comparison(self) -> Any:
-        """What the outcome of ``_changes`` depends on: the record, the libraries and tools this module has now, and
-        where its interpreters come from. Two modules alike in all of these would be told the same."""
+    def _comparison(self, interpreter: Any) -> Any:
+        """What the outcome of ``_changes`` in ``interpreter`` depends on: the record, the libraries saved with it and
+        those of the interpreter, the tools this module has now, and where its interpreters come from. Two modules
+        alike in all of these would be told the same."""
         tools = {name: _fingerprint(tool) for name, tool in self._flex_ctx.context_names().items()}
-        described = json.dumps([self._environment, self._flex_ctx.libraries, tools], sort_keys=True, default=str)
+        has = _libraries_of(interpreter)
+        described = json.dumps([self._environment, self._libraries, has, tools], sort_keys=True, default=str)
         factory = resolve_interpreter_factory(self._interpreter_factory)
         try:
             hash(factory)
@@ -258,7 +319,7 @@ class Flex(Module, Parameter):
         if not self._environment:
             return
         try:
-            key = self._comparison()
+            key = self._comparison(interpreter)
             with _checked_lock:
                 if key in _checked:
                     return
@@ -333,6 +394,13 @@ class Flex(Module, Parameter):
         base = self._name if (self._name and self._name.isidentifier()) else "Flex"
         return f"{base}Module"
 
+    def _factory(self) -> Callable[[], Any]:
+        """The interpreter factory for this module's code: its own, or the configured one, but for the default
+        interpreter of a module whose libraries were saved with its code (``_libraries``), which gets them."""
+        if self._libraries and resolve_interpreter_factory(self._interpreter_factory) is PythonInterpreter:
+            return functools.partial(PythonInterpreter, libraries=library_arguments(self._libraries))
+        return self._interpreter_factory
+
     def _bind_code(self, module_src: str) -> None:
         self._bridge.bind(module_src, self._class_name())
         if module_src != self._module_src:
@@ -381,3 +449,19 @@ def _fingerprint(tool: Any) -> str:
     tool = tool if isinstance(tool, Tool) else Tool(tool)
     described = json.dumps([tool.name, tool.desc, tool.args], sort_keys=True, default=str)
     return hashlib.sha256(described.encode()).hexdigest()[:12]
+
+
+def _libraries_of(interpreter: Any) -> list[Any]:
+    """An interpreter's libraries as they are saved with the code: each spec, and each wheel by file name, path and
+    hash, so that a loaded module can give its default interpreter the same and tell another wheel from it."""
+    wheels = [{"wheel": wheel.name, "path": str(wheel), "sha256": wheel_digest(wheel)} for wheel in wheels_of(interpreter)]
+    return [*specs_of(interpreter), *wheels]
+
+
+def library_arguments(libraries: list[Any]) -> list[Any]:
+    """What ``PythonInterpreter(libraries=...)`` takes for libraries saved with the code (``_libraries_of``)."""
+    return [
+        library if isinstance(library, str) else Path(library["path"])
+        for library in libraries
+        if isinstance(library, str) or (isinstance(library, dict) and isinstance(library.get("path"), str))
+    ]

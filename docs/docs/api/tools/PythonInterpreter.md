@@ -41,8 +41,9 @@ Pyodide's build. `dspy.Flex` and `dspy.RLM` call it on the interpreters they cre
 snapshot of one that has already imported dspy, which DSPy records once per dspy source, so it starts faster than a
 plain one. To start interpreters before they are needed, see [`InterpreterPool`](InterpreterPool.md).
 
-`provide_libraries(modules)` adds modules of your own environment to that bundle, with what they reach, as
-[`dspy.Flex(libraries=...)`](../modules/Flex.md#your-own-libraries) asks for its code.
+`libraries=[...]` adds your own code to that bundle: modules of your environment, with what they reach, and wheels
+built for its Pyodide, for a compiled package Pyodide doesn't ship. Code in the sandbox can then import them, and a
+[`dspy.Flex`](../modules/Flex.md#your-own-libraries) that runs there documents them for its optimizer.
 
 ## Execution Instructions
 
@@ -61,7 +62,6 @@ factory without it remains valid and uses RLM's generic action prompt.
             - __call__
             - execute
             - provide_dspy
-            - provide_libraries
             - shutdown
             - start
         show_source: true

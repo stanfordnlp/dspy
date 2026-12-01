@@ -34,7 +34,10 @@ def flex_task_context(student_module) -> tuple[dict[str, str], dict[str, str]]:
             task_descriptions[path] = ctx.render_signature_spec()
             # The libraries' API is read in the submodule's interpreter, which may have other versions than this
             # process. One the interpreter cannot import fails here, before any budget is spent.
-            context_blurbs[path] = ctx.render_context_blurb(sandboxed=True, library_reference=sub._library_reference())
+            libraries, reference = sub._library_reference()
+            context_blurbs[path] = ctx.render_context_blurb(
+                sandboxed=True, libraries=libraries, library_reference=reference
+            )
     return task_descriptions, context_blurbs
 
 

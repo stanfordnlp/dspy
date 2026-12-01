@@ -14,12 +14,10 @@ from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
 
 @dataclass
 class FlexContext:
-    """Signature, tools and libraries that the baseline and code-optimization prompts render from."""
+    """Signature and tools that the baseline and code-optimization prompts render from."""
 
     signature_cls: type
     tools: list[Any] = field(default_factory=list)
-    # What the code may import besides dspy and the standard library, as ``dspy.primitives.libraries`` names each.
-    libraries: list[str] = field(default_factory=list)
 
     def context_names(self) -> dict[str, Any]:
         """Names to inject into the exec globals for the generated code."""
@@ -120,14 +118,12 @@ class FlexContext:
             _collect_custom_types(finfo.annotation, out)
         return out
 
-    def library_modules(self) -> list[str]:
-        """The modules the libraries are imported from."""
-        return [module_of(spec) for spec in self.libraries]
-
-    def render_context_blurb(self, sandboxed: bool = False, library_reference: str | None = None) -> str:
-        """The tools, libraries and execution notes the code optimizer is told about. ``library_reference`` is the
-        libraries' API as the module's interpreter has them (``Flex`` reads it there); without it they are listed by
-        how they are imported."""
+    def render_context_blurb(
+        self, sandboxed: bool = False, libraries: list[str] | tuple[str, ...] = (), library_reference: str | None = None
+    ) -> str:
+        """The tools, libraries and execution notes the code optimizer is told about. ``libraries`` are the specs the
+        module's interpreter names, and ``library_reference`` their API as the interpreter has them (``Flex`` reads
+        both there); without it they are listed by how they are imported."""
         parts: list[str] = []
         if self.tools:
             tool_lines: list[str] = []
@@ -137,11 +133,11 @@ class FlexContext:
                 tdesc = tdesc.strip().splitlines()[0] if tdesc else ""
                 tool_lines.append(f"  - {tname}: {tdesc}")
             parts.append("Available tools (in scope by name):\n" + "\n".join(tool_lines))
-        if self.libraries:
+        if libraries:
             listed = "\n".join(
                 f"  - from {module_of(spec)} import {spec.partition(':')[2].split('.')[0]}" if ":" in spec
                 else f"  - import {spec}"
-                for spec in self.libraries
+                for spec in libraries
             )
             parts.append(
                 "Libraries the module may import, with an import at the top of the module. Use them for what they "
@@ -154,7 +150,7 @@ class FlexContext:
                 "define inside the module run in the sandbox. Either kind can be called directly in forward "
                 "or passed to dspy.ReAct/dspy.RLM."
             )
-            modules = self.library_modules()
+            modules = [module_of(spec) for spec in libraries]
             if custom := [name for name, t in self.custom_types().items() if _is_user_type(t, modules)]:
                 parts.append(
                     f"In the sandbox, values of {', '.join(sorted(custom))} are plain data, the JSON the type writes, "

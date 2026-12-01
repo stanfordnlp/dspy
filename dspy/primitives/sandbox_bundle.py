@@ -9,9 +9,9 @@ that executes no sandboxed code byte-compiles each archive once, so sandboxes st
   network to install packages with. It holds dspy and every package its installed metadata says it needs, each as
   this environment has it where it can (``_origin``), otherwise as Pyodide builds it (checked against Pyodide's lock
   file), and the packages of Pyodide's ``PythonInterpreter(sandbox_packages=...)`` asks for, by default Pillow, for
-  ``dspy.Image.to_pil``. The libraries a ``dspy.Flex`` module's code may import
-  (``PythonInterpreter.provide_libraries``) add the installed packages they reach, and a warning names each of those
-  whose version there differs from this environment's. There is one per set of sources and packages.
+  ``dspy.Image.to_pil``. The libraries an interpreter names (``PythonInterpreter(libraries=...)``) add the installed
+  packages they reach, and a warning names each of those whose version there differs from this environment's, and
+  the wheels it names, unpacked as they are. There is one per set of sources, packages and wheels.
 - ``dspy-<digest>-<stamp>.snap``: the memory of a sandbox that has installed that bundle and imported dspy, which a
   new one restores instead of doing both. There is one per bundle and standard library archive.
 - ``dspy-libraries-<digest>.libs``: the Python source files of the user's own code that those libraries reach, and
@@ -121,12 +121,15 @@ def prepare_bundle(
     root: Path | None = None,
     packages: tuple[str, ...] = (),
     libraries: tuple[str, ...] = (),
+    wheels: tuple[Path, ...] = (),
 ) -> Path:
-    """Return the dspy bundle for the current sources, with ``packages`` of Pyodide's and what they need, and the
-    installed packages the ``libraries`` (modules of this environment) reach, building it in ``root`` (by default the
-    cache) if it is missing. ``prepare_libraries`` has the source files they reach. Thread-safe."""
+    """Return the dspy bundle for the current sources, with ``packages`` of Pyodide's and what they need, the
+    installed packages the ``libraries`` (modules of this environment) reach, and the ``wheels`` (files built for this
+    Pyodide), building it in ``root`` (by default the cache) if it is missing. ``prepare_libraries`` has the source
+    files they reach. Thread-safe."""
     packages = tuple(sorted({_normalize(name) for name in packages}))  # one bundle, whatever their order or spelling
     libraries = tuple(sorted(set(libraries)))
+    wheels = tuple(sorted({Path(wheel) for wheel in wheels}))
     with _lock:
         # Raised past _guarded: a name Pyodide doesn't have is a mistake to fix, not a bundle to start without.
         unknown = [name for name in packages if name not in _guarded(_pyodide_lock, deno_dir)]
@@ -135,26 +138,37 @@ def prepare_bundle(
                 f"Pyodide {PYODIDE_VERSION} has no package named {', '.join(map(repr, unknown))}. sandbox_packages "
                 f"takes names from https://pyodide.org/en/{PYODIDE_VERSION}/usage/packages-in-pyodide.html"
             )
+        if wheels:
+            # Raised past _guarded too: a wheel this Pyodide cannot install is a declaration to fix.
+            _check_wheels(_guarded(_pyodide_lock, deno_dir), wheels)
         if libraries:
             # Raised past _guarded too: a library the sandbox cannot have is a declaration to fix.
-            _library_plan(_guarded(_pyodide_lock, deno_dir), libraries)
+            _library_plan(_guarded(_pyodide_lock, deno_dir), libraries, _provided(wheels))
         return _guarded(
-            _prepare_bundle, tuple(deno_command), deno_dir, runner, root or bundle_root(), packages, libraries
+            _prepare_bundle, tuple(deno_command), deno_dir, runner, root or bundle_root(), packages, libraries, wheels
         )
 
 
 def prepare_libraries(
-    deno_command: list[str], deno_dir: str | None, runner: str, libraries: tuple[str, ...], root: Path | None = None
+    deno_command: list[str],
+    deno_dir: str | None,
+    runner: str,
+    libraries: tuple[str, ...],
+    root: Path | None = None,
+    wheels: tuple[Path, ...] = (),
 ) -> Path | None:
     """Return the archive of the source files of the user's own code that ``libraries`` (modules of this environment)
-    reach, building it in ``root`` (by default the cache) if it is missing, or ``None`` if they reach none.
-    Thread-safe."""
+    reach, besides what the ``wheels`` install, building it in ``root`` (by default the cache) if it is missing, or
+    ``None`` if they reach none. Thread-safe."""
     libraries = tuple(sorted(set(libraries)))
+    provided = _provided(tuple(sorted({Path(wheel) for wheel in wheels})))
     with _lock:
-        _, _, sources = _library_plan(_guarded(_pyodide_lock, deno_dir), libraries)  # raised past _guarded
+        _, _, sources = _library_plan(_guarded(_pyodide_lock, deno_dir), libraries, provided)  # raised past _guarded
         if not sources:
             return None
-        return _guarded(_prepare_libraries, tuple(deno_command), deno_dir, runner, root or bundle_root(), libraries)
+        return _guarded(
+            _prepare_libraries, tuple(deno_command), deno_dir, runner, root or bundle_root(), libraries, provided
+        )
 
 
 def prepare_snapshot(deno_command: list[str], deno_dir: str | None, runner: str, bundle: Path, stdlib: Path) -> Path:
@@ -211,11 +225,19 @@ def _prepare_bundle(
     root: Path,
     packages: tuple[str, ...] = (),
     libraries: tuple[str, ...] = (),
+    given: tuple[Path, ...] = (),
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    # The digest covers the wheels and the files, so each set of packages and libraries has its own.
-    wheels, files = _contents(root, deno_dir, packages, libraries)
-    stamp = [_FORMAT, PYODIDE_VERSION, wheels, [(name, path.stat().st_size, path.stat().st_mtime_ns) for path, name in files]]
+    # The digest covers the wheels and the files, so each set of packages, libraries and wheels has its own. A wheel
+    # given by name and version could be rebuilt with other code: its contents are in the digest.
+    wheels, files = _contents(root, deno_dir, packages, libraries, given)
+    stamp = [
+        _FORMAT,
+        PYODIDE_VERSION,
+        wheels,
+        [(wheel.name, _libraries.wheel_digest(wheel)) for wheel in given],
+        [(name, path.stat().st_size, path.stat().st_mtime_ns) for path, name in files],
+    ]
     target = root / f"dspy-{hashlib.sha256(json.dumps(stamp).encode()).hexdigest()[:16]}.zip"
     if target.exists():
         os.utime(target)  # in use: keep it from being pruned
@@ -223,8 +245,8 @@ def _prepare_bundle(
     source = root / f"source.{os.getpid()}.{threading.get_ident()}.zip"
     try:
         with zipfile.ZipFile(source, "w") as archive:
-            for wheel in wheels:  # a wheel is installed by unpacking it
-                with zipfile.ZipFile(root / wheel) as contents:
+            for wheel in [root / name for name in wheels] + list(given):  # a wheel is installed by unpacking it
+                with zipfile.ZipFile(wheel) as contents:
                     for item in contents.infolist():
                         archive.writestr(item, contents.read(item))
             for path, name in files:
@@ -237,10 +259,15 @@ def _prepare_bundle(
 
 
 def _prepare_libraries(
-    deno_command: tuple[str, ...], deno_dir: str | None, runner: str, root: Path, libraries: tuple[str, ...]
+    deno_command: tuple[str, ...],
+    deno_dir: str | None,
+    runner: str,
+    root: Path,
+    libraries: tuple[str, ...],
+    provided: tuple[tuple[str, tuple[str, ...]], ...] = (),
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    _, _, sources = _library_plan(_pyodide_lock(deno_dir), libraries)
+    _, _, sources = _library_plan(_pyodide_lock(deno_dir), libraries, provided)
     stamp = [_FORMAT, PYODIDE_VERSION, [(name, path.stat().st_size, path.stat().st_mtime_ns) for path, name in sources]]
     target = root / f"dspy-libraries-{hashlib.sha256(json.dumps(stamp).encode()).hexdigest()[:16]}.libs"
     if target.exists():
@@ -311,9 +338,13 @@ def _build(
 
 
 def _contents(
-    root: Path, deno_dir: str | None, packages: tuple[str, ...], libraries: tuple[str, ...] = ()
+    root: Path,
+    deno_dir: str | None,
+    packages: tuple[str, ...],
+    libraries: tuple[str, ...] = (),
+    given: tuple[Path, ...] = (),
 ) -> tuple[list[str], list[tuple[Path, str]]]:
-    """The Pyodide wheels and the files of this environment that make up the bundle."""
+    """The Pyodide wheels and the files of this environment that make up the bundle, next to the ``given`` wheels."""
     lock, needed, files = _plan(deno_dir, packages)
     if _planned_at.setdefault(deno_dir, _folder_times(files)) != _folder_times(files):
         # A file was added, removed or renamed in a folder the plan lists files from: list them again.
@@ -321,8 +352,9 @@ def _contents(
         lock, needed, files = _plan(deno_dir, packages)
         _planned_at[deno_dir] = _folder_times(files)
     more: list[str] = []
+    provided = _provided(given)
     if libraries:
-        more, added, _ = _library_plan(lock, libraries)
+        more, added, _ = _library_plan(lock, libraries, provided)
         listed = {arcname for _, arcname in files}
         needed = sorted({*needed, *more})
         files = files + [(path, arcname) for path, arcname in added if arcname not in listed]
@@ -333,8 +365,38 @@ def _contents(
         if ".dist-info/" in name
     }
     needed = [name for name in needed if name not in copied]
+    # A wheel installs its own files: one for a package the bundle has already would put two versions in one place.
+    if clash := sorted({name for name, _ in provided} & {*copied, *needed}):
+        raise SandboxBundleError(
+            f"The sandbox already has {', '.join(clash)}, which dspy or the other libraries need: a wheel of it would "
+            "replace that version. Leave the wheel out."
+        )
     _warn_of_versions(lock, [name for name in more if name not in copied])  # what the libraries' code meets
     return [_fetch_wheel(root, lock[name], deno_dir) for name in needed], files
+
+
+def _provided(wheels: tuple[Path, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """What each wheel installs: its distribution and its top-level modules, which the libraries' plan then leaves to
+    it."""
+    out = []
+    for wheel in wheels:
+        name, tops = _libraries.wheel_contents(Path(wheel))
+        out.append((name, tuple(tops)))
+    return tuple(sorted(out))
+
+
+def _check_wheels(lock: dict, wheels: tuple[Path, ...]) -> None:
+    """Refuse a wheel this Pyodide cannot install: one built for another platform, like the host's."""
+    platforms = {info["file_name"].removesuffix(".whl").split("-")[-1] for info in lock.values()
+                 if str(info.get("file_name", "")).endswith(".whl")} | {"any"}
+    for wheel in wheels:
+        platform = _libraries.wheel_platform(Path(wheel))
+        if platform not in platforms:
+            raise SandboxBundleError(
+                f"{Path(wheel).name} is built for {platform}, and the sandbox runs Pyodide {PYODIDE_VERSION}, whose "
+                f"wheels are built for {', '.join(sorted(platforms - {'any'}))}. Build it for this Pyodide with "
+                "`pyodide build` (from the pyodide-build package) in the package's source."
+            )
 
 
 # The packages whose other version in the sandbox this process has warned of.
@@ -443,34 +505,48 @@ def _with_depends(lock: dict, names: list[str]) -> list[str]:
 
 
 # What each set of libraries adds to a sandbox, with what it was made from, to tell when to make it again (``_made_from``).
-_library_plans: dict[tuple[str, ...], tuple[tuple[list, list], tuple[list[str], list, list]]] = {}
+_library_plans: dict[tuple[tuple, tuple], tuple[tuple[list, list], tuple[list[str], list, list]]] = {}
+
+# How to have a compiled package Pyodide does not ship in the sandbox, for the errors that meet one.
+_BUILD_A_WHEEL = (
+    "Build a wheel of it for Pyodide {version} with `pyodide build` (from the pyodide-build package) in its source and "
+    "add the .whl file to the interpreter's libraries, or use an interpreter that runs this environment's Python, like "
+    "dspy.LocalInterpreter."
+)
 
 
 def _library_plan(
-    lock: dict, libraries: tuple[str, ...]
+    lock: dict, libraries: tuple[str, ...], provided: tuple[tuple[str, tuple[str, ...]], ...] = ()
 ) -> tuple[list[str], list[tuple[Path, str]], list[tuple[Path, str]]]:
     """What the ``libraries`` (modules of this environment) add to a sandbox, going by what they reach
     (``dspy.primitives.libraries.reach``): to the bundle, the Pyodide packages and the files of this environment's
     pure-Python ones, and, for an archive of their own, the Python source files of the user's own code. Only code
     the libraries import is copied: a data file next to it may hold anything, so it stays on the host. A library
     that the sandbox cannot have raises a ``SandboxBundleError`` that says why. A package one of them imports that
-    it cannot have is left out, with a warning: the import may be an optional one."""
-    kept = _library_plans.get(libraries)
+    it cannot have is left out, with a warning: the import may be an optional one. What the ``provided`` wheels
+    install (``_provided``) is theirs: a module of one is not looked for here, and neither is its distribution, nor
+    what it requires."""
+    key = (libraries, provided)
+    kept = _library_plans.get(key)
     if kept is not None and kept[0] == _made_from(kept[1]):
         return kept[1]
-    if absent := _libraries.missing(libraries):
+    from_wheels = {name for name, _ in provided}
+    wheel_tops = {top for _, tops in provided for top in tops}
+    here = tuple(module for module in libraries if module.split(".")[0] not in wheel_tops)
+    if absent := _libraries.missing(here):
         raise SandboxBundleError(
             f"{', '.join(absent)} cannot be imported in this environment, so the Pyodide sandbox cannot have it. "
             "Install it here, or use an interpreter whose own environment has it."
         )
-    sources, tops = _libraries.reach(libraries)
+    sources, tops = _libraries.reach(here)
+    tops -= wheel_tops
     providers = _libraries.providers()
     own = {_normalize(dist.metadata["Name"]) for dist in _distributions()}  # in the bundle already
-    origins: dict[str, tuple[str | None, bool]] = {}
+    origins: dict[str, tuple[str | None, bool]] = dict.fromkeys(from_wheels, ("wheel", True))
     shipped: list[str] = []
     files: list[tuple[Path, str]] = []
     left_out: set[str] = set()
-    for name, dist in _closure([name for top in tops for name in providers.get(top, ())]).items():
+    for name, dist in _closure([name for top in tops for name in providers.get(top, ())], from_wheels).items():
         origin, _ = _origin(name, lock, origins)
         if origin == "pyodide":
             shipped.append(name)
@@ -481,7 +557,7 @@ def _library_plan(
             shipped += _stdlib_parts(lock, name)
         else:
             left_out.add(name)
-    declared = {module.split(".")[0] for module in libraries}
+    declared = {module.split(".")[0] for module in here}
     refused = sorted(
         top for top in declared & tops
         if all(_normalize(name) in left_out for name in providers.get(top, ()))
@@ -489,17 +565,18 @@ def _library_plan(
     if refused:
         raise SandboxBundleError(
             f"{', '.join(refused)} cannot run in the Pyodide sandbox: it has compiled code that Pyodide does not "
-            "ship. Use an interpreter that runs this environment's Python, like dspy.LocalInterpreter."
+            f"ship. {_BUILD_A_WHEEL.format(version=PYODIDE_VERSION)}"
         )
     if left_out:
         logger.warning(
-            "The Pyodide sandbox has no build of %s, which %s can import: code that imports it there fails. Use an "
-            "interpreter that runs this environment's Python, like dspy.LocalInterpreter, if it is needed.",
+            "The Pyodide sandbox has no build of %s, which %s can import: code that imports it there fails. If it is "
+            "needed: %s",
             ", ".join(sorted(left_out)),
             ", ".join(libraries),
+            _BUILD_A_WHEEL.format(version=PYODIDE_VERSION),
         )
-    plan = _with_depends(lock, shipped), files, [(path, key) for key, path in sorted(sources.items())]
-    _library_plans[libraries] = _made_from(plan), plan
+    plan = _with_depends(lock, shipped), files, [(path, name) for name, path in sorted(sources.items())]
+    _library_plans[key] = _made_from(plan), plan
     return plan
 
 
@@ -536,12 +613,13 @@ def _distributions() -> list[metadata.Distribution]:
     return list(_closure(list(metadata.packages_distributions().get("dspy") or [_detect_dspy_dist()])).values())
 
 
-def _closure(todo: list[str]) -> dict[str, metadata.Distribution]:
-    """The distributions named and every one they require, at any depth, by normalized name."""
+def _closure(todo: list[str], skip: set[str] | frozenset[str] = frozenset()) -> dict[str, metadata.Distribution]:
+    """The distributions named and every one they require, at any depth, by normalized name, but for those to
+    ``skip`` and what only they require."""
     found: dict[str, metadata.Distribution] = {}
     while todo:
         name = _normalize(todo.pop())
-        if name in found:
+        if name in found or name in skip:
             continue
         try:
             dist = metadata.distribution(name)

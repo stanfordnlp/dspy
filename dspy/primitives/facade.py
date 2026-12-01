@@ -15,7 +15,7 @@ read and written on the host by the session's ``HostValues``:
   reads back as the type (``HostValues``).
 - ``INTERPRETER_TOOL``: a fresh interpreter from ``interpreter_factory`` for each code-executing module built in the
   sandbox, so its code shares nothing with the sandbox that built it.
-- The libraries a ``dspy.Flex`` lets its code import are importable in the sandbox (``provide_libraries``), where
+- The libraries the interpreter names (``PythonInterpreter(libraries=...)``) are importable in the sandbox, where
   they run. A value of one of their classes is an object of that class there. Coming back it is plain data like any
   other value of the user's types, which the host reads as the type where a signature declares it.
 
@@ -62,6 +62,7 @@ from dspy.primitives.code_interpreter import (
     _create_interpreter,
     resolve_interpreter_factory,
 )
+from dspy.primitives.libraries import module_of, specs_of
 from dspy.primitives.sandbox_bundle import sandbox_modules
 from dspy.primitives.sandbox_guest import (
     CALL_TOOL,
@@ -467,12 +468,11 @@ class SandboxSession:
         lm: Any = None,
         reserve: Callable[[int], None] | None = None,
         interpreter_factory: Callable[[], Any] | None = None,
-        libraries: list[str] | None = None,
         tool_calls: list[dict[str, Any]] | None = None,
     ) -> None:
         self._tools = tools
         self._tool_calls = tool_calls  # where calls to the provided tools are recorded, see ``recorded``
-        self._libraries = list(libraries or [])  # the modules sandboxed code may import, see ``provide_libraries``
+        self._libraries: list[str] = []  # the modules sandboxed code may import: the interpreter's, see ``install``
         self._custom_types = custom_types or {}
         self._values = HostValues(tools, self._libraries)
         self._lm = lm
@@ -490,7 +490,9 @@ class SandboxSession:
 
     def install(self, interpreter: Any, *, import_dspy: bool) -> None:
         """Bootstrap the bridge in ``interpreter``; with ``import_dspy``, import dspy there right away."""
-        self._provide_libraries(interpreter)
+        # What the interpreter's libraries let its code import: values of their classes cross as objects of them.
+        self._libraries = list(dict.fromkeys(module_of(spec) for spec in specs_of(interpreter)))
+        self._values = HostValues(self._tools, self._libraries)
         provide = getattr(interpreter, "provide_dspy", None)
         if callable(provide):
             provide()
@@ -515,12 +517,6 @@ class SandboxSession:
             namespace.update({**{k: v for k, v in TYPING_NAMES.items() if k not in namespace}, **self._custom_types})
         if import_dspy:
             interpreter.execute("import dspy")
-
-    def _provide_libraries(self, interpreter: Any) -> None:
-        """Have ``interpreter`` make the session's libraries importable, if it has to do something for that."""
-        provide = getattr(interpreter, "provide_libraries", None)
-        if self._libraries and callable(provide):
-            provide(self._libraries)
 
     def encode(self, value: Any) -> Any:
         """``value`` as it crosses into the sandbox."""
@@ -559,7 +555,7 @@ class SandboxSession:
     ) -> Any:
         """The ``INTERPRETER_TOOL`` host tool behind ``HostInterpreter``: one fresh interpreter per ``create``."""
         if op == "create":
-            interpreter = _create_interpreter(self._interpreter_factory, self._libraries)
+            interpreter = _create_interpreter(self._interpreter_factory)
             interpreter.tools[INTERPRETER_TOOL] = self._serve_interpreter  # for the modules its own code builds
             handle = secrets.token_hex(8)
             host_tools = {name: recorded(name, _entrypoint(tool), self._tool_calls) for name, tool in self._tools.items()}
@@ -569,7 +565,6 @@ class SandboxSession:
         if nested is None:
             raise CodeInterpreterError(f"Unknown nested interpreter {id!r}")
         if op == "provide":
-            self._provide_libraries(nested.interpreter)
             provide = getattr(nested.interpreter, "provide_dspy", None)
             if callable(provide):
                 provide()

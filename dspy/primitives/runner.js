@@ -302,9 +302,9 @@ del InlineExecutor
   }
 }
 
-// The source files of the user's own code that a module's libraries reach (sandbox_bundle.py). They change far more
-// often than the bundle, so they are written here, after Python has started or its snapshot is restored: neither the
-// bundle nor the snapshot depends on them.
+// The source files of the user's own code that an interpreter's libraries reach (sandbox_bundle.py). They change far
+// more often than the bundle, so they are written here, after Python has started or its snapshot is restored: neither
+// the bundle nor the snapshot depends on them.
 if (libraries) {
   writeArchive(pyodide.FS, pyodide.runPython("import site; site.getsitepackages()[0]"), Deno.readFileSync(libraries));
   await Deno.permissions.revoke({ name: "read", path: libraries });

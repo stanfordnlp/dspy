@@ -1,5 +1,5 @@
-"""Libraries that code run by an interpreter may import, such as a ``dspy.Flex`` module's own: what they reach, what
-an environment resolves them to, and how their API reads.
+"""Libraries that code run by an interpreter may import, which the interpreter names (``PythonInterpreter(libraries=
+...)``): what they reach, what an environment resolves them to, and how their API reads.
 
 Everything here uses only the standard library and describes the Python environment it runs in. The host uses
 ``reach`` to choose what a sandbox needs. ``describe``, ``verify`` and ``reference`` are run inside the interpreter
@@ -7,7 +7,7 @@ Everything here uses only the standard library and describes the Python environm
 sandbox has its own Python and its own builds of many packages, and a remote one may share nothing with the host.
 
 A library is named by a module (``shopkit.pricing``) or, for one class or function of it, in the form of a packaging
-entry point (``shopkit.cart:Cart``).
+entry point (``shopkit.cart:Cart``). An interpreter that installs packages may also take wheel files (``named``).
 """
 
 from __future__ import annotations
@@ -22,9 +22,11 @@ import importlib.util
 import inspect
 import io
 import json
+import os
 import re
 import sys
 import types
+import zipfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -65,6 +67,82 @@ def spec_of(library: Any) -> str:
 def module_of(spec: str) -> str:
     """The module a library's spec imports."""
     return spec.partition(":")[0]
+
+
+def named(libraries: Iterable[Any], wheels: bool = True) -> tuple[list[str], list[Path]]:
+    """The specs (``spec_of``) of what an interpreter's ``libraries`` name, and the wheel files among them (a path
+    ending in ``.whl``), each once, in order. ``wheels=False`` refuses wheels, for an interpreter that runs this
+    environment's Python, where a package is installed instead."""
+    if isinstance(libraries, (str, os.PathLike)) or not isinstance(libraries, Iterable):
+        raise TypeError(f"libraries takes a list, like [{libraries!r}]")
+    specs: list[str] = []
+    files: list[Path] = []
+    for library in libraries:
+        if isinstance(library, os.PathLike) or (isinstance(library, str) and library.endswith(".whl")):
+            if not wheels:
+                raise TypeError(
+                    f"{library} is a wheel, and this interpreter runs this environment's Python: install the package "
+                    "here, and name its modules among the libraries."
+                )
+            files.append(_wheel_file(library))
+        else:
+            specs.append(spec_of(library))
+    return list(dict.fromkeys(specs)), list(dict.fromkeys(files))
+
+
+def specs_of(interpreter: Any) -> list[str]:
+    """The libraries (their specs) an interpreter names: what its code may import besides dspy and the standard
+    library. An interpreter that names none, like one of an older kind, gives none."""
+    return [library for library in getattr(interpreter, "libraries", None) or () if isinstance(library, str)]
+
+
+def wheels_of(interpreter: Any) -> list[Path]:
+    """The wheel files an interpreter installs for its code."""
+    return [library for library in getattr(interpreter, "libraries", None) or () if isinstance(library, Path)]
+
+
+def _wheel_file(path: str | os.PathLike) -> Path:
+    found = Path(path).expanduser().resolve()
+    parts = found.name.removesuffix(".whl").split("-")
+    if found.suffix != ".whl" or len(parts) not in (5, 6):
+        raise ValueError(f"{path} is not named as a wheel is, like 'shopkit-1.0-py3-none-any.whl'.")
+    if not found.is_file():
+        raise FileNotFoundError(f"The wheel {path} is not there.")
+    return found
+
+
+def wheel_platform(wheel: Path) -> str:
+    """The platform a wheel was built for, by its file name: ``any`` for pure Python."""
+    return wheel.name.removesuffix(".whl").split("-")[-1]
+
+
+def wheel_contents(wheel: Path) -> tuple[str, list[str]]:
+    """The distribution a wheel installs, by normalized name, and its top-level modules."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+        info = next((name.split("/")[0] for name in names if name.endswith(".dist-info/METADATA")), None)
+        if info is None:
+            raise ValueError(f"{wheel.name} has no .dist-info/METADATA, so it is not a wheel.")
+        listed = archive.read(f"{info}/top_level.txt").decode().split() if f"{info}/top_level.txt" in names else []
+    if not listed:
+        listed = sorted({
+            name.split("/")[0].split(".")[0] if "/" not in name else name.split("/")[0]
+            for name in names
+            if not name.split("/")[0].endswith((".dist-info", ".data")) and (name.endswith((".py", ".so")) or "/" in name)
+        })
+    return normalize(info.removesuffix(".dist-info").rpartition("-")[0]), [top for top in listed if top.isidentifier()]
+
+
+def wheel_digest(wheel: Path) -> str:
+    """A hash of a wheel's contents, which names what it installs better than its version does."""
+    stat = wheel.stat()
+    key = (str(wheel), stat.st_size, stat.st_mtime_ns)
+    if key not in _digests:
+        _digests[key] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    return _digests[key]
+
+
+_digests: dict[tuple[str, int, int], str] = {}
 
 
 # -- what libraries reach ---------------------------------------------------------------------------------------------

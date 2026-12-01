@@ -2104,7 +2104,7 @@ def test_the_dspy_bundle_has_this_environments_package_where_pyodide_can_run_it(
 
         # Libraries that reach them, and helper, which the bundle has from this environment.
         reached = ["core", "fast", "helper", "model"]
-        monkeypatch.setattr(sandbox_bundle, "_library_plan", lambda lock, libraries: (reached, [], []))
+        monkeypatch.setattr(sandbox_bundle, "_library_plan", lambda lock, libraries, provided=(): (reached, [], []))
         sandbox_bundle._contents(tmp_path, None, (), ("shop",))
         assert "libraries reach: core 1 (2 here), model 1 (2 here)." in caplog.text
         caplog.clear()

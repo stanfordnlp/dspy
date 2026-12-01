@@ -1,5 +1,6 @@
-"""dspy.Flex code written with the user's own libraries: how they are named, what they reach, where the code runs,
-what the optimizer is told, the environment recorded with the code, and the tool calls a metric can score."""
+"""dspy.Flex code written with the user's own libraries, which its interpreter names: how they are named, what they
+reach, where the code runs, what the optimizer is told, what is recorded and saved with the code, the wheels a sandbox
+installs, and the tool calls a metric can score."""
 
 import importlib
 import json
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import zipfile
 
 import cloudpickle
 import pydantic
@@ -17,8 +19,7 @@ import pytest
 import dspy
 from dspy.predict.flex import flex as flex_module
 from dspy.primitives import libraries, sandbox_bundle
-from dspy.primitives.code_interpreter import CodeInterpreterError, _create_interpreter
-from dspy.primitives.facade import SandboxSession
+from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.gepa.gepa_flex_utils import flex_task_context, pin_flex_environments
 from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
 from dspy.utils.dummies import DummyLM
@@ -28,6 +29,20 @@ deno_required = pytest.mark.deno
 INTERPRETERS = [
     pytest.param(dspy.LocalInterpreter, id="local"),
     pytest.param(dspy.PythonInterpreter, marks=deno_required, id="deno"),
+]
+
+
+def local_shop():
+    return dspy.LocalInterpreter(libraries=["flexshop"])
+
+
+def sandbox_shop():
+    return dspy.PythonInterpreter(libraries=["flexshop"])
+
+
+SHOPS = [
+    pytest.param(local_shop, id="local"),
+    pytest.param(sandbox_shop, marks=deno_required, id="deno"),
 ]
 
 # A project of the user's own, which no model has seen: a package on the path, not installed.
@@ -179,8 +194,8 @@ def warnings_seen(caplog, monkeypatch):
 
 
 def _total(shop, source=TOTAL, **kwargs):
-    kwargs.setdefault("interpreter_factory", dspy.LocalInterpreter)
-    flex = dspy.Flex(SIGNATURE, libraries=[shop], **kwargs)
+    kwargs.setdefault("interpreter_factory", local_shop)
+    flex = dspy.Flex(SIGNATURE, **kwargs)
     if source is not None:
         flex._bind_code(source)
     return flex
@@ -189,20 +204,19 @@ def _total(shop, source=TOTAL, **kwargs):
 # -- naming libraries ---------------------------------------------------------------------------------------------------
 
 
-def test_libraries_are_modules_classes_functions_or_their_names(shop):
-    flex = dspy.Flex(
-        SIGNATURE,
+@pytest.mark.parametrize("interpreter", [dspy.LocalInterpreter, dspy.PythonInterpreter])
+def test_an_interpreter_names_libraries_by_modules_classes_functions_or_their_names(shop, interpreter):
+    named = interpreter(
         libraries=[shop, shop.Cart, shop.vat_rate, shop.Cart.add, "flexshop.receipts", "flexshop.cart:Line", shop],
     )
-    assert flex._flex_ctx.libraries == [
+    assert list(named.libraries) == libraries.specs_of(named) == [
         "flexshop", "flexshop.cart:Cart", "flexshop.vat:vat_rate", "flexshop.cart:Cart.add", "flexshop.receipts",
         "flexshop.cart:Line",
     ]
-    assert flex._flex_ctx.library_modules() == [
-        "flexshop", "flexshop.cart", "flexshop.vat", "flexshop.cart", "flexshop.receipts", "flexshop.cart",
-    ]
+    assert libraries.wheels_of(named) == [] and interpreter().libraries == ()
 
 
+@pytest.mark.parametrize("interpreter", [dspy.LocalInterpreter, dspy.PythonInterpreter])
 @pytest.mark.parametrize(
     "library, error, says",
     [
@@ -212,9 +226,11 @@ def test_libraries_are_modules_classes_functions_or_their_names(shop):
         (object(), TypeError, "stays on the host"),  # an object with state is a tool's business
     ],
 )
-def test_what_an_interpreter_could_not_import_is_refused(library, error, says):
+def test_what_an_interpreter_could_not_import_is_refused(interpreter, library, error, says):
     with pytest.raises(error, match=says):
-        dspy.Flex(SIGNATURE, libraries=[library])
+        interpreter(libraries=[library])
+    with pytest.raises(TypeError, match="takes a list"):
+        interpreter(libraries="flexshop")
 
 
 # -- what libraries reach, and what an environment resolves them to ----------------------------------------------------
@@ -319,7 +335,7 @@ def test_a_long_reference_is_cut_with_a_way_to_get_the_rest(shop, monkeypatch):
 # -- where the code runs ------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("factory", INTERPRETERS)
+@pytest.mark.parametrize("factory", SHOPS)
 def test_code_imports_your_own_abstractions_at_the_top_of_the_module(shop, factory):
     flex = _total(shop, interpreter_factory=factory)
     assert flex(lines=LINES, country="DE").total_cents == 1190
@@ -339,7 +355,7 @@ def test_the_sandbox_gets_what_the_libraries_reach_and_no_more(shop):
         """
     )
     flex = dspy.Flex("names: list[str] -> found: dict[str, bool], pydantic: str, extensions: str",
-                     libraries=["flexshop.receipts"])
+                     interpreter_factory=lambda: dspy.PythonInterpreter(libraries=["flexshop.receipts"]))
     flex._bind_code(source)
     out = flex(names=["flexshop.cart", "flexshop.receipts", "flexshop.reports"])
     assert out.found == {"flexshop.cart": True, "flexshop.receipts": True, "flexshop.reports": False}
@@ -427,68 +443,15 @@ def test_a_plan_is_made_again_when_a_module_an_import_names_appears(shop, tmp_pa
 
 
 @deno_required
-def test_an_interpreter_takes_libraries_until_its_bundle_is_prepared(shop):
-    interpreter = dspy.PythonInterpreter()
-    interpreter.provide_libraries(["flexshop"])
-    interpreter.provide_libraries(["flexshop"])  # nothing new: nothing to do
-    interpreter.provide_dspy()
-    with interpreter:
+def test_an_interpreter_with_libraries_has_them_without_anything_else(shop):
+    with dspy.PythonInterpreter(libraries=["flexshop"]) as interpreter:  # no provide_dspy(), no Flex
         assert interpreter.execute("import flexshop\nflexshop.vat_rate('FR')") == 0.2
-        interpreter.provide_libraries(["flexshop"])
-        with pytest.raises(sandbox_bundle.SandboxBundleError, match="prepared without json5"):
-            interpreter.provide_libraries(["json5"])
 
 
-class _Interpreter:
-    """An interpreter that records what it is asked to provide."""
-
-    def __init__(self):
-        self.tools, self.provided = {}, []
-
-    def provide_libraries(self, modules):
-        self.provided.append(tuple(modules))
-
-    def start(self):
-        pass
-
-    def execute(self, code, variables=None):
-        return None
-
-    def shutdown(self):
-        pass
-
-
-def test_a_factory_that_prepares_interpreters_is_told_the_libraries_and_an_interpreter_class_is_not():
-    class Factory:
-        def __init__(self):
-            self.told = []
-
-        def provide_libraries(self, modules):
-            self.told.append(tuple(modules))
-
-        def __call__(self):
-            return _Interpreter()
-
-    factory = Factory()
-    _create_interpreter(factory, ["flexshop"])
-    _create_interpreter(factory)  # nothing to tell
-    assert factory.told == [("flexshop",)]
-    # A class has provide_libraries for its instances: it is only called to make one.
-    assert isinstance(_create_interpreter(_Interpreter, ["flexshop"]), _Interpreter)
-
-
-def test_an_interpreter_made_for_sandboxed_code_gets_the_libraries_too():
-    made = []
-
-    def factory():
-        made.append(_Interpreter())
-        return made[-1]
-
-    session = SandboxSession({}, interpreter_factory=factory, libraries=["flexshop"])
-    handle = session._serve_interpreter("create")
-    session._serve_interpreter("provide", id=handle)
-    assert made[0].provided == [("flexshop",)]
-    session.close()
+def test_an_interpreter_with_libraries_needs_the_default_deno_command(shop):
+    interpreter = dspy.PythonInterpreter(deno_command=["deno", "run", "runner.js"], libraries=["flexshop"])
+    with pytest.raises(CodeInterpreterError, match="needs the default deno_command"):
+        interpreter.start()
 
 
 # -- values of a library's classes -------------------------------------------------------------------------------------
@@ -517,7 +480,7 @@ def test_a_value_of_a_library_class_is_an_object_of_it_in_the_interpreter(shop, 
                 return dspy.Prediction(receipt=Receipt(total_cents=cart.gross_cents(), note="paid"), kinds=kinds)
         """
     )
-    flex = dspy.Flex(Checkout, libraries=[shop, Receipt], interpreter_factory=factory)
+    flex = dspy.Flex(Checkout, interpreter_factory=lambda: factory(libraries=[shop, Receipt]))
     flex._bind_code(source)
 
     out = flex(cart=shop.Cart("DE").add("pen", 2, 500), country=shop.Country.DE)
@@ -535,7 +498,7 @@ def test_a_predictor_in_the_code_reads_and_writes_a_library_class_as_the_host_ha
         order: str = dspy.InputField()
         cart: shop.Cart = dspy.OutputField()
 
-    flex = dspy.Flex(Order, libraries=[shop], interpreter_factory=factory)  # the baseline: one Predict over Order
+    flex = dspy.Flex(Order, interpreter_factory=lambda: factory(libraries=[shop]))  # the baseline: one Predict
     lm = DummyLM([{"cart": '{"country": "FR", "lines": [{"sku": "pen", "qty": 1, "unit_cents": 100}]}'}])
     with dspy.context(lm=lm):
         out = flex(order="one pen to France")
@@ -560,12 +523,14 @@ def test_a_type_the_libraries_do_not_reach_stays_plain_data(shop):
         kind: str = dspy.OutputField()
         total: int = dspy.OutputField()
 
-    flex = dspy.Flex(Probe, libraries=["json"], interpreter_factory=dspy.LocalInterpreter)
+    flex = dspy.Flex(Probe, interpreter_factory=lambda: dspy.LocalInterpreter(libraries=["json"]))
     flex._bind_code(source)
     out = flex(receipt=Receipt(total_cents=5))
     assert (out.kind, out.total) == ("dict", 5)
-    assert "values of Receipt are plain data" in flex._flex_ctx.render_context_blurb(sandboxed=True)
-    assert "plain data" not in dspy.Flex(Probe, libraries=[Receipt])._flex_ctx.render_context_blurb(sandboxed=True)
+    blurb = flex._flex_ctx.render_context_blurb(sandboxed=True, libraries=["json"])
+    assert "values of Receipt are plain data" in blurb
+    reached = flex._flex_ctx.render_context_blurb(sandboxed=True, libraries=["flexshop.receipts:Receipt"])
+    assert "plain data" not in reached
 
 
 # -- the environment recorded with the code ----------------------------------------------------------------------------
@@ -580,23 +545,25 @@ def test_nothing_is_recorded_until_the_code_is_pinned_and_a_record_is_for_one_so
     assert record == flex.environment == flex.dump_state()["environment"]
     assert record["python"] == f"{sys.version_info.major}.{sys.version_info.minor}" and record["requires"] == []
     assert sorted(record["sources"]["flexshop"]) == ["flexshop/__init__.py", "flexshop/cart.py", "flexshop/vat.py"]
+    assert flex.dump_state()["libraries"] == ["flexshop"]  # the interpreter's, saved with the code
     record["sources"].clear()
     assert flex.environment["sources"]  # a copy
     flex._bind_code(TOTAL)
     assert flex.environment is not None  # the same code
     flex._bind_code(flex._baseline_src())
     assert flex.environment is None  # recorded for other code
+    assert flex.dump_state()["libraries"] == ["flexshop"]  # which runs in the same interpreter
 
-    plain = dspy.Flex(SIGNATURE)  # no libraries, no tools: nothing to record
+    plain = dspy.Flex(SIGNATURE)  # no libraries, no tools: nothing to record, and no interpreter is started for it
     assert plain.pin() is None and plain.check_environment() == [] and set(plain.dump_state()) == {"module_src", "lm"}
 
 
 @pytest.mark.parametrize(
     "save, factory",
     [
-        ("json", dspy.LocalInterpreter),
-        ("pickle", dspy.LocalInterpreter),
-        pytest.param("json", dspy.PythonInterpreter, marks=deno_required, id="json-deno"),
+        ("json", local_shop),
+        ("pickle", local_shop),
+        pytest.param("json", sandbox_shop, marks=deno_required, id="json-deno"),
     ],
 )
 def test_a_saved_program_warns_once_when_your_code_changed_under_it(shop, tmp_path, warnings_seen, save, factory):
@@ -608,7 +575,7 @@ def test_a_saved_program_warns_once_when_your_code_changed_under_it(shop, tmp_pa
         loaded.load(tmp_path / "total.json")
     else:
         loaded = pickle.loads(cloudpickle.dumps(flex))
-    assert loaded.module_src == TOTAL and loaded.environment == flex.environment
+    assert loaded.module_src == TOTAL and loaded.environment == flex.environment and loaded._libraries == ["flexshop"]
 
     assert loaded(lines=LINES, country="DE").total_cents == 1190
     assert loaded.check_environment() == [] and not warnings_seen.records  # the same environment
@@ -655,7 +622,8 @@ def test_the_record_covers_the_tools_and_what_a_module_no_longer_has(shop, warni
     assert bare.check_environment() == ["it was validated with libraries, and now has none", "tool lookup is missing"]
 
     only_tools = dspy.Flex(SIGNATURE, tools=[lookup], interpreter_factory=dspy.LocalInterpreter)
-    assert only_tools.pin() == {"tools": state["environment"]["tools"]}  # no interpreter is asked without libraries
+    assert only_tools.pin() == {"tools": state["environment"]["tools"]}  # nothing is asked of one without libraries
+    assert "libraries" not in only_tools.dump_state()
 
 
 def test_a_comparison_made_for_one_program_does_not_stand_for_another(shop, warnings_seen):
@@ -680,9 +648,9 @@ def test_a_comparison_made_for_one_program_does_not_stand_for_another(shop, warn
 
     # And in one that runs it elsewhere: compared there too, where nothing differs.
     warnings_seen.clear()
-    elsewhere = _total(shop, tools=[lookup], interpreter_factory=lambda: dspy.LocalInterpreter())
+    elsewhere = _total(shop, tools=[lookup], interpreter_factory=lambda: local_shop())
     elsewhere.load_state(state)
-    assert elsewhere._comparison() != flex._comparison()
+    assert elsewhere._comparison(local_shop()) != flex._comparison(local_shop())
     elsewhere(lines=LINES, country="DE")
     assert not warnings_seen.records
 
@@ -698,18 +666,215 @@ def test_a_module_pickled_before_environments_were_recorded_still_loads(shop):
     flex = _total(shop)
     state = flex.__getstate__()
     del state["_environment"]
-    del state["_flex_ctx"].__dict__["libraries"]
+    del state["_libraries"]
     restored = dspy.Flex.__new__(dspy.Flex)
     restored.__setstate__(state)
-    assert restored.environment is None and restored._flex_ctx.libraries == []
+    assert restored.environment is None and restored._libraries is None
+
+
+def missing_library():
+    return dspy.LocalInterpreter(libraries=["flexshop_not_installed_anywhere"])
 
 
 def test_a_library_the_interpreter_cannot_import_fails_when_it_is_asked(shop):
-    flex = dspy.Flex(SIGNATURE, libraries=["flexshop_not_installed_anywhere"], interpreter_factory=dspy.LocalInterpreter)
+    flex = dspy.Flex(SIGNATURE, interpreter_factory=missing_library)
     with pytest.raises(CodeInterpreterError, match="flexshop_not_installed_anywhere cannot be imported in this interpreter"):
         flex.pin()
     with pytest.raises(CodeInterpreterError, match="flexshop_not_installed_anywhere"):
         flex_task_context(flex)  # before an optimizer spends anything
+
+
+def test_libraries_configured_once_reach_every_flex(shop):
+    def metric(gold, pred, trace=None, pred_name=None, pred_trace=None):
+        return float(pred.total_cents == gold.total_cents)
+
+    with dspy.context(interpreter_factory=local_shop):
+        flex = dspy.Flex(SIGNATURE)  # nothing about libraries here
+        _, blurbs = flex_task_context(flex)
+        assert "def flexshop.vat_rate(country: str) -> float" in blurbs["self"]
+        flex._bind_code(TOTAL)
+        assert flex(lines=LINES, country="DE").total_cents == 1190
+        assert flex.pin()["sources"]["flexshop"] and flex.dump_state()["libraries"] == ["flexshop"]
+
+
+# -- the libraries saved with the code ------------------------------------------------------------------------------------
+
+
+def test_a_loaded_module_gives_its_default_interpreter_the_libraries_saved_with_it(shop, tmp_path):
+    flex = _total(shop)
+    flex.pin()
+    flex.save(tmp_path / "total.json")
+
+    loaded = dspy.Flex(SIGNATURE)  # the default interpreter
+    loaded.load(tmp_path / "total.json")
+    assert loaded._libraries == ["flexshop"]
+    made = loaded._bridge.interpreter()
+    assert isinstance(made, dspy.PythonInterpreter) and made.libraries == ("flexshop",)
+    # So does an interpreter made for a module its code builds, like a dspy.RLM.
+    assert loaded._bridge.session()._interpreter_factory().libraries == ("flexshop",)
+    # A configured interpreter is yours: it is not given them, whenever it is configured.
+    with dspy.context(interpreter_factory=dspy.LocalInterpreter):
+        assert type(loaded._bridge.interpreter()) is dspy.LocalInterpreter
+    # Code that changes runs in the same interpreter.
+    loaded._bind_code(loaded._baseline_src())
+    assert loaded.environment is None and loaded._bridge.interpreter().libraries == ("flexshop",)
+
+
+@deno_required
+def test_a_loaded_module_runs_with_the_libraries_saved_with_it_in_the_default_sandbox(shop, tmp_path):
+    flex = _total(shop, interpreter_factory=sandbox_shop)
+    flex.pin()
+    flex.save(tmp_path / "total.json")
+    loaded = dspy.Flex(SIGNATURE)
+    loaded.load(tmp_path / "total.json")
+    assert loaded(lines=LINES, country="DE").total_cents == 1190
+    assert loaded.check_environment() == []
+
+
+def test_an_interpreter_that_lacks_a_library_saved_with_the_code_is_refused_until_the_code_changes(shop):
+    flex = _total(shop)
+    flex.pin()
+    state = flex.dump_state()
+
+    lacking = dspy.Flex(SIGNATURE, interpreter_factory=dspy.LocalInterpreter)
+    lacking.load_state(state)
+    says = "validated with the libraries flexshop, and its interpreter differs: flexshop is not among its interpreter's"
+    with pytest.raises(CodeInterpreterError, match=says):
+        lacking(lines=LINES, country="DE")
+    with pytest.raises(CodeInterpreterError, match=says):
+        lacking.run_tests()
+    assert lacking.check_environment() == ["it was validated with libraries, and now has none"]
+
+    # One with more libraries has what the code needs.
+    more = dspy.Flex(SIGNATURE, interpreter_factory=lambda: dspy.LocalInterpreter(libraries=["flexshop", "json"]))
+    more.load_state(state)
+    assert more(lines=LINES, country="DE").total_cents == 1190
+
+    # Other code was not validated with them, so nothing is refused.
+    lacking._bind_code(lacking._baseline_src())
+    with dspy.context(lm=DummyLM([{"total_cents": "7"}])):
+        assert lacking(lines=LINES, country="DE").total_cents == 7
+
+
+# -- wheels -----------------------------------------------------------------------------------------------------------------
+
+
+def _wheel(folder, name="flexwheel", version="1.0", platform="any", source="VALUE = 1\n"):
+    """A wheel of a one-module package, as a build backend writes it."""
+    path = folder / f"{name}-{version}-py3-none-{platform}.whl"
+    info = f"{name}-{version}.dist-info"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{name}/__init__.py", source)
+        archive.writestr(f"{info}/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        archive.writestr(f"{info}/WHEEL", f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-{platform}\n")
+        archive.writestr(f"{info}/RECORD", f"{name}/__init__.py,,\n{info}/METADATA,,\n{info}/WHEEL,,\n{info}/RECORD,,\n")
+    return path
+
+
+def test_a_wheel_is_named_by_its_file(shop, tmp_path):
+    wheel = _wheel(tmp_path)
+    interpreter = dspy.PythonInterpreter(libraries=["flexshop", str(wheel), wheel])
+    assert libraries.specs_of(interpreter) == ["flexshop"] and libraries.wheels_of(interpreter) == [wheel.resolve()]
+    assert libraries.wheel_contents(wheel) == ("flexwheel", ["flexwheel"])
+    with pytest.raises(TypeError, match="install the package here"):
+        dspy.LocalInterpreter(libraries=[wheel])  # it runs this environment's Python
+    with pytest.raises(FileNotFoundError, match="is not there"):
+        dspy.PythonInterpreter(libraries=[tmp_path / "gone-1.0-py3-none-any.whl"])
+    with pytest.raises(ValueError, match="not named as a wheel is"):
+        dspy.PythonInterpreter(libraries=["flexwheel.whl"])
+
+
+def test_a_wheel_built_for_another_platform_is_refused(tmp_path):
+    lock = {"crc32c": {"file_name": "crc32c-2.7-cp313-cp313-pyemscripten_2025_0_wasm32.whl"}}
+    sandbox_bundle._check_wheels(lock, (_wheel(tmp_path), _wheel(tmp_path, "fast", platform="pyemscripten_2025_0_wasm32")))
+    host = _wheel(tmp_path, "native", platform="macosx_11_0_arm64")
+    with pytest.raises(sandbox_bundle.SandboxBundleError, match=r"built for macosx_11_0_arm64.*`pyodide build`"):
+        sandbox_bundle._check_wheels(lock, (host,))
+
+
+def test_what_a_wheel_installs_is_left_to_it(shop, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_bundle, "_distributions", lambda: [])
+    (tmp_path / "flexshop" / "fast.py").write_text("import flexwheel\n")
+    provided = sandbox_bundle._provided((_wheel(tmp_path),))
+    assert provided == (("flexwheel", ("flexwheel",)),)
+    # A library that only the wheel has is not looked for here, and neither is what the project imports of it.
+    with pytest.raises(sandbox_bundle.SandboxBundleError, match="flexwheel cannot be imported in this environment"):
+        sandbox_bundle._library_plan({}, ("flexwheel",))
+    needed, files, own = sandbox_bundle._library_plan({}, ("flexshop.fast", "flexwheel"), provided)
+    assert needed == [] and files == []
+    assert "flexshop/fast.py" in {name for _, name in own}
+
+
+def test_a_wheel_of_a_package_the_sandbox_has_already_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_bundle, "_plan", lambda deno_dir, packages: ({}, ["pydantic"], []))
+    monkeypatch.setattr(sandbox_bundle, "_folder_times", lambda files: [])
+    monkeypatch.setattr(sandbox_bundle, "_planned_at", {})  # what it records of the plan, kept from other tests
+    with pytest.raises(sandbox_bundle.SandboxBundleError, match="already has pydantic"):
+        sandbox_bundle._contents(tmp_path, None, (), (), (_wheel(tmp_path, "pydantic"),))
+
+
+def test_a_wheel_is_saved_with_the_code_by_its_hash(shop, tmp_path):
+    wheel = _wheel(tmp_path)
+    interpreter = dspy.PythonInterpreter(libraries=["flexshop", wheel])
+    saved = flex_module._libraries_of(interpreter)
+    assert saved == ["flexshop", {"wheel": wheel.name, "path": str(wheel.resolve()), "sha256": libraries.wheel_digest(wheel)}]
+    assert flex_module.library_arguments(saved) == ["flexshop", wheel.resolve()]
+
+    flex = _total(shop)
+    flex._environment, flex._libraries = {"python": "3.13"}, saved
+    assert flex._library_changes(interpreter) == []
+    _wheel(tmp_path, source="VALUE = 22\n")  # the same name and version, other code
+    assert flex._library_changes(interpreter) == [f"{wheel.name} changed"]
+    with pytest.raises(CodeInterpreterError, match=f"{wheel.name} changed"):
+        flex._check_libraries(interpreter)
+    assert flex._library_changes(dspy.PythonInterpreter(libraries=["flexshop"])) == [
+        f"{wheel.name} is not among its interpreter's libraries"
+    ]
+
+
+def test_a_program_with_wheels_alone_is_checked_against_them(tmp_path):
+    wheel = _wheel(tmp_path)
+
+    class WithWheel(dspy.LocalInterpreter):  # one that names a wheel and no module, as a sandbox can
+        def __init__(self):
+            super().__init__()
+            self.libraries = (wheel.resolve(),)
+
+    flex = dspy.Flex(SIGNATURE, interpreter_factory=WithWheel)
+    record = flex.pin()
+    assert record["python"] and record["requires"] == [] and flex.dump_state()["libraries"][0]["wheel"] == wheel.name
+
+    lacking = dspy.Flex(SIGNATURE, interpreter_factory=dspy.LocalInterpreter)
+    lacking.load_state(flex.dump_state())
+    assert lacking.check_environment() == ["it was validated with libraries, and now has none"]
+    with pytest.raises(CodeInterpreterError, match="is not among its interpreter's libraries"):
+        lacking(lines=LINES, country="DE")
+
+    _wheel(tmp_path, source="VALUE = 22\n")  # rebuilt with other code
+    assert flex.check_environment() == [f"{wheel.name} changed"]
+    with pytest.raises(CodeInterpreterError, match=f"{wheel.name} changed"):
+        flex(lines=LINES, country="DE")
+
+
+@deno_required
+def test_a_sandbox_installs_a_wheel_and_its_bundle_follows_what_the_wheel_holds(tmp_path):
+    wheel = _wheel(tmp_path)
+    with dspy.PythonInterpreter(libraries=[wheel]) as interpreter:
+        assert interpreter.execute("import flexwheel\nflexwheel.VALUE") == 1
+    _wheel(tmp_path, source="VALUE = 22\n")  # rebuilt under the same name and version
+    with dspy.PythonInterpreter(libraries=[wheel]) as interpreter:
+        assert interpreter.execute("import flexwheel\nflexwheel.VALUE") == 22
+
+
+@deno_required
+def test_a_sandbox_installs_a_compiled_wheel_built_for_its_pyodide(tmp_path):
+    # mmh3 is compiled, and dspy's bundle does not have it: Pyodide's own build of it stands for one of yours.
+    interpreter = dspy.PythonInterpreter()
+    lock = sandbox_bundle._pyodide_lock(interpreter._deno_dir)
+    wheel = tmp_path / sandbox_bundle._fetch_wheel(tmp_path, lock["mmh3"], interpreter._deno_dir)
+    assert libraries.wheel_platform(wheel) != "any"
+    with dspy.PythonInterpreter(libraries=[wheel]) as interpreter:
+        assert interpreter.execute("import mmh3\nmmh3.hash('foo')") == -156908512
 
 
 # -- the optimizer --------------------------------------------------------------------------------------------------------
@@ -719,10 +884,12 @@ def test_the_optimizer_is_told_about_the_libraries_as_the_interpreter_has_them(s
     flex = _total(shop, source=None)
     assert "dspy.Predict" in flex.module_src  # the usual baseline
 
-    listed = flex._flex_ctx.render_context_blurb(sandboxed=True)
+    listed = flex._flex_ctx.render_context_blurb(sandboxed=True, libraries=["flexshop"])
     assert "  - import flexshop" in listed and "DSPy's modules for what needs a language model" in listed
-    _, blurbs = flex_task_context(flex)
+    _, blurbs = flex_task_context(flex)  # read off the interpreter the code runs in
     assert libraries.reference(["flexshop"]) in blurbs["self"] and "at the top of the module" in blurbs["self"]
+    _, blurbs = flex_task_context(dspy.Flex(SIGNATURE))  # an interpreter that names none: no sandbox is started
+    assert "Libraries the module may import" not in blurbs["self"]
 
 
 def test_the_code_proposer_reads_the_library_reference(shop):
@@ -760,6 +927,7 @@ def test_gepa_writes_the_module_from_the_baseline_and_records_what_it_ran_agains
     assert optimized(lines=[("ink", 1, 1000)], country="FR").total_cents == 1200
     assert optimized.module_src.strip() == TOTAL.strip()
     assert "flexshop/vat.py" in optimized.environment["sources"]["flexshop"]  # recorded with the code it returned
+    assert optimized.dump_state()["libraries"] == ["flexshop"]  # and saved with it
     assert student.environment is None  # not on the program it was given
 
 
@@ -775,7 +943,7 @@ def test_libraries_that_change_during_an_optimization_are_reported(shop, tmp_pat
     assert flex.check_environment() == []  # what it runs against now is what is recorded
 
     warnings_seen.clear()
-    broken = dspy.Flex(SIGNATURE, libraries=["flexshop_not_installed_anywhere"], interpreter_factory=dspy.LocalInterpreter)
+    broken = dspy.Flex(SIGNATURE, interpreter_factory=missing_library)
     pin_flex_environments(broken, {})  # the optimized program is not lost over it
     assert "Could not record the environment" in warnings_seen.text
 
