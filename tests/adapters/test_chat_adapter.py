@@ -3002,6 +3002,18 @@ def test_distinct_output_field_headers_still_parse():
     assert parsed == {"reasoning": "Two plus two is four.", "answer": "4"}
 
 
+def test_output_field_named_completed_parses():
+    """An output field literally named `completed` collides with the adapter's own
+    `[[ ## completed ## ]]` end marker, so that header legitimately appears twice. The
+    duplicate-header guard must not reject this valid response (the end marker is a
+    terminator, not a second field value)."""
+    adapter = dspy.ChatAdapter()
+    signature = dspy.Signature("question -> completed")
+    completion = "[[ ## completed ## ]]\nall done\n\n[[ ## completed ## ]]\n"
+    parsed = adapter.parse(signature, completion)
+    assert parsed == {"completed": "all done"}
+
+
 def test_responses_model_native_tool_calling_round_trips_tool_only_output():
     from dspy.lm15 import FunctionTool
 

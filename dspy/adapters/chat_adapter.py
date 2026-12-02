@@ -228,6 +228,12 @@ class ChatAdapter(Adapter):
 
         sections = [(k, "\n".join(v).strip()) for k, v in sections]
 
+        # Drop the trailing "[[ ## completed ## ]]" end marker before validating. The
+        # adapter always appends it as a terminator, so it is not a field value, and
+        # counting it would collide with an output field literally named "completed".
+        if len(sections) > 1 and sections[-1][0] == "completed":
+            sections = sections[:-1]
+
         # Fail loudly instead of silently corrupting the output. If an output field's
         # header appears more than once, the response is ambiguous -- almost always
         # because a field's own content contained a "[[ ## ... ## ]]" line (e.g. tasks
