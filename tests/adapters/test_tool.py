@@ -919,24 +919,38 @@ def test_tool_call_results_history_preserves_serializable_values_and_call_ids():
 
 @pytest.mark.parametrize(("payload", "encoded"), [(b"hello", "hello"), (b"abc\xff", "YWJj_w==")])
 def test_tool_call_results_history_serializes_nested_bytes(payload, encoded):
+    class Quantity(BaseModel):
+        units: int
+
+        @field_serializer("units", when_used="json")
+        def serialize_units(self, units: int) -> str:
+            return f"{units} units"
+
     lookup = ToolCalls.ToolCall(id="lookup_id", name="lookup", args={})
-    calls = [lookup]
+    read = ToolCalls.ToolCall(id="read_id", name="read", args={})
+    calls = [lookup, read]
     results = ToolCallResults.from_tool_calls_and_values(
-        calls, [{"artifacts": [{"data": payload}], "complete": True}], is_errors=[True]
+        calls,
+        [{"artifacts": [{"data": payload}], "quantity": Quantity(units=3)}, {"text": b"readable"}],
+        is_errors=[True, False],
     )
     history = dspy.History(messages=[{"tool_calls": ToolCalls(tool_calls=calls, tool_call_results=results)}])
 
     dumped = json.loads(history.model_dump_json())
     restored = dspy.History.model_validate(dumped)
     trace = restored.messages[0]["tool_calls"]
-    assert trace["tool_calls"] == [{"id": "lookup_id", "name": "lookup", "args": {}}]
+    assert trace["tool_calls"] == [
+        {"id": "lookup_id", "name": "lookup", "args": {}},
+        {"id": "read_id", "name": "read", "args": {}},
+    ]
     assert trace["tool_call_results"]["tool_call_results"] == [
         {
             "call_id": "lookup_id",
             "name": "lookup",
-            "value": {"artifacts": [{"data": encoded}], "complete": True},
+            "value": {"artifacts": [{"data": encoded}], "quantity": {"units": "3 units"}},
             "is_error": True,
         },
+        {"call_id": "read_id", "name": "read", "value": {"text": "readable"}, "is_error": False},
     ]
 
 
