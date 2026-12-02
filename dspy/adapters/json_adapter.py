@@ -59,7 +59,7 @@ class JSONAdapter(ChatAdapter):
         if "response_format" not in lm.supported_params:
             return
         has_tool_calls = any(field.annotation == ToolCalls for field in signature.output_fields.values())
-        if _has_open_ended_mapping(signature) or (not self.use_native_function_calling and has_tool_calls) or not lm.supports_response_schema:
+        if _has_open_ended_mapping(signature) or has_tool_calls or not lm.supports_response_schema:
             lm_kwargs["response_format"] = {"type": "json_object"}
             return
         try:
