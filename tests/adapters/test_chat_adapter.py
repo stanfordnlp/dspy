@@ -3014,6 +3014,16 @@ def test_output_field_named_completed_parses():
     assert parsed == {"completed": "all done"}
 
 
+def test_output_field_named_completed_without_end_marker_keeps_value():
+    """When the end marker is absent, the only `completed` section holds the field value.
+    Stripping it would drop the value, so only an empty trailing marker is removed."""
+    adapter = dspy.ChatAdapter()
+    signature = dspy.Signature("question -> completed")
+    completion = "[[ ## completed ## ]]\nall done"
+    parsed = adapter.parse(signature, completion)
+    assert parsed == {"completed": "all done"}
+
+
 def test_responses_model_native_tool_calling_round_trips_tool_only_output():
     from dspy.lm15 import FunctionTool
 

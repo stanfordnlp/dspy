@@ -229,9 +229,10 @@ class ChatAdapter(Adapter):
         sections = [(k, "\n".join(v).strip()) for k, v in sections]
 
         # Drop the trailing "[[ ## completed ## ]]" end marker before validating. The
-        # adapter always appends it as a terminator, so it is not a field value, and
-        # counting it would collide with an output field literally named "completed".
-        if len(sections) > 1 and sections[-1][0] == "completed":
+        # adapter appends it as an empty terminator, so counting it would collide with an
+        # output field literally named "completed". Require the section to be empty so we
+        # never discard a real "completed" field value (e.g. when the end marker is absent).
+        if len(sections) > 1 and sections[-1][0] == "completed" and not sections[-1][1]:
             sections = sections[:-1]
 
         # Fail loudly instead of silently corrupting the output. If an output field's
