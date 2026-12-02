@@ -228,6 +228,27 @@ class ChatAdapter(Adapter):
 
         sections = [(k, "\n".join(v).strip()) for k, v in sections]
 
+        # Fail loudly instead of silently corrupting the output. If an output field's
+        # header appears more than once, the response is ambiguous -- almost always
+        # because a field's own content contained a "[[ ## ... ## ]]" line (e.g. tasks
+        # that echo prompts or traces, as DSPy's own optimizers do). Keeping the first
+        # occurrence silently truncates that field and drops the real value, so raise
+        # and let DSPy retry or fall back to another adapter. Mirrors XMLAdapter, which
+        # raises on unexpected/ambiguous structure rather than guessing.
+        output_headers = [k for k, _ in sections if k in signature.output_fields]
+        duplicate_headers = sorted({h for h in output_headers if output_headers.count(h) > 1})
+        if duplicate_headers:
+            raise AdapterParseError(
+                adapter_name="ChatAdapter",
+                signature=signature,
+                lm_response=completion,
+                message=(
+                    f"Output field header(s) {duplicate_headers} appeared more than once in the response. "
+                    "This usually means a field's content contained a '[[ ## ... ## ]]' marker, which makes "
+                    "the response ambiguous. Refusing to guess which occurrence is the real field value."
+                ),
+            )
+
         fields = {}
         for k, v in sections:
             if (k not in fields) and (k in signature.output_fields):

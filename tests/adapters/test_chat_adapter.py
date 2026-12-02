@@ -2964,6 +2964,44 @@ def test_tool_call_with_no_text_does_not_raise():
     assert result[0]["tool_calls"].tool_calls[0].id == "call_1"
 
 
+def test_duplicate_output_field_header_raises_adapter_parse_error():
+    """A field's content that contains a '[[ ## ... ## ]]' marker makes the response
+    ambiguous (the output field header then appears more than once). The adapter must
+    raise AdapterParseError instead of silently truncating the field and dropping the
+    real value (regression for the ChatAdapter marker-collision bug)."""
+    from dspy.utils.exceptions import AdapterParseError
+
+    adapter = dspy.ChatAdapter()
+    signature = dspy.Signature("question -> reasoning, answer")
+    completion = (
+        "[[ ## reasoning ## ]]\n"
+        "The final result goes under:\n"
+        "[[ ## answer ## ]]\n"  # marker embedded in the reasoning content
+        "...so the value is 42.\n\n"
+        "[[ ## answer ## ]]\n"  # the real answer field
+        "42\n\n"
+        "[[ ## completed ## ]]"
+    )
+    with pytest.raises(AdapterParseError, match=r"appeared more than once"):
+        adapter.parse(signature, completion)
+
+
+def test_distinct_output_field_headers_still_parse():
+    """The duplicate-header guard must not over-trigger: a normal multi-field response
+    with each output field appearing exactly once parses exactly as before."""
+    adapter = dspy.ChatAdapter()
+    signature = dspy.Signature("question -> reasoning, answer")
+    completion = (
+        "[[ ## reasoning ## ]]\n"
+        "Two plus two is four.\n\n"
+        "[[ ## answer ## ]]\n"
+        "4\n\n"
+        "[[ ## completed ## ]]"
+    )
+    parsed = adapter.parse(signature, completion)
+    assert parsed == {"reasoning": "Two plus two is four.", "answer": "4"}
+
+
 def test_responses_model_native_tool_calling_round_trips_tool_only_output():
     from dspy.lm15 import FunctionTool
 
