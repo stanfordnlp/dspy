@@ -31,3 +31,21 @@ body:
       label: "Additional Context"
       description: "Any links, references, or extra details?"
       placeholder: "Example: This feature exists in XYZ tool."
+
+  - type: textarea
+    id: ai-disclosure
+    attributes:
+      label: "AI disclosure"
+      description: "Did you use AI to write this request? If so, which tool and how? See [AI-Generated Contributions](https://github.com/stanfordnlp/dspy/blob/main/CONTRIBUTING.md#ai-generated-contributions)."
+      placeholder: "Example: None. / I used ChatGPT to tidy up the wording."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: ai-policy
+    attributes:
+      label: "AI contribution policy"
+      description: "Issues from fully autonomous AI agents will be closed without review."
+      options:
+        - label: I am a human submitting this request myself, not a fully autonomous AI agent.
+          required: true

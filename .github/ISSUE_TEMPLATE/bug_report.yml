@@ -36,3 +36,21 @@ body:
     validations:
       required: true
 
+
+  - type: textarea
+    id: ai-disclosure
+    attributes:
+      label: "AI disclosure"
+      description: "Did you use AI to find this bug or write this report? If so, which tool and how? See [AI-Generated Contributions](https://github.com/stanfordnlp/dspy/blob/main/CONTRIBUTING.md#ai-generated-contributions)."
+      placeholder: "Example: None. / Claude Code flagged this during a code review; I reproduced it myself with the snippet above."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: ai-policy
+    attributes:
+      label: "AI contribution policy"
+      description: "Issues from fully autonomous AI agents will be closed without review."
+      options:
+        - label: I reproduced this bug myself and wrote this report in my own words.
+          required: true
