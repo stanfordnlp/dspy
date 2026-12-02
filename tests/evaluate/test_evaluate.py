@@ -577,3 +577,23 @@ def test_evaluate_raises_on_empty_devset():
     )
     with pytest.raises(ValueError, match="devset"):
         ev(program)
+
+def test_evaluate_save_as_csv_is_utf8_regardless_of_locale(tmp_path):
+    class Program(dspy.Module):
+        def forward(self, x):
+            return dspy.Prediction(answer="你好 🎉")
+
+    examples = [dspy.Example(x=1, answer="你好 🎉").with_inputs("x")]
+    csv_path = tmp_path / "results.csv"
+
+    evaluator = Evaluate(
+        devset=examples,
+        metric=lambda example, prediction, trace=None: 1.0,
+        num_threads=1,
+        display_progress=False,
+        save_as_csv=str(csv_path),
+    )
+
+    evaluator(Program())
+
+    assert "你好 🎉" in csv_path.read_text(encoding="utf-8")
