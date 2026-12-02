@@ -37,12 +37,24 @@ body:
       required: true
 
 
-  - type: textarea
-    id: ai-disclosure
+  - type: dropdown
+    id: origin
     attributes:
-      label: "AI disclosure"
-      description: "Did you use AI to find this bug or write this report? If so, which tool and how? See [AI-Generated Contributions](https://github.com/stanfordnlp/dspy/blob/main/CONTRIBUTING.md#ai-generated-contributions)."
-      placeholder: "Example: None. / Claude Code flagged this during a code review; I reproduced it myself with the snippet above."
+      label: "How did you find this bug?"
+      description: "See [AI-Generated Contributions](https://github.com/stanfordnlp/dspy/blob/main/CONTRIBUTING.md#ai-generated-contributions)."
+      options:
+        - I hit it while using DSPy for a real task
+        - A sweep for issues (e.g. AI or automated code review, static analysis)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: "What were you trying to do?"
+      description: "Describe the real use case that led you here, or how the sweep was run (tools, prompts). Don't share private or sensitive details."
+      placeholder: "Example: Building a RAG pipeline over support tickets; the bug appeared when I switched to async streaming."
     validations:
       required: true
 
