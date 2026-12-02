@@ -236,6 +236,10 @@ def _unwrap_markdown_fence(value: str) -> str:
     return body.strip()
 
 
+def _is_union_with_str(annotation: Any) -> bool:
+    return get_origin(annotation) in (Union, types.UnionType) and str in get_args(annotation)
+
+
 def _try_parse_union_with_str(value: str, annotation: Any, non_str_args: tuple[Any, ...]) -> tuple[bool, Any]:
     non_str_annotation: Any = non_str_args[0] if len(non_str_args) == 1 else Union.__getitem__(non_str_args)
     target = _unwrap_markdown_fence(value)
@@ -299,7 +303,7 @@ def parse_value(value, annotation):
     if not isinstance(value, str):
         return TypeAdapter(annotation).validate_python(value)
 
-    if origin in (Union, types.UnionType) and str in get_args(annotation):
+    if _is_union_with_str(annotation):
         non_str_args = tuple(arg for arg in get_args(annotation) if arg is not str)
         if not non_str_args or non_str_args == (type(None),):
             return TypeAdapter(annotation).validate_python(value)
