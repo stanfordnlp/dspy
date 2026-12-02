@@ -504,11 +504,16 @@ class ToolCalls(Type):
             calls.append(saved)
         data = {"tool_calls": calls}
         if self.tool_call_results is not None:
-            data["tool_call_results"] = TypeAdapter(type(self.tool_call_results)).dump_python(
-                self.tool_call_results,
-                mode="json",
-                fallback=str,
-            )
+            adapter = TypeAdapter(type(self.tool_call_results))
+            try:
+                results = adapter.dump_python(self.tool_call_results, mode="json", fallback=str)
+            except UnicodeDecodeError:
+                # Pydantic recognizes bytes and does not pass them to fallback.
+                # Retry binary traces with URL-safe base64 instead of losing the result structure.
+                results = pydantic_core.to_jsonable_python(
+                    adapter.dump_python(self.tool_call_results), bytes_mode="base64", fallback=str
+                )
+            data["tool_call_results"] = results
         return data
 
     @pydantic.model_validator(mode="before")

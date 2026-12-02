@@ -917,6 +917,29 @@ def test_tool_call_results_history_preserves_serializable_values_and_call_ids():
     ]
 
 
+@pytest.mark.parametrize(("payload", "encoded"), [(b"hello", "hello"), (b"abc\xff", "YWJj_w==")])
+def test_tool_call_results_history_serializes_nested_bytes(payload, encoded):
+    lookup = ToolCalls.ToolCall(id="lookup_id", name="lookup", args={})
+    calls = [lookup]
+    results = ToolCallResults.from_tool_calls_and_values(
+        calls, [{"artifacts": [{"data": payload}], "complete": True}], is_errors=[True]
+    )
+    history = dspy.History(messages=[{"tool_calls": ToolCalls(tool_calls=calls, tool_call_results=results)}])
+
+    dumped = json.loads(history.model_dump_json())
+    restored = dspy.History.model_validate(dumped)
+    trace = restored.messages[0]["tool_calls"]
+    assert trace["tool_calls"] == [{"id": "lookup_id", "name": "lookup", "args": {}}]
+    assert trace["tool_call_results"]["tool_call_results"] == [
+        {
+            "call_id": "lookup_id",
+            "name": "lookup",
+            "value": {"artifacts": [{"data": encoded}], "complete": True},
+            "is_error": True,
+        },
+    ]
+
+
 def test_tool_call_results_can_round_trip_as_native_tool_result_message():
     tool_call = ToolCalls.ToolCall(id="call_1", name="search", args={"query": "cats"})
     results = ToolCallResults.from_tool_calls_and_values([tool_call], ['{"items": ["cat"]}'])
