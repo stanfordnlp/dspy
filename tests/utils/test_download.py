@@ -158,3 +158,24 @@ def test_download_does_not_cache_interrupted_response(download_server):
     download(url)
     assert path.read_bytes() == state["payload"]
     assert state["gets"] == 3
+
+
+@pytest.mark.parametrize("encoding", [None, "identity"])
+def test_download_unknown_head_length_replaces_empty_file(download_server, encoding):
+    url, state, path = download_server
+    state.update(encoding=encoding, length=False)
+    path.write_bytes(b"")
+    download(url)
+    assert path.read_bytes() == state["payload"]
+    download(url)
+    assert state["gets"] == 2
+
+
+@pytest.mark.parametrize("encoding", [None, "identity"])
+def test_download_known_empty_file_reuses_cache(download_server, encoding):
+    url, state, path = download_server
+    state.update(encoding=encoding, payload=b"")
+    download(url)
+    download(url)
+    assert path.read_bytes() == b""
+    assert state["gets"] == 1

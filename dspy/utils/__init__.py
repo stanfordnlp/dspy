@@ -23,7 +23,7 @@ def download(url):
     filename = os.path.basename(url)
     metadata_filename = filename + ".download.json"
     with requests.head(url, allow_redirects=True) as response:
-        remote_size = int(response.headers.get("Content-Length", 0))
+        remote_size = int(response.headers.get("Content-Length", -1))
         encoding = response.headers.get("Content-Encoding", "identity").lower()
     local_size = os.path.getsize(filename) if os.path.exists(filename) else 0
 
