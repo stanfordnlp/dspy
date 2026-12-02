@@ -125,7 +125,7 @@ class FlexContext:
                 tname = getattr(tool, "name", None) or getattr(tool, "__name__", "?")
                 tdesc = getattr(tool, "desc", None) or getattr(tool, "__doc__", "") or ""
                 tdesc = tdesc.strip().splitlines()[0] if tdesc else ""
-                tool_lines.append(f"  - {tname}: {tdesc}")
+                tool_lines.append(f"  - {tname}{_render_tool_params(tool)}: {tdesc}")
             parts.append("Available tools (in scope by name):\n" + "\n".join(tool_lines))
         if sandboxed:
             parts.append(
@@ -140,6 +140,42 @@ class FlexContext:
                     "such data, which the host reads as the type. The types' methods and properties stay on the host."
                 )
         return "\n\n".join(parts) if parts else "(no extra context)"
+
+
+_JSON_TO_PY = {"string": "str", "number": "float", "integer": "int", "boolean": "bool", "object": "dict", "null": "None"}
+
+
+def _render_schema_type(schema: Any) -> str:
+    """A Python-style type name for a tool argument's JSON schema (best effort)."""
+    if not isinstance(schema, dict):
+        return "Any"
+    if "anyOf" in schema:
+        return " | ".join(_render_schema_type(s) for s in schema["anyOf"])
+    json_type = schema.get("type")
+    if json_type == "array":
+        return f"list[{_render_schema_type(schema['items'])}]" if "items" in schema else "list"
+    return _JSON_TO_PY.get(json_type, "Any") if isinstance(json_type, str) else "Any"
+
+
+def _render_tool_params(tool: Any) -> str:
+    """Render a tool's parameters as ``(price: float, message: str)``.
+
+    Generated code calls tools by keyword, so the code proposer needs the argument names; without them
+    it has to guess (e.g. ``offer=`` for a ``price`` argument) and every proposal fails at the call.
+    """
+    from dspy.adapters.types.tool import Tool
+
+    try:
+        args = (tool if isinstance(tool, Tool) else Tool(tool)).args or {}
+    except Exception:
+        return ""
+    params = []
+    for name, schema in args.items():
+        param = f"{name}: {_render_schema_type(schema)}"
+        if isinstance(schema, dict) and "default" in schema:
+            param += f" = {schema['default']!r}"
+        params.append(param)
+    return f"({', '.join(params)})"
 
 
 def _type_name(t: Any) -> str:
