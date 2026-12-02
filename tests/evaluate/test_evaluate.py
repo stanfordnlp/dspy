@@ -1,7 +1,11 @@
 import csv
 import json
+import os
 import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 from unittest.mock import patch
 
@@ -577,6 +581,36 @@ def test_evaluate_raises_on_empty_devset():
     )
     with pytest.raises(ValueError, match="devset"):
         ev(program)
+
+
+def test_evaluate_save_as_csv_is_utf8_under_an_ascii_locale(tmp_path):
+    """The saved CSV must not inherit the interpreter's locale encoding."""
+    csv_path = tmp_path / "results.csv"
+    script = textwrap.dedent(
+        f"""
+        import dspy
+        from dspy.evaluate import Evaluate
+
+        class Program(dspy.Module):
+            def forward(self, x):
+                return dspy.Prediction(answer="你好 🎉")
+
+        examples = [dspy.Example(x=1, answer="你好 🎉").with_inputs("x")]
+        Evaluate(
+            devset=examples,
+            metric=lambda example, prediction, trace=None: 1.0,
+            num_threads=1,
+            display_progress=False,
+            save_as_csv={str(csv_path)!r},
+        )(Program())
+        """
+    )
+    env = {**os.environ, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "C"}
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
+    assert "你好 🎉" in csv_path.read_text(encoding="utf-8")
+
 
 def test_evaluate_save_as_csv_is_utf8_regardless_of_locale(tmp_path):
     class Program(dspy.Module):

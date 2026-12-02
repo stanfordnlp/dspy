@@ -1,16 +1,8 @@
-fix(evaluate): write saved results as UTF-8
+test(evaluate): drive the saved CSV through an ASCII locale
 
-Evaluate opens its output files with the locale encoding. On a Windows box
-whose locale is cp936 that turns a saved CSV of non-ASCII predictions into GBK
-bytes, and a prediction holding a character outside the code page raises
-UnicodeEncodeError from csv.writer, so the evaluation run aborts after the
-work is done:
-
-    UnicodeEncodeError: 'gbk' codec can't encode character '🎉'
-
-Both files now say UTF-8. For the JSON side that is also what RFC 8259 asks
-for, and it keeps a future ensure_ascii=False honest.
-
-The new test saves a prediction of "你好 🎉" and reads the file back as UTF-8.
-On Linux it passes either way; on the cp936 machine it fails before this change
-with the error above.
+The locale-dependent case only fails on a host whose locale cannot encode the
+prediction, so CI on a UTF-8 runner would never notice the missing encoding.
+The new case runs the same Evaluate call in a subprocess with PYTHONUTF8=0,
+PYTHONCOERCECLOCALE=0 and LC_ALL=C, which gives the child an ASCII (or, on
+Windows, an ANSI code page) default encoding, and asserts the CSV still reads
+back as UTF-8. It fails on origin/main and passes with the fix.
