@@ -578,3 +578,57 @@ def test_import_dspy_does_not_build_the_default_cache():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False", "`import dspy` built the default cache"
+
+
+def test_bound_callable_cache_key_distinguishes_instance_state(tmp_path):
+    """Differently configured bound methods, callable instances, and closures must not collide (#11009)."""
+    cache = Cache(
+        enable_disk_cache=False,
+        enable_memory_cache=True,
+        disk_cache_dir=str(tmp_path),
+    )
+
+    class _Encoder:
+        def __init__(self, scale: int):
+            self.scale = scale
+
+        def encode(self, texts: list[str]) -> list[int]:
+            return [len(t) * self.scale for t in texts]
+
+        def __call__(self, texts: list[str]) -> list[int]:
+            return self.encode(texts)
+
+    enc_a = _Encoder(1)
+    enc_b = _Encoder(2)
+    enc_a_dup = _Encoder(1)
+
+    assert cache.cache_key({"model": enc_a.encode, "texts": ["hi"]}) != cache.cache_key(
+        {"model": enc_b.encode, "texts": ["hi"]}
+    )
+    assert cache.cache_key({"model": enc_a.encode, "texts": ["hi"]}) == cache.cache_key(
+        {"model": enc_a_dup.encode, "texts": ["hi"]}
+    )
+    assert cache.cache_key({"model": enc_a, "texts": ["hi"]}) != cache.cache_key({"model": enc_b, "texts": ["hi"]})
+
+    def make_fn(offset: int):
+        return lambda texts: [len(t) + offset for t in texts]
+
+    assert cache.cache_key({"model": make_fn(1), "texts": ["hi"]}) != cache.cache_key(
+        {"model": make_fn(2), "texts": ["hi"]}
+    )
+
+    # Unpicklable bound instances should fail closed (cache miss) rather than collide.
+    import threading
+
+    class _LockedEncoder:
+        def __init__(self, val: int):
+            self.val = val
+            self.lock = threading.Lock()
+
+        def encode(self, texts: list[str]) -> list[int]:
+            return [self.val for _ in texts]
+
+    locked_a = _LockedEncoder(1)
+    assert cache.get({"model": locked_a.encode, "texts": ["hi"]}) is None
+    cache.put({"model": locked_a.encode, "texts": ["hi"]}, [1])
+    assert cache.get({"model": locked_a.encode, "texts": ["hi"]}) is None

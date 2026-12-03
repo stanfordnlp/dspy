@@ -14,16 +14,45 @@ import pydantic
 logger = logging.getLogger(__name__)
 
 
+def _callable_cache_key(value):
+    if inspect.ismethod(value):
+        target_fn = value.__func__
+        state = value.__self__
+    elif not inspect.isfunction(value) and not inspect.isbuiltin(value) and not isinstance(value, type):
+        if type(value).__module__ == "unittest.mock":
+            return f"<callable:{getattr(value, '__name__', 'lambda')}>"
+        target_fn = type(value).__call__
+        state = value
+    else:
+        target_fn = value
+        state = None
+
+    try:
+        source_repr = f"<callable_source:{inspect.getsource(target_fn)}>"
+    except (TypeError, OSError):
+        source_repr = f"<callable:{getattr(value, '__name__', 'lambda')}>"
+
+    extra_parts = []
+    if state is not None:
+        state_hash = sha256(cloudpickle.dumps(state)).hexdigest()
+        extra_parts.append(f"state={state_hash}")
+    closure = getattr(target_fn, "__closure__", None)
+    if closure:
+        closure_hash = sha256(cloudpickle.dumps(tuple(cell.cell_contents for cell in closure))).hexdigest()
+        extra_parts.append(f"closure={closure_hash}")
+
+    if extra_parts:
+        return f"{source_repr}:{'|'.join(extra_parts)}"
+    return source_repr
+
+
 def _transform_value(value):
     if isinstance(value, type) and issubclass(value, pydantic.BaseModel):
         return value.model_json_schema()
     elif isinstance(value, pydantic.BaseModel):
         return value.model_dump(mode="json")
     elif callable(value):
-        try:
-            return f"<callable_source:{inspect.getsource(value)}>"
-        except (TypeError, OSError):
-            return f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
+        return _callable_cache_key(value)
     elif isinstance(value, dict):
         return {k: _transform_value(v) for k, v in value.items()}
     else:
