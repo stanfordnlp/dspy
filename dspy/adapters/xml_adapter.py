@@ -277,27 +277,84 @@ class XMLAdapter(ChatAdapter):
 
         return cls._value_to_xml(example(schema), tag)
 
+    @staticmethod
+    def _resolve_ref(schema: dict, definitions: dict, seen: set[str] | None = None) -> dict:
+        visited = set() if seen is None else seen
+        while (ref := schema.get("$ref", "").rsplit("/", 1)[-1]) and ref in definitions and ref not in visited:
+            visited.add(ref)
+            schema = definitions[ref]
+        return schema
+
     @classmethod
-    def _elements_to_value(cls, elements: list[ET.Element], schema: dict, definitions: dict) -> Any:
-        schema = definitions.get(schema.get("$ref", "").rsplit("/", 1)[-1], schema)
-        coerce_literal = True
+    def _elements_to_value(
+        cls,
+        elements: list[ET.Element],
+        schema: dict,
+        definitions: dict,
+        *,
+        _coerce_literal: bool = True,
+        _seen_refs: frozenset[str] = frozenset(),
+    ) -> Any:
+        visited = set(_seen_refs)
+        schema = cls._resolve_ref(schema, definitions, visited)
+        seen_refs = frozenset(visited)
+        choices = schema.get("anyOf", schema.get("oneOf"))
         if (
             len(elements) == 1
-            and (schema.get("type") == "null" or {"type": "null"} in schema.get("anyOf", []))
+            and (schema.get("type") == "null" or (choices is not None and {"type": "null"} in choices))
             and not list(elements[0])
             and elements[0].text is None
         ):
             return None
-        if choices := schema.get("anyOf", schema.get("oneOf")):
+        if choices:
             discriminator = schema.get("discriminator", {})
             tags = cls._group_children(elements[0]).get(discriminator.get("propertyName"), [])
             if len(tags) == 1 and (ref := discriminator.get("mapping", {}).get((tags[0].text or "").strip())):
-                return cls._elements_to_value(elements, {"$ref": ref}, definitions)
-            choices = [choice for choice in choices if choice.get("type") != "null"]
-            coerce_literal = len(choices) == 1  # Leave multi-branch scalar unions to annotation validation.
-            schema = choices[0]
-            if list(elements[0]):
-                schema = next((choice for choice in choices if choice.get("type") != "string"), schema)
+                return cls._elements_to_value(
+                    elements, {"$ref": ref}, definitions, _coerce_literal=_coerce_literal, _seen_refs=seen_refs
+                )
+            non_null = [choice for choice in choices if choice.get("type") != "null"]
+            if non_null:
+                coerce_literal = _coerce_literal and len(non_null) == 1
+                if list(elements[0]):
+                    non_string = [c for c in non_null if cls._resolve_ref(c, definitions).get("type") != "string"]
+                    candidates = non_string or non_null
+                    child_keys = cls._group_children(elements[0]).keys()
+                    # Prefer branches that declare all child tags, then typed mappings, preserving branch order.
+                    exact = [
+                        c
+                        for c in candidates
+                        if (resolved := cls._resolve_ref(c, definitions)).get("type") == "object"
+                        and resolved.get("properties")
+                        and child_keys <= resolved["properties"].keys()
+                    ]
+                    mappings = [
+                        c
+                        for c in candidates
+                        if (resolved := cls._resolve_ref(c, definitions)).get("type") == "object"
+                        and not resolved.get("properties")
+                        and isinstance(resolved.get("additionalProperties"), dict)
+                    ]
+                    prioritized = exact + mappings
+                    prioritized_ids = {id(c) for c in prioritized}
+                    ordered = prioritized + [c for c in candidates if id(c) not in prioritized_ids]
+                else:
+                    ordered = non_null
+                if len(ordered) == 1:
+                    return cls._elements_to_value(
+                        elements, ordered[0], definitions, _coerce_literal=coerce_literal, _seen_refs=seen_refs
+                    )
+                last_error: ValueError | None = None
+                for candidate in ordered:
+                    try:
+                        return cls._elements_to_value(
+                            elements, candidate, definitions, _coerce_literal=coerce_literal, _seen_refs=seen_refs
+                        )
+                    except ValueError as err:
+                        last_error = err
+                assert last_error is not None
+                raise last_error
+        coerce_literal = _coerce_literal
         if len(elements) > 1 and schema.get("type") not in ("array", None):
             raise ValueError("Repeated elements require a list field")
         if schema.get("type") == "array":
@@ -317,7 +374,7 @@ class XMLAdapter(ChatAdapter):
             raise ValueError("Scalar values cannot contain child fields")
         children = cls._group_children(element)
         if not children:
-            if schema.get("type") == "object" and not (element.text or "").strip():
+            if schema.get("type") == "object" and not (element.text or "").strip() and not schema.get("required"):
                 return {}
             values = [element.text or "" for element in elements]
             if coerce_literal and ("enum" in schema or "const" in schema):
