@@ -21,7 +21,7 @@ class InterpreterPool:
     it is usually already started: the pool starts ``size`` interpreters in the background and starts a replacement
     whenever it hands one out, or after a start failed. When none is ready, a call returns a new, unstarted
     interpreter instead. A pooled ``PythonInterpreter`` has dspy installed, and usually already imported, which is
-    what ``dspy.Flex`` imports first.
+    what ``dspy.Flex`` imports first, and the libraries it names (``PythonInterpreter(libraries=...)``).
 
     Pass it wherever an ``interpreter_factory`` goes:
 
