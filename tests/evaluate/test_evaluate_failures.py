@@ -1,3 +1,5 @@
+from unittest import mock
+
 import pytest
 
 import dspy
@@ -62,6 +64,24 @@ def test_failure_score_none_with_every_example_failed_gives_nan():
 def test_no_failures_reports_zero_counts():
     devset = make_devset(["ok-1", "ok-2"])
     result = Evaluate(devset=devset, metric=judge_metric, num_threads=1)(EchoProgram())
+
+    assert result.score == 100.0
+    assert result.failures == {"program": 0, "metric": 0, "unfinished": 0}
+
+
+def test_recovered_straggler_is_not_counted_as_a_failure():
+    # A resubmitted straggler can raise on its first attempt and then succeed. The executor keeps
+    # the first exception, but the example was scored, so it must not count as a failure.
+    devset = make_devset(["ok-1", "ok-2"])
+    real_execute = dspy.evaluate.evaluate.ParallelExecutor.execute
+
+    def execute_with_recovered_failure(self, function, data):
+        results = real_execute(self, function, data)
+        self.exceptions_map[0] = RuntimeError("first attempt failed, resubmission succeeded")
+        return results
+
+    with mock.patch.object(dspy.evaluate.evaluate.ParallelExecutor, "execute", execute_with_recovered_failure):
+        result = Evaluate(devset=devset, metric=judge_metric, num_threads=1)(EchoProgram())
 
     assert result.score == 100.0
     assert result.failures == {"program": 0, "metric": 0, "unfinished": 0}

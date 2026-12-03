@@ -54,7 +54,7 @@ class EvaluationResult(Prediction):
     - results: a list of (example, prediction, score) tuples for each example in devset
     - failures: counts of examples that were not scored normally, split into
       ``program`` (the program raised), ``metric`` (the metric raised) and
-      ``unfinished`` (never run, e.g. after ``max_errors`` was reached)
+      ``unfinished`` (returned no result without raising). Reaching ``max_errors`` still raises.
     """
 
     def __init__(
@@ -211,7 +211,13 @@ class Evaluate:
         assert len(devset) == len(results)
 
         failed = [r is None for r in results]
-        exceptions_map = getattr(executor, "exceptions_map", {})
+        # A straggler can raise once and then succeed when resubmitted, so only count
+        # exceptions for examples whose final result is a failure.
+        exceptions_map = {
+            idx: e
+            for idx, e in getattr(executor, "exceptions_map", {}).items()
+            if 0 <= idx < len(failed) and failed[idx]
+        }
         num_metric = sum(1 for e in exceptions_map.values() if any(e is m for m in metric_exceptions))
         num_raised = len(exceptions_map)
         failures = {
