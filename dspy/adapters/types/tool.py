@@ -698,6 +698,8 @@ def convert_input_schema_to_tool_args(
     for name, prop in properties.items():
         if len(defs) > 0:
             prop = _resolve_json_schema_reference({"$defs": defs, **prop})
+        else:
+            prop = dict(prop)
         args[name] = prop
         arg_types[name] = _TYPE_MAPPING.get(prop.get("type"), Any)
         arg_desc[name] = prop.get("description", "No description provided.")
