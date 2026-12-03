@@ -11,6 +11,7 @@ from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
+    _is_union_with_str,
     apply_output_field_defaults,
     format_field_value,
     format_tool_calls,
@@ -149,8 +150,15 @@ class JSONAdapter(ChatAdapter):
         # Attempt to cast each value to type signature.output_fields[k].annotation.
         for k, v in fields.items():
             if k in signature.output_fields:
+                annotation = signature.output_fields[k].annotation
                 try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
+                    # The outer JSON has already been decoded, so an explicit JSON string
+                    # for a union that allows `str` should stay a `str` rather than being
+                    # re-parsed into a non-string branch.
+                    if isinstance(v, str) and _is_union_with_str(annotation):
+                        fields[k] = pydantic.TypeAdapter(annotation).validate_python(v)
+                    else:
+                        fields[k] = parse_value(v, annotation)
                 except ValueError as exc:
                     raise AdapterParseError(
                         adapter_name=type(self).__name__, signature=signature, lm_response=completion,
