@@ -12,6 +12,41 @@ import dspy
 from dspy.clients.embedding import Embedder
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("batch_size", [0, -1])
+@pytest.mark.parametrize("override", [False, True])
+async def test_nonpositive_batch_size_rejected_before_embedding(asynchronous, batch_size, override):
+    model = MagicMock(return_value=[[1.0, 2.0]])
+    embedding = Embedder(model, batch_size=2 if override else batch_size, caching=False)
+    kwargs = {"batch_size": batch_size} if override else {}
+
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        if asynchronous:
+            await embedding.acall(["hello", "world"], **kwargs)
+        else:
+            embedding(["hello", "world"], **kwargs)
+
+    model.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("default_batch_size", [0, -1])
+async def test_positive_batch_size_overrides_invalid_default(asynchronous, default_batch_size):
+    model = MagicMock(return_value=[[1.0, 2.0]])
+    embedding = Embedder(model, batch_size=default_batch_size, caching=False)
+
+    result = (
+        await embedding.acall(["hello", "world"], batch_size=1)
+        if asynchronous
+        else embedding(["hello", "world"], batch_size=1)
+    )
+
+    np.testing.assert_array_equal(result, [[1.0, 2.0], [1.0, 2.0]])
+    assert [call.args[0] for call in model.call_args_list] == [["hello"], ["world"]]
+
+
 @pytest.fixture
 def cache(tmp_path):
     original_cache = dspy.cache
