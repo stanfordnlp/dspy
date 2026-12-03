@@ -300,18 +300,20 @@ class Evaluate:
         display_dataframe(df_to_display)
 
         if truncated_rows > 0:
-            # Simplified message about the truncated rows
-            message = f"""
-            <div style='
-                text-align: center;
-                font-size: 16px;
-                font-weight: bold;
-                color: #555;
-                margin: 10px 0;'>
-                ... {truncated_rows} more rows not displayed ...
-            </div>
-            """
-            display(HTML(message))
+            if is_in_ipython_notebook_environment():
+                message = f"""
+                <div style='
+                    text-align: center;
+                    font-size: 16px;
+                    font-weight: bold;
+                    color: #555;
+                    margin: 10px 0;'>
+                    ... {truncated_rows} more rows not displayed ...
+                </div>
+                """
+                display(HTML(message))
+            else:
+                print(f"\n... {truncated_rows} more rows not displayed ...\n")
 
 
 def prediction_is_dictlike(prediction):
