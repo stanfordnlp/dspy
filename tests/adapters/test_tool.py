@@ -890,6 +890,70 @@ def test_tool_call_results_history_serialization_round_trip():
     assert restored.messages == dumped["messages"]
 
 
+def test_tool_call_results_history_preserves_serializable_values_and_call_ids():
+    class Record:
+        def __str__(self):
+            return "record 7"
+
+    lookup = ToolCalls.ToolCall(id="lookup_id", name="lookup", args={"id": 7})
+    count = ToolCalls.ToolCall(id="count_id", name="count", args={})
+    calls = [lookup, count]
+    results = ToolCallResults.from_tool_calls_and_values(calls, [{"records": [Record()], "complete": True}, 3])
+    history = dspy.History(messages=[{"tool_calls": ToolCalls(tool_calls=calls, tool_call_results=results)}])
+
+    dumped = json.loads(history.model_dump_json())["messages"][0]["tool_calls"]
+    assert dumped["tool_calls"] == [
+        {"id": "lookup_id", "name": "lookup", "args": {"id": 7}},
+        {"id": "count_id", "name": "count", "args": {}},
+    ]
+    assert dumped["tool_call_results"]["tool_call_results"] == [
+        {
+            "call_id": "lookup_id",
+            "name": "lookup",
+            "value": {"records": ["record 7"], "complete": True},
+            "is_error": False,
+        },
+        {"call_id": "count_id", "name": "count", "value": 3, "is_error": False},
+    ]
+
+
+@pytest.mark.parametrize(("payload", "encoded"), [(b"hello", "hello"), (b"abc\xff", "YWJj_w==")])
+def test_tool_call_results_history_serializes_nested_bytes(payload, encoded):
+    class Quantity(BaseModel):
+        units: int
+
+        @field_serializer("units", when_used="json")
+        def serialize_units(self, units: int) -> str:
+            return f"{units} units"
+
+    lookup = ToolCalls.ToolCall(id="lookup_id", name="lookup", args={})
+    read = ToolCalls.ToolCall(id="read_id", name="read", args={})
+    calls = [lookup, read]
+    results = ToolCallResults.from_tool_calls_and_values(
+        calls,
+        [{"artifacts": [{"data": payload}], "quantity": Quantity(units=3)}, {"text": b"readable"}],
+        is_errors=[True, False],
+    )
+    history = dspy.History(messages=[{"tool_calls": ToolCalls(tool_calls=calls, tool_call_results=results)}])
+
+    dumped = json.loads(history.model_dump_json())
+    restored = dspy.History.model_validate(dumped)
+    trace = restored.messages[0]["tool_calls"]
+    assert trace["tool_calls"] == [
+        {"id": "lookup_id", "name": "lookup", "args": {}},
+        {"id": "read_id", "name": "read", "args": {}},
+    ]
+    assert trace["tool_call_results"]["tool_call_results"] == [
+        {
+            "call_id": "lookup_id",
+            "name": "lookup",
+            "value": {"artifacts": [{"data": encoded}], "quantity": {"units": "3 units"}},
+            "is_error": True,
+        },
+        {"call_id": "read_id", "name": "read", "value": {"text": "readable"}, "is_error": False},
+    ]
+
+
 def test_tool_call_results_can_round_trip_as_native_tool_result_message():
     tool_call = ToolCalls.ToolCall(id="call_1", name="search", args={"query": "cats"})
     results = ToolCallResults.from_tool_calls_and_values([tool_call], ['{"items": ["cat"]}'])
