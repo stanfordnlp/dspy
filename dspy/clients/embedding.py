@@ -99,6 +99,7 @@ class Embedder:
         if not all(isinstance(inp, str) for inp in inputs):
             raise ValueError("All inputs must be strings.")
 
+        # Validate after resolving the override so a valid per-call size can replace an invalid default.
         batch_size = self.batch_size if batch_size is None else batch_size
         if batch_size <= 0:
             raise ValueError("batch_size must be positive.")
