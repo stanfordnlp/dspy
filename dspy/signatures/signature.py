@@ -633,12 +633,15 @@ def make_signature(
         sig = Signature(signature, "", custom_types=custom_types)  # Simple way to parse input/output fields
         instructions = _default_instructions(sig)
 
-    return create_model(
+    model = create_model(
         signature_name,
         __base__=Signature,
         __doc__=instructions,
         **fixed_fields,
     )
+    if instructions == "":
+        model.__doc__ = ""
+    return model
 
 
 def _parse_signature(signature: str, names=None) -> dict[str, tuple[type, Any]]:
