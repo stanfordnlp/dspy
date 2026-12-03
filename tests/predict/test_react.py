@@ -326,6 +326,60 @@ def test_react_accepts_serialized_history_input():
     assert all(event for event in pred.history.messages)
 
 
+# The first scripted reply has an invalid `tool_calls` value: well-formed chat format, but the
+# value does not parse as ToolCalls. ReAct opts its inner calls into the JSONAdapter fallback,
+# so the loop must retry, run the tool, and terminate with "submit" instead of "forced_submit".
+_INVALID_TOOL_CALLS_REPLY = (
+    "[[ ## next_thought ## ]]\nI should search.\n\n"
+    "[[ ## tool_calls ## ]]\nsearch(q='dspy')\n\n"
+    "[[ ## completed ## ]]"
+)
+_JSON_RETRY_REPLY = (
+    '{"next_thought": "I should search.", '
+    '"tool_calls": {"tool_calls": [{"name": "search", "args": {"q": "dspy"}}]}}'
+)
+_SUBMIT_REPLY = (
+    "[[ ## next_thought ## ]]\nI can answer now.\n\n"
+    '[[ ## tool_calls ## ]]\n{"tool_calls": [{"name": "submit", "args": {"answer": "found dspy"}}]}\n\n'
+    "[[ ## completed ## ]]"
+)
+
+
+def test_react_retries_invalid_tool_calls_value_via_json_adapter():
+    executed = []
+
+    def search(q: str) -> str:
+        executed.append(q)
+        return f"found {q}"
+
+    lm = recording_lm([_INVALID_TOOL_CALLS_REPLY, _JSON_RETRY_REPLY, _SUBMIT_REPLY])
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        pred = dspy.ReAct("question -> answer", tools=[search])(question="dspy")
+
+    assert executed == ["dspy"]
+    assert pred.answer == "found dspy"
+    assert pred.termination_reason == "submit"
+    assert len(lm.engine.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_react_retries_invalid_tool_calls_value_via_json_adapter_async():
+    executed = []
+
+    async def search(q: str) -> str:
+        executed.append(q)
+        return f"found {q}"
+
+    lm = recording_lm([_INVALID_TOOL_CALLS_REPLY, _JSON_RETRY_REPLY, _SUBMIT_REPLY])
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        pred = await dspy.ReAct("question -> answer", tools=[search]).acall(question="dspy")
+
+    assert executed == ["dspy"]
+    assert pred.answer == "found dspy"
+    assert pred.termination_reason == "submit"
+    assert len(lm.engine.requests) == 3
+
+
 def test_react_forced_submit_on_empty_tool_calls():
     lm = ReasoningDummyLM(
         [
