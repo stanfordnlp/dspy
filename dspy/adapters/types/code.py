@@ -183,7 +183,7 @@ def _javascript_protected_spans(code: str, jsx: bool = False, tsx: bool = False)
     jsx_close = regex.compile(rf"</(?:{tag_name})?\s*>")
     trivia = r"(?:\s|/\*[\s\S]*?\*/|//[^\r\n]*(?:\r?\n|$))"
     generic_prefix = regex.compile(
-        rf"<(?:const{trivia}+{identifier}{identifier_end}|{identifier}{trivia}*(?:[,=]|extends{identifier_end}))"
+        rf"<(?:const{trivia}+{identifier}{identifier_end}|{identifier}{identifier_end}{trivia}*(?:[,=]|extends{identifier_end}))"
     )
     # TSX generic arrows and JSX tags share the same opening angle bracket.
     # Balanced headers distinguish nested type arguments and default expressions.

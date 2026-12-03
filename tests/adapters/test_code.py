@@ -301,6 +301,13 @@ def test_code_does_not_treat_plain_jsx_tags_as_generic_declarations(language):
     assert dspy.Code[language](code=f"```{language}\n{body}\n```").code == body
 
 
+@pytest.mark.parametrize("name", ["Textends", "TextendsX", "$extends", "\u00c9extends"])
+def test_code_keeps_tsx_tag_names_containing_extends(name):
+    body = f"const view = <{name} unknown>(x) => text\n```\nafter</{name}>;"
+
+    assert dspy.Code["tsx"](code=f"```tsx\n{body}\n```").code == body
+
+
 def test_code_keeps_jsx_tags_that_resemble_typescript_type_parameters():
     body = "const view = <T extends unknown>(value: T) => text\n```\nafter</T>;"
 
