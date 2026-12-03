@@ -19,6 +19,53 @@ Delta = StreamingChoices = ModelResponseStream = dict
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("result", [[dspy.Prediction(answer="one")], None])
+async def test_streamify_finishes_after_a_non_prediction_result(result):
+    class Batch(dspy.Module):
+        def forward(self):
+            return result
+
+    stream = dspy.streamify(Batch())()
+    with anyio.fail_after(2):
+        assert await anext(stream) == result
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("return_batch", [True, False], ids=["batch", "none"])
+async def test_streamify_flushes_buffered_text_before_non_prediction_result(return_batch):
+    class Batch(dspy.Module):
+        def __init__(self):
+            self.predict = dspy.Predict("question -> answer")
+
+        async def aforward(self, question):
+            prediction = await self.predict.acall(question=question)
+            await dspy.settings.send_stream.send({"progress": "done"})
+            return [prediction] if return_batch else None
+
+    async def stream(*args, **kwargs):
+        for text in ("[[ ## answer ## ]]", "\nhello", " ["):
+            yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content=text))])
+
+    listener = dspy.streaming.StreamListener(signature_field_name="answer")
+    program = dspy.streamify(Batch(), stream_listeners=[listener], is_async_program=True)
+    with patch_streaming(side_effect=stream), dspy.context(
+        lm=dspy.LM("openai/test", cache=False), adapter=dspy.ChatAdapter()
+    ):
+        with anyio.fail_after(5):
+            values = [value async for value in program(question="test")]
+
+    assert values[-3] == {"progress": "done"}
+    assert isinstance(values[-2], StreamResponse)
+    assert values[-2].is_last_chunk and values[-2].chunk == " ["
+    if return_batch:
+        assert values[-1][0].answer == "hello ["
+    else:
+        assert values[-1] is None
+
+
+@pytest.mark.anyio
 async def test_streamify_yields_expected_response_chunks(openai_test_server):
     api_base, _ = openai_test_server
     lm = dspy.LM(
