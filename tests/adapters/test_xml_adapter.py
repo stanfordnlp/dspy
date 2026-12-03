@@ -1854,3 +1854,71 @@ async def test_xml_adapter_optional_nested_model_preserves_following_stream():
     assert chunks[-1].wrapper == Wrapper(item=Item(tags=["a", "b"], score=None))
     assert chunks[-1].answer == "done"
     assert "".join(chunk.chunk for chunk in chunks if isinstance(chunk, dspy.streaming.StreamResponse)) == "done"
+
+
+def test_xml_adapter_nested_union_falls_through_to_matching_later_branch():
+    class NumberList(pydantic.BaseModel):
+        value: list[int]
+
+    class TextValue(pydantic.BaseModel):
+        value: str
+
+    class IntValue(pydantic.BaseModel):
+        value: int
+
+    class RequiredList(pydantic.BaseModel):
+        value: list[str]
+        required_tag: str
+
+    class CatTag(pydantic.BaseModel):
+        kind: Literal["cat"]
+        items: list[str]
+
+    class DogTag(pydantic.BaseModel):
+        kind: Literal["dog"]
+        items: str
+
+    class Outer(pydantic.BaseModel):
+        choice: NumberList | TextValue
+        required_fallback: RequiredList | TextValue
+        literal_fallback: CatTag | DogTag
+
+    signature = dspy.Signature({"out": (Outer, dspy.OutputField())})
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+
+    # First branch (NumberList) parses <value> as ["later-branch-text"], which fails int validation,
+    # so parsing must fall through to TextValue rather than returning the mismatched list shape.
+    wire = (
+        "<out>"
+        "<choice><value>later-branch-text</value></choice>"
+        "<required_fallback><value>plain</value></required_fallback>"
+        "<literal_fallback><kind>dog</kind><items>bone</items></literal_fallback>"
+        "</out>"
+    )
+    assert adapter.parse(signature, wire)["out"] == Outer(
+        choice=TextValue(value="later-branch-text"),
+        required_fallback=TextValue(value="plain"),
+        literal_fallback=DogTag(kind="dog", items="bone"),
+    )
+
+    # When the first branch genuinely matches, branch order is preserved.
+    first_branch_wire = (
+        "<out>"
+        "<choice><value>42</value></choice>"
+        "<required_fallback><value><item>a</item><item>b</item></value><required_tag>ok</required_tag></required_fallback>"
+        "<literal_fallback><kind>cat</kind><items>yarn</items></literal_fallback>"
+        "</out>"
+    )
+    assert adapter.parse(signature, first_branch_wire)["out"] == Outer(
+        choice=NumberList(value=[42]),
+        required_fallback=RequiredList(value=["a", "b"], required_tag="ok"),
+        literal_fallback=CatTag(kind="cat", items=["yarn"]),
+    )
+
+    # Invalid input matching no branch still raises AdapterParseError.
+    class StrictOuter(pydantic.BaseModel):
+        choice: NumberList | IntValue
+
+    strict_sig = dspy.Signature({"out": (StrictOuter, dspy.OutputField())})
+    with pytest.raises(dspy.utils.exceptions.AdapterParseError):
+        adapter.parse(strict_sig, "<out><choice><value>not-a-number</value></choice></out>")

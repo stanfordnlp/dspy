@@ -27,6 +27,11 @@ from dspy.utils.exceptions import AdapterParseError
 _compile_xml_pattern = lru_cache(maxsize=128)(regex.compile)
 _xml_whitespace = re.compile(r"\s*")
 _xml_newline = re.compile(r"[ \t]*\r?\n")
+_SCALAR_TYPE_ADAPTERS: dict[str, TypeAdapter[Any]] = {
+    "boolean": TypeAdapter(bool),
+    "integer": TypeAdapter(int),
+    "number": TypeAdapter(float),
+}
 
 
 class XMLAdapter(ChatAdapter):
@@ -286,6 +291,85 @@ class XMLAdapter(ChatAdapter):
         return schema
 
     @classmethod
+    def _matches_schema(
+        cls,
+        value: Any,
+        schema: dict,
+        definitions: dict,
+        *,
+        _seen_refs: frozenset[str] = frozenset(),
+    ) -> bool:
+        visited = set(_seen_refs)
+        schema = cls._resolve_ref(schema, definitions, visited)
+        seen_refs = frozenset(visited)
+        if "$ref" in schema:
+            return False
+        if choices := schema.get("anyOf", schema.get("oneOf")):
+            return any(cls._matches_schema(value, branch, definitions, _seen_refs=seen_refs) for branch in choices)
+        if "const" in schema or "enum" in schema:
+            allowed = schema["enum"] if "enum" in schema else [schema["const"]]
+            if any(value == option and type(value) is type(option) for option in allowed):
+                return True
+            if isinstance(value, str):
+                try:
+                    parse_value(value, Literal[tuple(allowed)])
+                    return True
+                except (ValueError, TypeError):
+                    return False
+            return False
+        schema_type = schema.get("type")
+        if schema_type is None:
+            return True
+        if schema_type == "null":
+            return value is None
+        if schema_type == "string":
+            return isinstance(value, str)
+        if schema_type in _SCALAR_TYPE_ADAPTERS:
+            if schema_type != "boolean" and isinstance(value, bool):
+                return False
+            try:
+                _SCALAR_TYPE_ADAPTERS[schema_type].validate_python(value, strict=False)
+                return True
+            except ValueError:
+                return False
+        if schema_type == "array":
+            if not isinstance(value, list):
+                return False
+            if (min_items := schema.get("minItems")) is not None and len(value) < min_items:
+                return False
+            if (max_items := schema.get("maxItems")) is not None and len(value) > max_items:
+                return False
+            prefix = schema.get("prefixItems", [])
+            rest = schema.get("items", {})
+            for i, item in enumerate(value):
+                item_schema = prefix[i] if i < len(prefix) else rest
+                if item_schema is False or (
+                    isinstance(item_schema, dict) and not cls._matches_schema(item, item_schema, definitions)
+                ):
+                    return False
+            return True
+        if schema_type == "object":
+            if not isinstance(value, dict):
+                return False
+            if not set(schema.get("required", ())) <= value.keys():
+                return False
+            properties = schema.get("properties", {})
+            additional = schema.get("additionalProperties", True)
+            for key, item in value.items():
+                if key in properties:
+                    prop_schema = properties[key]
+                elif additional is False:
+                    return False
+                elif isinstance(additional, dict):
+                    prop_schema = additional
+                else:
+                    continue
+                if not cls._matches_schema(item, prop_schema, definitions):
+                    return False
+            return True
+        return True
+
+    @classmethod
     def _elements_to_value(
         cls,
         elements: list[ET.Element],
@@ -344,14 +428,24 @@ class XMLAdapter(ChatAdapter):
                     return cls._elements_to_value(
                         elements, ordered[0], definitions, _coerce_literal=coerce_literal, _seen_refs=seen_refs
                     )
+                first_value = None
+                has_value = False
                 last_error: ValueError | None = None
                 for candidate in ordered:
                     try:
-                        return cls._elements_to_value(
+                        value = cls._elements_to_value(
                             elements, candidate, definitions, _coerce_literal=coerce_literal, _seen_refs=seen_refs
                         )
                     except ValueError as err:
                         last_error = err
+                        continue
+                    if cls._matches_schema(value, candidate, definitions, _seen_refs=seen_refs):
+                        return value
+                    if not has_value:
+                        first_value = value
+                        has_value = True
+                if has_value:
+                    return first_value
                 assert last_error is not None
                 raise last_error
         coerce_literal = _coerce_literal
