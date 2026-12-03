@@ -254,14 +254,12 @@ async def test_native_http_request_id_reaches_public_error(asynchronous, streami
 
 
 def test_capability_routing_failure_is_projected_without_backend_fallback(monkeypatch):
-    from dspy.clients.engines import LM15Engine
-
     error = lm15.AuthError("denied")
 
     def fail(*args):
         raise error
 
-    monkeypatch.setattr(LM15Engine, "resolve", fail)
+    monkeypatch.setattr(lm15.LMRouter, "resolve", fail)
     with pytest.raises(dspy.LMAuthError) as caught:
         _ = dspy.LM("openai/test").supports_function_calling
     assert caught.value.__cause__ is error
