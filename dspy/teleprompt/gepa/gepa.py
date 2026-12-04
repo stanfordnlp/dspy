@@ -19,7 +19,6 @@ from dspy.teleprompt.gepa.gepa_utils import (
     ScoreWithFeedback,
 )
 from dspy.teleprompt.teleprompt import Teleprompter
-from dspy.utils.annotation import experimental
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +29,6 @@ AUTO_RUN_SETTINGS = {
 }
 
 
-@experimental(version="3.0.0")
 class GEPAFeedbackMetric(Protocol):
     def __call__(
         self,
@@ -67,7 +65,6 @@ class GEPAFeedbackMetric(Protocol):
         ...
 
 
-@experimental(version="3.0.0")
 @dataclass(frozen=True)
 class DspyGEPAResult:
     """
@@ -189,7 +186,6 @@ class DspyGEPAResult:
         )
 
 
-@experimental(version="3.0.0")
 class GEPA(Teleprompter):
     """
     GEPA is an evolutionary optimizer, which uses reflection to evolve text components
@@ -228,7 +224,7 @@ class GEPA(Teleprompter):
         Note the `pred_name` and `pred_trace` arguments. During optimization, GEPA will call the metric to obtain
         feedback for individual predictors being optimized. GEPA provides the name of the predictor in `pred_name`
         and the sub-trace (of the trace) corresponding to the predictor in `pred_trace`.
-        If available at the predictor level, the metric should return {'score': float, 'feedback': str} corresponding
+        If available at the predictor level, the metric should return dspy.Prediction(score=..., feedback=...) corresponding
         to the predictor.
         If not available at the predictor level, the metric can also return a text feedback at the program level
         (using just the gold, pred and trace).
@@ -243,11 +239,11 @@ class GEPA(Teleprompter):
 
     Examples:
     ```
-    gepa = GEPA(metric=metric, track_stats=True)
+    gepa = GEPA(metric=metric, reflection_lm=reflection_lm, auto="light", track_stats=True)
     batch_of_tasks = [dspy.Example(...) for task in tasks]
     new_prog = gepa.compile(student, trainset=trainset, valset=batch_of_tasks)
-    pareto_frontier = new_prog.detailed_results.val_aggregate_scores
-    # pareto_frontier is a list of scores, one for each task in the batch.
+    candidate_scores = new_prog.detailed_results.val_aggregate_scores
+    # candidate_scores contains one aggregate validation score per candidate, not per task.
     ```
 
     Args:
@@ -263,31 +259,28 @@ class GEPA(Teleprompter):
             a strong reflection model. Consider using `dspy.LM(model='gpt-5', temperature=1.0, max_tokens=32000)`
             for optimal performance.
         skip_perfect_score: Whether to skip examples with perfect scores during reflection. Default is True.
-        instruction_proposer: Optional custom instruction proposer implementing GEPA's ProposalFn protocol.
-            **Default: None (recommended for most users)** - Uses GEPA's proven instruction proposer from
-            the [GEPA library](https://github.com/gepa-ai/gepa), which implements the
-            [`ProposalFn`](https://github.com/gepa-ai/gepa/blob/main/src/gepa/core/adapter.py). This default
-            proposer is highly capable and was validated across diverse experiments reported in the GEPA
-            paper and tutorials.
+        instruction_proposer: The proposer that writes new instructions, implementing GEPA's ProposalFn
+            protocol. **Default: None** - builds `InstructionProposer()` from `dspy.teleprompt.gepa`, the
+            built-in proposer. It asks the reflection LM for a new instruction through `dspy.Predict` with
+            a `JSONAdapter`, using GEPA's standard reflection prompt, and sends `dspy.Image` and other
+            `dspy.Type` inputs to the reflection LM as structured content.
 
-            See documentation on custom instruction proposers
+            To configure the built-in proposer, pass an `InstructionProposer(...)` instance. Its options:
+            - `skills`: reference material (skill files, directories with `SKILL.md`, or inline text)
+              shown to the reflection LM
+            - `additional_instructions`: guidance applied to every proposal
+            - `base_instructions`: replaces the reflection prompt
+            - `max_chars`: character limit validated with Pydantic after one compression attempt;
+              an oversized result raises instead of being returned or truncated
+            - `truncate_history_outputs`: shorten long tool results in `dspy.History` inputs and long outputs in
+              `REPLHistory` inputs before rendering
+            - `adapter`: the adapter for the proposer's own LM calls (default `JSONAdapter()`)
+
+            See documentation on instruction proposers
             [here](https://dspy.ai/api/optimizers/GEPA/GEPA_Advanced/#custom-instruction-proposers).
 
-            **Advanced Feature**: Only needed for specialized scenarios:
-            - **Multi-modal handling**: Processing dspy.Image inputs alongside textual information
-            - **Nuanced control over constraints**: Fine-grained control over instruction length, format,
-              and structural requirements beyond standard feedback mechanisms
-            - **Domain-specific knowledge injection**: Specialized terminology or context that cannot be
-              provided through feedback_func alone
-            - **Provider-specific prompting**: Optimizations for specific LLM providers (OpenAI, Anthropic)
-              with unique formatting preferences
-            - **Coupled component updates**: Coordinated updates of multiple components together rather
-              than independent optimization
-            - **External knowledge integration**: Runtime access to databases, APIs, or knowledge bases
-
-            The default proposer handles the vast majority of use cases effectively. Use
-            MultiModalInstructionProposer() from dspy.teleprompt.gepa.instruction_proposal for visual
-            content or implement custom ProposalFn for highly specialized requirements.
+            Implement a custom ProposalFn only for needs the built-in options do not cover, such as
+            coupled updates of several components or runtime access to external knowledge.
 
             Note: When both instruction_proposer and reflection_lm are set, the instruction_proposer is called
             in the reflection_lm context. However, reflection_lm is optional when using a custom instruction_proposer.
@@ -381,7 +374,8 @@ class GEPA(Teleprompter):
         The `auto` parameter provides preset configurations: "light" for quick experimentation, "medium" for
         balanced optimization, and "heavy" for thorough optimization.
 
-        Reflection Configuration: The `reflection_lm` parameter is required and should be a strong language model.
+        Reflection Configuration: Provide `reflection_lm` or a custom `instruction_proposer`.
+        When provided, `reflection_lm` should be a strong language model.
         GEPA performs best with models like `dspy.LM(model='gpt-5', temperature=1.0, max_tokens=32000)`.
         The reflection process analyzes failed examples to generate feedback for program improvement.
 
@@ -509,7 +503,8 @@ class GEPA(Teleprompter):
             raise ValueError(
                 "reflection_prompt_template cannot be passed via gepa_kwargs when using dspy.GEPA. "
                 "DspyAdapter implements its own propose_new_texts, so reflection_prompt_template is unused. "
-                "To customize reflection behavior, pass a custom ProposalFn via the instruction_proposer parameter instead."
+                "To customize the reflection prompt, pass "
+                "instruction_proposer=InstructionProposer(base_instructions=...) instead."
             )
 
     def auto_budget(
