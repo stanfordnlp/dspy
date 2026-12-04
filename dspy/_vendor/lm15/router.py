@@ -80,11 +80,12 @@ from typing import AsyncIterator, Iterator, Literal, Mapping, overload
 
 from .result import AsyncResponseStream, ResponseStream
 
-from .errors import AmbiguousModelError, NotConfiguredError, UnknownModelError
+from .errors import AmbiguousModelError, AuthOperationError, NotConfiguredError, UnknownModelError
 from .models import ModelInfo, ModelRegistry
 from .providers import Credential
 from .registry import PROVIDERS, Compat, ProviderDefinition, canonical_provider as _canonical_provider
 from .adaptation import AdaptationPolicy, check_policy
+from .features import AccessPolicy
 from .transports import Timeouts
 from .types import Request, Response, StreamEvent
 
@@ -141,6 +142,7 @@ DEFAULT_RULES: tuple[RouteRule, ...] = (
     RouteRule("sora-", "openai", note="OpenAI Sora video generation"),
     RouteRule("veo-", "gemini", note="Google Veo video generation"),
     RouteRule("chat-latest", "openai", note="OpenAI rolling chat alias (live /models listing 2026-09-01)"),
+    RouteRule("jev-", "typesafe", note="TypeSafe Jev (live /v1/models listing 2026-09-17: jev-latest, jev-preview; versioned ids jev-1.13.0 accepted)"),
 )
 
 
@@ -195,9 +197,18 @@ def _table(adapters: Mapping[str, type], config: RouterConfig) -> Mapping[str, t
     """``adapters`` as a router uses it: unchanged when nothing is declared
     (the module views keep their identity), else wrapped with the config's
     declared providers."""
-    if not config.providers:
+    declared = config.providers
+    if config.auth is not None:
+        # A managed router also routes the connection-only doors (kimi-code,
+        # github-copilot): declared providers, marked as such, added only
+        # here because only a managed Auth can hold their credential.
+        from .login.declared import DECLARED_PROVIDERS
+
+        taken = {d.id for d in declared}
+        declared = declared + tuple(d for d in DECLARED_PROVIDERS if d.id not in taken)
+    if not declared:
         return adapters
-    return _Table(adapters, config.providers, is_async=adapters is ASYNC_ADAPTERS)
+    return _Table(adapters, declared, is_async=adapters is ASYNC_ADAPTERS)
 
 
 def _definitions(adapters: Mapping[str, type]) -> Mapping[str, ProviderDefinition]:
@@ -308,17 +319,19 @@ def _check_provider_keyed(config: RouterConfig, adapters: Mapping[str, type]) ->
     import difflib
 
     known = sorted(set(adapters) | _bound_ids(adapters))
-    for field_name in ("api_keys", "base_urls", "settings"):
+    for field_name in ("api_keys", "base_urls", "settings", "credentials"):
         mapping = getattr(config, field_name)
         if not mapping:
             continue
         seen: set[str] = set()
         for key in mapping:
             provider = _canonical_provider(key)
-            if field_name == "api_keys" and provider in seen:
-                raise NotConfiguredError(f"RouterConfig(api_keys=...): duplicate spellings for {provider!r}; use one entry")
+            if field_name in ("api_keys", "credentials") and provider in seen:
+                raise NotConfiguredError(f"RouterConfig({field_name}=...): duplicate spellings for {provider!r}; use one entry")
             seen.add(provider)
             if provider in known:
+                if field_name == "credentials":
+                    _check_named_credential(config, provider, mapping[key], adapters)
                 continue
             close = difflib.get_close_matches(provider, known, n=1, cutoff=0.6)
             hint = f" Did you mean {close[0]!r}?" if close else ""
@@ -445,9 +458,28 @@ class RouterConfig:
 
     ``base_urls`` maps provider string -> the URL the provider's LM is
     built with, replacing the adapter's (or the preset's) default: a
-    proxy in front of OpenAI, a vLLM server on another port.  Not for
-    the cloud doors (azure, bedrock, vertex): their URL is derived from
-    ``settings`` (resource, region), and an entry for one is refused.
+    proxy in front of OpenAI, a vLLM server on another port.  On a cloud
+    door (azure, bedrock, vertex) the entry is the endpoint root — what
+    the console shows (``https://acct.services.ai.azure.com``), a private
+    endpoint, a gateway, a sovereign cloud — and the door appends its own
+    path (``/openai/v1``, ``/anthropic/v1``) unless the URL already ends
+    with it; the door's auth scheme, error mapping and doctor stay
+    attached.  Without an entry the vendor's own variable is read
+    (``AZURE_OPENAI_ENDPOINT``, ``ANTHROPIC_FOUNDRY_BASE_URL``,
+    ``AWS_ENDPOINT_URL_BEDROCK_RUNTIME`` / ``AWS_ENDPOINT_URL``), then the
+    URL is built from ``settings`` (resource, region).  With an endpoint,
+    ``resource`` is not needed; ``region`` still is on AWS (it signs).
+
+    ``credentials`` maps a cloud provider string -> one named identity:
+    ``"platform"`` (the machine's own: managed identity, instance or task
+    role, attached service account), ``"workload"`` (the federated
+    Kubernetes kind), ``"environment"`` (a service principal or static
+    keys from env variables), ``"cli"`` (``az`` / ``aws`` / ``gcloud``
+    sign-in).  That rung only is used and the cloud's chain is not walked:
+    an absent named identity is a ``NotConfiguredError`` at construction,
+    never a fall-through to a developer login (spec/auth.md AUTH-1, amended
+    2026-09-19).  An ``api_keys`` entry and a ``credentials`` entry for
+    the same provider is refused: two answers to "who am I".
 
     ``providers`` declares providers the registry does not list — a
     gateway, a service lm15 has not receipted — as
@@ -478,6 +510,9 @@ class RouterConfig:
     # env variables in order, then its default; region and resource have
     # none and raise.
     settings: Mapping[str, Mapping[str, str]] | None = field(default=None, kw_only=True)
+    # Named cloud identities per provider (AUTH-1, amended 2026-09-19):
+    # {"azure": "platform"}.  See the class docstring.
+    credentials: Mapping[str, str] | None = field(default=None, kw_only=True)
     transport: object | None = None  # SyncTransport for LMRouter, AsyncTransport
                                      # for AsyncLMRouter; passed to every LM the
                                      # router constructs (tests, custom pooling)
@@ -488,10 +523,35 @@ class RouterConfig:
     # wire).  Applied to every LM the router builds.
     adaptations: AdaptationPolicy = field(default="note", kw_only=True)
     providers: tuple[ProviderDefinition, ...] = field(default=(), kw_only=True)
+    # Managed authentication (spec/auth.md AUTH-15 mode B, ratified
+    # 2026-09-22): a ``lm15.login.Auth`` whose saved connections supply the
+    # credential when no explicit ``api_keys``/``credentials`` entry does.
+    # With it attached, environment keys, foreign CLI files and the
+    # machine's cloud identity are never consulted: a missing, expired,
+    # rejected or signed-out connection is a typed ``AuthOperationError``,
+    # never a silent switch to a metered key.  Keyless local servers still
+    # work without a connection.
+    auth: object | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         check_policy(self.adaptations)
         _check_declared(self.providers)
+        if self.auth is not None:
+            from .login.manager import Auth
+
+            if not isinstance(self.auth, Auth):
+                raise TypeError(f"RouterConfig(auth=...) takes a lm15.login.Auth, got {type(self.auth).__name__}")
+        if self.credentials is not None:
+            from .features import NAMED_CREDENTIALS
+
+            for key, name in self.credentials.items():
+                if name not in NAMED_CREDENTIALS:
+                    raise NotConfiguredError(
+                        f"RouterConfig(credentials={{{key!r}: ...}}): the value is not a named credential (one of "
+                        + ", ".join(repr(n) for n in NAMED_CREDENTIALS)
+                        + "), so it is not shown (it may be a key; AUTH-5). A credential VALUE (a key, a token, a "
+                        "callable) goes in api_keys=."
+                    )
         if self.timeouts is not None and not isinstance(self.timeouts, Timeouts):
             raise TypeError(
                 f"RouterConfig(timeouts=...) takes lm15.Timeouts, got {type(self.timeouts).__name__}; "
@@ -801,6 +861,53 @@ def _base_url_entry(config: RouterConfig, provider: str) -> str | None:
     return None
 
 
+def _credentials_entry(config: RouterConfig, provider: str) -> str | None:
+    """The named credential for a provider (AUTH-1), matching either spelling."""
+    if config.credentials is None:
+        return None
+    for key, value in config.credentials.items():
+        if _canonical_provider(key) == provider:
+            return value
+    return None
+
+
+def _check_named_credential(config: RouterConfig, provider: str, name: str, adapters: Mapping[str, type]) -> None:
+    """A ``credentials`` entry names an identity on a cloud door only, and
+    never alongside an ``api_keys`` entry for the same provider."""
+    definition = _bound(provider, adapters)
+    if definition is None or not definition.access.cloud_chain:
+        raise NotConfiguredError(
+            f"RouterConfig(credentials={{{provider!r}: {name!r}}}): {provider!r} is not a cloud door; named "
+            "credentials (platform, workload, environment, cli) exist on the azure, bedrock and vertex doors. "
+            "Pass this provider's credential in api_keys=.",
+        )
+    if _api_keys_source(config, provider, adapters) is not None:
+        raise NotConfiguredError(
+            f"RouterConfig: both api_keys and credentials name {provider!r}; a door has one identity — pass the "
+            "credential value (api_keys) or name the identity (credentials), not both.",
+        )
+
+
+def _hosted_endpoint(config: RouterConfig, provider: str, definition: "ProviderDefinition") -> str | None:
+    """The endpoint root for a cloud door: the explicit ``base_urls`` entry,
+    else the vendor's own variable (AUTH-10, amended 2026-09-19)."""
+    from .cloud.hosts import endpoint_from_env
+
+    explicit = _base_url_entry(config, provider)
+    if explicit is not None:
+        return explicit
+    env = config.env if config.env is not None else os.environ
+    return endpoint_from_env(definition.access.host, env)
+
+
+def _set_origin(lm: object, label: str) -> None:
+    """Stamp the provenance label on a built LM (and its inner sync adapter
+    for the async mirrors)."""
+    for target in (lm, getattr(lm, "_inner", None)):
+        if target is not None and hasattr(target, "_credential_origin"):
+            target._credential_origin = label
+
+
 def _env_key_for(provider: str, config: RouterConfig, adapters: Mapping[str, type]) -> str | None:
     """WHICH env var lm() would read for this provider (never the value).
 
@@ -820,6 +927,32 @@ def _env_key_for(provider: str, config: RouterConfig, adapters: Mapping[str, typ
     return env_keys[0]
 
 
+def _settings_entry(config: RouterConfig, provider: str) -> Mapping[str, str] | None:
+    """The ``settings`` entry for ``provider``, under any spelling of its name."""
+    for key, value in (config.settings or {}).items():
+        if _canonical_provider(key) == provider:
+            return value
+    return None
+
+
+def _backend_settings(config: RouterConfig, provider: str, cls: type,
+                      definition: "ProviderDefinition | None", *, sources: dict[str, str] | None = None) -> dict[str, str] | None:
+    """A door without a host: its backend settings (AUTH-10, amended
+    2026-09-30) from the config's entry, then the environment, then the
+    table's default — ``client_version`` on the subscription doors.  None
+    when the door declares none and the config gives none; a settings entry
+    for a door that reads none raises (NotConfiguredError), because nothing
+    would read it."""
+    from .access import resolve_backend_settings
+
+    policy: AccessPolicy = definition.access if definition is not None else getattr(cls, "manifest")
+    given = _settings_entry(config, provider)
+    if not given and not policy.backend_settings:
+        return None
+    env = config.env if config.env is not None else os.environ
+    return resolve_backend_settings(policy, given, env, sources=sources)
+
+
 def _build_lm(resolution: Resolution, config: RouterConfig, adapters: Mapping[str, type], transport: object | None = None):
     cls = _adapter_for(resolution.provider, adapters)
     definition = _bound(resolution.provider, adapters)
@@ -830,41 +963,46 @@ def _build_lm(resolution: Resolution, config: RouterConfig, adapters: Mapping[st
         extra["transport"] = config.transport
     if config.adaptations != "note":
         extra["adaptations"] = config.adaptations
-    base_url = _base_url_entry(config, resolution.provider)
+    hosted = definition is not None and definition.hosted
+    base_url = _hosted_endpoint(config, resolution.provider, definition) if hosted else _base_url_entry(config, resolution.provider)
     if base_url is not None:
-        if definition is not None and definition.hosted:
-            raise NotConfiguredError(
-                f"RouterConfig(base_urls={{{resolution.provider!r}: ...}}): a cloud door's URL is built from its "
-                f"host settings (resource, region), not given whole; set them in "
-                f"RouterConfig(settings={{{resolution.provider!r}: {{...}}}}) instead.",
-            )
         extra["base_url"] = base_url
+    if not hosted:
+        door = _backend_settings(config, resolution.provider, cls, definition)
+        if door:
+            extra["settings"] = door
     policy = _credential_policy(resolution.provider, adapters)
+    if config.auth is not None:
+        return _build_managed_lm(resolution, config, adapters, cls, definition, extra, hosted, base_url)
     if policy == "oauth":
         return cls(**extra)  # self-resolving local OAuth constructor
     api_key, _ = _api_keys_entry(config, resolution.provider, adapters)
-    if definition is not None and definition.hosted:
-        # A cloud door (AUTH-10): host settings from config, then env, then
-        # defaults; the credential from the explicit entry or, for a cloud
-        # chain policy, the chain's caching provider (AUTH-1/AUTH-2).
+    if hosted:
+        # A cloud door (AUTH-10): the endpoint from config or the vendor's
+        # variable, host settings from config, then env, then defaults; the
+        # credential from the explicit entry, the named identity, or the
+        # chain's caching provider (AUTH-1/AUTH-2).
         from .cloud.chains import ChainContext, credential_provider
         from .cloud.hosts import resolve_settings
 
         from .cloud.chains import profile_settings
 
         env = config.env if config.env is not None else os.environ
-        given = (config.settings or {}).get(resolution.provider)
+        given = _settings_entry(config, resolution.provider)
         ctx = ChainContext.online(env)
         settings = resolve_settings(definition.access.host, given, env, provider=resolution.provider,
-                                    profile=profile_settings(definition.access, ctx))
+                                    profile=profile_settings(definition.access, ctx), endpoint=base_url)
         ctx.settings = settings
+        named = _credentials_entry(config, resolution.provider)
+        origin: str | None = None
         if api_key is None and definition.access.cloud_chain:
-            api_key = credential_provider(definition.access, ctx)
+            api_key = credential_provider(definition.access, ctx, named=named)
         elif api_key is None:
             for key in definition.access.env_keys:
                 value = env.get(key)
                 if value:
                     api_key = value
+                    origin = f"env ${key} (value never shown)"
                     break
         if api_key is None:
             env_keys = definition.access.env_keys
@@ -877,20 +1015,48 @@ def _build_lm(resolution: Resolution, config: RouterConfig, adapters: Mapping[st
             )
         if definition.compat is not None:
             extra["compat"] = definition.compat
-        return cls(api_key=api_key, access=definition.access, settings=settings, **extra)
-    if api_key is None and policy == "oauth-unless-explicit" and cls.has_stored_credential():
-        # A usable stored subscription login outranks ambient env keys:
-        # it spends no money per token (AUTH-1, oauth-unless-explicit).
-        return cls(**extra)  # self-resolving local OAuth constructor
+        lm = cls(api_key=api_key, access=definition.access, settings=settings, **extra)
+        if origin is not None:
+            _set_origin(lm, origin)
+        return lm
+    if api_key is None and policy == "oauth-unless-explicit":
+        # A usable stored subscription login outranks ambient env keys: it
+        # spends no money per token (AUTH-1, oauth-unless-explicit).  An
+        # unusable or signed-out one BLOCKS them (R3, ratified 2026-09-22):
+        # a failed subscription is never silently replaced by a metered key.
+        probe = getattr(cls, "stored_credential_state", None)
+        if callable(probe):
+            state = probe()
+        else:  # an adapter written against the older boolean probe
+            state = "usable" if cls.has_stored_credential() else "absent"
+        if state == "usable":
+            return cls(**extra)  # self-resolving local OAuth constructor
+        if state in ("unusable", "logged_out"):
+            env_keys = _declared_env_keys(resolution.provider, adapters)
+            env = config.env if config.env is not None else os.environ
+            present = [key for key in env_keys if env.get(key)]
+            what = "was signed out" if state == "logged_out" else "is expired and cannot be renewed"
+            raise MissingCredentialError(
+                f"the {resolution.provider!r} subscription login {what}. "
+                + (f"${present[0]} is set but is used only when passed explicitly: " if present else "")
+                + f"sign in again ({cls.manifest.login_hint}), or pass the key deliberately with "
+                f"RouterConfig(api_keys={{{resolution.provider!r}: \"...\"}}).",
+                provider=resolution.provider,
+                env_keys=env_keys,
+                credential_hint=cls.manifest.login_hint,
+            )
+    origin: str | None = None
     if api_key is None:
         env = config.env if config.env is not None else os.environ
         for key in _declared_env_keys(resolution.provider, adapters):
             value = env.get(key)
             if value:
                 api_key = value
+                origin = f"env ${key} (value never shown)"
                 break
     if api_key is None and definition is not None and definition.placeholder_key is not None:
         api_key = definition.placeholder_key
+        origin = "the local server's placeholder key"
     if not api_key and policy == "oauth-unless-explicit":
         # Nothing anywhere: the constructor raises the typed login-hint error.
         return cls(**extra)
@@ -908,8 +1074,118 @@ def _build_lm(resolution: Resolution, config: RouterConfig, adapters: Mapping[st
         # (credential header, surfaces, base_url) and compat preset bound at
         # construction.  The LM then names itself by the provider (errors,
         # ModelInfo.provider), not by the dialect.
-        return cls(api_key=api_key, compat=definition.compat, access=definition.access, **extra)
-    return cls(api_key=api_key, **extra)
+        lm = cls(api_key=api_key, compat=definition.compat, access=definition.access, **extra)
+    else:
+        lm = cls(api_key=api_key, **extra)
+    if origin is not None:
+        _set_origin(lm, origin)
+    return lm
+
+
+def _build_managed_lm(resolution: Resolution, config: RouterConfig, adapters: Mapping[str, type], cls: type,
+                      definition: "ProviderDefinition | None", extra: dict, hosted: bool, base_url: str | None,
+                      *, snapshot=None):
+    """AUTH-15 mode B.  Order: explicit ``api_keys`` entry; explicit named
+    cloud identity; the scope's saved connection (renewed per request);
+    a keyless local server's placeholder.  Never an environment key, a
+    foreign CLI file or the machine's cloud chain."""
+    from .login.manager import Auth, _RequestSnapshot
+    from .login.types import Connection
+
+    auth: Auth = config.auth  # type: ignore[assignment]
+    provider = resolution.provider
+    original_definition, original_extra, original_url = definition, dict(extra), base_url
+    saved = None
+    api_key, explicit = _api_keys_entry(config, provider, adapters)
+    named = _credentials_entry(config, provider)
+    origin: str | None = None
+    account_id: str | None = None
+    connection: Connection | None = None
+    if not explicit and named is None:
+        try:
+            saved = snapshot if snapshot is not None else auth.request_auth(provider)
+        except AuthOperationError as exc:
+            if exc.reason == "login_required" and definition is not None and definition.placeholder_key is not None \
+                    and not auth.status(provider).logged_out:
+                api_key = definition.placeholder_key
+                origin = "the local server's placeholder key"
+            elif exc.reason == "login_required" and definition is not None and definition.hosted:
+                raise AuthOperationError(
+                    f"{provider}: no saved connection in this scope; the machine's cloud identity is not used "
+                    "under a managed Auth — save a named identity (Auth.configure(method='cloud')) or pass "
+                    "RouterConfig(credentials=...) explicitly",
+                    reason="login_required", stage="resolution", recovery="select_connection", provider=provider,
+                ) from exc
+            else:
+                raise
+        else:
+            if not isinstance(saved, _RequestSnapshot):
+                raise AuthOperationError("managed authentication requires a connection snapshot",
+                                         reason="indeterminate", stage="resolution")
+            connection = saved.connection
+            if saved.named is not None:
+                named = saved.named  # a saved cloud recipe names the identity; the chain rung runs
+            else:
+                api_key = saved.credential
+                account_id = saved.account_id
+                if saved.base_url is not None and base_url is None:
+                    base_url = saved.base_url
+                    extra["base_url"] = base_url
+                if saved.headers and definition is not None and not definition.hosted:
+                    from dataclasses import replace as _replace
+
+                    merged = tuple(definition.access.headers) + tuple(
+                        (k, v) for k, v in saved.headers.items() if k.lower() not in {h[0].lower() for h in definition.access.headers}
+                    )
+                    definition = _replace(definition, access=_replace(definition.access, headers=merged))
+            origin = (f"managed connection {connection.id} ({connection.label})" if connection is not None
+                      else "managed connection")
+    if hosted:
+        from .cloud.chains import ChainContext, credential_provider, profile_settings
+        from .cloud.hosts import resolve_settings
+
+        env = config.env if config.env is not None else os.environ
+        given = dict(connection.settings) if connection is not None else {}
+        given.update(_settings_entry(config, provider) or {})
+        ctx = ChainContext.online(env)
+        settings = resolve_settings(definition.access.host, given, env, provider=provider,
+                                    profile=profile_settings(definition.access, ctx), endpoint=base_url)
+        ctx.settings = settings
+        if api_key is None and named is not None:
+            api_key = credential_provider(definition.access, ctx, named=named)
+        if api_key is None:
+            raise AuthOperationError(
+                f"{provider}: no credential for this cloud door under a managed Auth",
+                reason="login_required", stage="resolution", recovery="select_connection", provider=provider,
+            )
+        if definition.compat is not None:
+            extra["compat"] = definition.compat
+        lm = cls(api_key=api_key, access=definition.access, settings=settings, **extra)
+    elif definition is not None and definition.bound:
+        lm = cls(api_key=api_key, compat=definition.compat, access=definition.access, **extra)
+    else:
+        if account_id is not None:
+            extra["account_id"] = account_id
+        lm = cls(api_key=api_key, **extra)
+    if origin is not None:
+        _set_origin(lm, origin)
+    if saved is not None:
+        inner = getattr(lm, "_inner", lm)
+        if snapshot is None:
+            def prepare():
+                execution_extra = dict(original_extra, transport=lm.transport, adaptations=lm.adaptations)
+                return _build_managed_lm(
+                    resolution, config, adapters, cls, original_definition, execution_extra, hosted,
+                    original_url, snapshot=auth.request_auth(provider),
+                )
+            lm._managed_prepare = prepare
+            inner._managed_prepare = prepare
+        else:
+            def admission():
+                auth._admit(saved)
+            lm._managed_admit = admission
+            inner._managed_admit = admission
+    return lm
 
 
 PLANNING_KEY = "lm15-planning"
@@ -930,23 +1206,28 @@ def _build_planning_lm(resolution: Resolution, config: RouterConfig, adapters: M
         extra["transport"] = transport
     elif config.transport is not None:
         extra["transport"] = config.transport
-    base_url = _base_url_entry(config, resolution.provider)
-    if base_url is not None and not (definition is not None and definition.hosted):
+    hosted = definition is not None and definition.hosted
+    base_url = _hosted_endpoint(config, resolution.provider, definition) if hosted else _base_url_entry(config, resolution.provider)
+    if base_url is not None:
         extra["base_url"] = base_url
     account_field = getattr(cls, "__dataclass_fields__", {}).get("account_id")
     if account_field is not None and account_field.init:
         # The Codex backend derives an account id from its token at
         # construction; a placeholder token has none, so name one.
         extra["account_id"] = PLANNING_KEY
+    if definition is None or not definition.hosted:
+        door = _backend_settings(config, resolution.provider, cls, definition)
+        if door:
+            extra["settings"] = door
     if definition is None:
         return cls(**extra)
     if definition.hosted:
         from .cloud.hosts import resolve_settings
 
         env = config.env if config.env is not None else os.environ
-        given = dict((config.settings or {}).get(resolution.provider) or {})
+        given = dict(_settings_entry(config, resolution.provider) or {})
         try:
-            settings = resolve_settings(definition.access.host, given, env, provider=resolution.provider)
+            settings = resolve_settings(definition.access.host, given, env, provider=resolution.provider, endpoint=base_url)
         except NotConfiguredError:
             placeholders = {setting.name: given.get(setting.name) or setting.default or "planning"
                             for setting in definition.access.host.settings}
@@ -984,6 +1265,10 @@ LITELLM_PROVIDER_PREFIXES: Mapping[str, str] = MappingProxyType({
     "hosted_vllm": "vllm",
     "moonshot": "moonshotai",
     "azure": "azure-chat",
+    "deepinfra": "deepinfra",
+    "together_ai": "together",
+    "fireworks_ai": "fireworks",
+    "parasail": "parasail",
 })
 
 # The same prefixes in canonical spelling, for the collision check a
@@ -1161,7 +1446,8 @@ class LMRouter:
     def cache(self, prefix: Request, *, ttl_seconds: int | None = None, label: str | None = None):
         """``router.cache(prefix)``: the MAP-6 door, routed by the prefix's model."""
         resolution = self.resolve(prefix.model)
-        return self.lm(prefix.model).cache(_routed_request(prefix, resolution), ttl_seconds=ttl_seconds, label=label)
+        cached = self.lm(prefix.model).cache(_routed_request(prefix, resolution), ttl_seconds=ttl_seconds, label=label)
+        return replace(cached, provider=resolution.provider)
 
     # ─── the OpenAI-shaped door (api-family § Ingest) ──────────────────
 
@@ -1297,7 +1583,8 @@ class AsyncLMRouter:
 
     async def cache(self, prefix: Request, *, ttl_seconds: int | None = None, label: str | None = None):
         resolution = self.resolve(prefix.model)
-        return await self.lm(prefix.model).cache(_routed_request(prefix, resolution), ttl_seconds=ttl_seconds, label=label)
+        cached = await self.lm(prefix.model).cache(_routed_request(prefix, resolution), ttl_seconds=ttl_seconds, label=label)
+        return replace(cached, provider=resolution.provider)
 
     resolve_openai_chat = LMRouter.resolve_openai_chat
     request_from_openai_chat = LMRouter.request_from_openai_chat
