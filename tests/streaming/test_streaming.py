@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import time
 from dataclasses import dataclass
 from unittest import mock
@@ -2574,6 +2575,13 @@ async def test_streamify_aclose_after_partial_consumption():
 
             # Must not raise: a consumer stopping early is normal cleanup.
             await stream.aclose()
+
+            # The inner stream must be closed by aclose() itself. If the event
+            # loop's finalizer closes it later from another task, it cancels
+            # this task's scope and the sleep below raises CancelledError.
+            del stream
+            gc.collect()
+            await asyncio.sleep(0.05)
 
 
 @pytest.mark.asyncio

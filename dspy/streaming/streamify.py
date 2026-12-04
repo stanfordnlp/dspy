@@ -3,6 +3,7 @@ import contextvars
 import logging
 import threading
 from asyncio import iscoroutinefunction
+from contextlib import aclosing
 from queue import Queue
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Generator
 
@@ -199,8 +200,12 @@ def streamify(
 
     async def async_streamer(*args, **kwargs):
         try:
-            async for value in _stream_program(args, kwargs):
-                yield value
+            # Close the inner stream here, in the caller's task. Left to the
+            # event loop's async-generator finalizer, it would run in another
+            # task and cancel the caller's task group scope from there (#10380).
+            async with aclosing(_stream_program(args, kwargs)) as stream:
+                async for value in stream:
+                    yield value
         except BaseException as exc:
             # The task group reports failures as an exception group. One
             # failure is the program's own exception; callers wrote
