@@ -1,6 +1,13 @@
 from dspy.primitives.base_module import BaseModule
-from dspy.primitives.code_interpreter import CodeExecutionError, CodeInterpreter, CodeInterpreterError, FinalOutput
+from dspy.primitives.code_interpreter import (
+    CodeExecutionError,
+    CodeInterpreter,
+    CodeInterpreterError,
+    FinalOutput,
+    resolve_interpreter_factory,
+)
 from dspy.primitives.example import Example
+from dspy.primitives.interpreter_pool import InterpreterPool
 from dspy.primitives.local_interpreter import LocalInterpreter
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Completions, Prediction
@@ -15,9 +22,11 @@ __all__ = [
     "Example",
     "FinalOutput",
     "CodeInterpreterError",
+    "InterpreterPool",
     "LocalInterpreter",
     "Module",
     "Prediction",
     "PythonInterpreter",
     "SandboxSerializable",
+    "resolve_interpreter_factory",
 ]

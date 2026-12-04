@@ -4,9 +4,10 @@ from datetime import datetime
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, ClassVar, Iterator, Mapping
 
+from ..adaptation import AdaptationPolicy, adapt, check_policy, nearest_effort
 from ..errors import (
     AuthError,
     BillingError,
@@ -18,15 +19,19 @@ from ..errors import (
     TimeoutError,
     UnsupportedFeatureError,
     UnsupportedModelError,
+    is_pinned_auth_failure,
+    is_pinned_model_not_found,
     canonical_error_code,
     map_http_error,
 )
 from ..access import ANTHROPIC_API
-from ..compat import ANTHROPIC_PRESET_BASE_URLS, AnthropicCompat, ResolvedAnthropicCompat, resolve_anthropic_compat
+from ..compat import ANTHROPIC_PRESET_BASE_URLS, AnthropicCompat, ResolvedAnthropicCompat, preset_base_url, resolve_anthropic_compat
 from ..features import ProviderManifest
+from ..judgments import anthropic_schema, note_unmeasurable_probabilities, replace_text_with_data, request_judgments
 from ..sse import SSEEvent
 from ..transports import TransportRequest
 from ..types import (
+    DataPart,
     BatchEntry,
     BatchJobInfo,
     BatchRequest,
@@ -69,7 +74,7 @@ from .base import (
     batch_entry_request,
     default_transport,
 )
-from .common import EFFORT_THINKING_BUDGETS, MEDIA_KINDS, anthropic_source, check_tool_result_media, iso_utc, model_infos_from_entries, multipart_form_body, parts_to_text, path_id, unnamed_tool_call_error
+from .common import settle_usage, wire_count, wire_sum, check_message_media, EFFORT_THINKING_BUDGETS, MEDIA_KINDS, anthropic_source, check_tool_result_media, data_part_text, iso_utc, model_infos_from_entries, multipart_form_body, parts_to_text, path_id, tool_description, unnamed_tool_call_error
 
 # Canonical builtin tool name → Anthropic tool format
 _ANTHROPIC_BUILTIN_MAP: dict[str, str] = {
@@ -83,7 +88,6 @@ ANTHROPIC_PROVIDER_EXECUTED_BLOCKS = {
     "code_execution_tool_result",
 }
 
-_DEFAULT_ANTHROPIC_VISIBLE_TOKENS = 1024
 _DEFAULT_ANTHROPIC_THINKING_BUDGET = 1024
 
 
@@ -115,10 +119,12 @@ def _response_format_to_anthropic_output_config(format_config: dict[str, Any]) -
     constrained); `name` is a label with no slot (dropped, stated in MAP-8).
     """
     if format_config["type"] == "json_object":
+        # MAP-13 rule 4(c) until a live receipt shows an open schema is
+        # accepted (changes/2026-09-14-adapt-visibly.md §4 item 4).
         raise UnsupportedFeatureError(
             "anthropic: response_format json_object is not supported — the Messages API has no "
             "any-JSON mode; give a json_schema (objects need additionalProperties: false)",
-            provider="anthropic",
+            provider="anthropic", feature="config.response_format",
         )
     return {"format": {"type": "json_schema", "schema": format_config["schema"]}}
 
@@ -127,9 +133,34 @@ def _reasoning_tokens(usage_payload: dict) -> int | None:
     # The wire nests thinking spend under output_tokens_details; absent
     # when thinking never ran, so None stays the honest "not reported".
     details = usage_payload.get("output_tokens_details")
-    if isinstance(details, dict) and details.get("thinking_tokens") is not None:
-        return int(details["thinking_tokens"])
+    if isinstance(details, dict):
+        return wire_count(details.get("thinking_tokens"), "thinking_tokens")
     return None
+
+
+def _usage_from_anthropic(usage_payload: Any) -> Usage:
+    """MAP-19, Anthropic Messages (every server on this wire).
+
+    The wire's ``input_tokens`` is only the tokens after the last cache
+    breakpoint; ``cache_read_input_tokens`` and ``cache_creation_input_tokens``
+    are counted beside it, not inside it. Canonical input is their exact sum,
+    unknown when any of the three is not reported. ``output_tokens`` already
+    includes thinking. A total is read when the server sends one (Moonshot
+    does); otherwise it is input + output.
+    """
+    if not isinstance(usage_payload, dict):
+        usage_payload = {}
+    wire_input = wire_count(usage_payload.get("input_tokens"), "input_tokens")
+    cache_read = wire_count(usage_payload.get("cache_read_input_tokens"), "cache_read_input_tokens")
+    cache_write = wire_count(usage_payload.get("cache_creation_input_tokens"), "cache_creation_input_tokens")
+    return settle_usage(
+        input_tokens=wire_sum(wire_input, cache_read, cache_write),
+        output_tokens=wire_count(usage_payload.get("output_tokens"), "output_tokens"),
+        total_tokens=wire_count(usage_payload.get("total_tokens"), "total_tokens"),
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        reasoning_tokens=_reasoning_tokens(usage_payload),
+    )
 
 
 _ADAPTIVE_CLASS_MARKERS = ("sonnet-5", "opus-5", "sonnet-4-6", "opus-4-6", "opus-4-7", "opus-4-8", "fable", "mythos", "haiku-5")
@@ -158,15 +189,68 @@ def _reasoning_thinking_budget(request: Request) -> int | None:
     return EFFORT_THINKING_BUDGETS[reasoning.effort]
 
 
-def _max_tokens_for_anthropic(request: Request, thinking_budget: int | None) -> int:
+# The `max_tokens` the Messages API requires and the caller did not set
+# (MAP-13 `defaulted`; MAP-7 rule 6, amended 2026-09-30): the model's own
+# output ceiling, the value OpenAI and Gemini apply when their field is
+# omitted.  From Anthropic's Models API (`max_tokens`, receipts 2026-09-01
+# and 2026-09-30) and its models overview: 128000 for the 4.6 generation and
+# every later Claude (5.x, Fable, Mythos, and any Claude name this table has
+# not met — a newer model is loud, "max_tokens: 128000 > N", never a silent
+# truncation); 64000 for the 4.5 generation; the retired 3.x values stay.
+# Before 2026-09-30 every 4.x and later model got 16384, which a reply with
+# reasoning on routinely exhausted.  A model name that is not Claude's (a
+# DeepSeek, Kimi or Muse model on an Anthropic-dialect server) keeps 16384:
+# those servers publish their own, lower ceilings.  On the adaptive class
+# this is the ceiling for thinking and answer together; the note records it.
+# There is no rate-limit cost: Anthropic counts output tokens as produced,
+# not max_tokens (scrapes/anthropic/pages/rate-limits.md).
+_CLAUDE_OUTPUT_CEILINGS: tuple[tuple[str, int], ...] = (
+    ("claude-3-haiku", 4096), ("claude-3-opus", 4096), ("claude-3-sonnet", 4096),
+    ("claude-3-5-", 8192), ("claude-3.5-", 8192),
+    ("claude-haiku-4-5", 64000), ("claude-sonnet-4-5", 64000), ("claude-opus-4-5", 64000),
+    ("claude", 128000),
+)
+_DEFAULT_MAX_TOKENS = 16384
+
+
+def _claude_output_ceiling(model: str) -> int | None:
+    """The output ceiling of a Claude model, by name; None for any other."""
+    lowered = model.lower()
+    for marker, ceiling in _CLAUDE_OUTPUT_CEILINGS:
+        if marker in lowered:
+            return ceiling
+    return None
+
+
+def _max_tokens_for_anthropic(request: Request, thinking_budget: int | None, *, provider: str = "anthropic") -> int:
     """Manual class: max_tokens includes thinking, so the wire ceiling is the
     budget plus the visible cap.  Adaptive class (thinking_budget None):
     Config.max_tokens is the total ceiling — provider semantics, stated in
-    spec/types.md."""
+    spec/types.md.  The Messages API requires the field: when the caller
+    set none, a Claude model gets its output ceiling as the WIRE value (on
+    the manual class the visible part is what the budget leaves), any other
+    model 16384 visible; the default is recorded (MAP-13)."""
+    visible = request.config.max_tokens
+    if visible is None:
+        ceiling = _claude_output_ceiling(request.model)
+        if ceiling is None:
+            visible = _DEFAULT_MAX_TOKENS
+        elif thinking_budget is None:
+            visible = ceiling
+        elif thinking_budget < ceiling:
+            visible = ceiling - thinking_budget
+        else:
+            # The caller's budget alone reaches the ceiling: the server's
+            # 400 names the limit (never a silent shrink of their budget).
+            visible = _DEFAULT_MAX_TOKENS
+        adapt("config.max_tokens", "defaulted",
+              "the Messages API requires max_tokens and none was set; the model's output ceiling was used"
+              if ceiling is not None else
+              "the Messages API requires max_tokens and none was set; 16384 was used (this server's ceiling is its own)",
+              applied=visible, provider=provider)
     if thinking_budget is None:
-        return request.config.max_tokens or _DEFAULT_ANTHROPIC_VISIBLE_TOKENS
-    visible_budget = request.config.max_tokens or _DEFAULT_ANTHROPIC_VISIBLE_TOKENS
-    return thinking_budget + visible_budget
+        return visible
+    return thinking_budget + visible
 
 
 def _finish_reason(stop_reason: str | None, *, has_tool_call: bool = False) -> str:
@@ -247,15 +331,22 @@ class AnthropicLM(BaseProviderLM):
     access: ProviderManifest | None = None
     credentials_path: "str | os.PathLike[str] | None" = field(default=None, repr=False)
     settings: "Mapping[str, str] | None" = None
+    # A named cloud identity ("platform", "workload", "environment", "cli";
+    # AUTH-1) on a cloud door, instead of api_key=.
+    credential: str | None = field(default=None, kw_only=True)
     clock: "Callable[[], datetime] | None" = field(default=None, repr=False)
 
+    # MAP-13 policy: "note" (adapt and record), "silent", or "refuse".
+    adaptations: AdaptationPolicy = field(default="note", kw_only=True)
     provider: str = field(default="anthropic", init=False)
     account_id: str | None = field(default=None, init=False, repr=False)
     manifest: ClassVar[ProviderManifest] = ANTHROPIC_API
     _resolved_compat: ResolvedAnthropicCompat = field(init=False, repr=False, default=ResolvedAnthropicCompat())
 
     def __post_init__(self) -> None:
-        self._bind_access(self.access, credentials_path=self.credentials_path, default_base_url=_DEFAULT_BASE_URL, settings=self.settings)
+        check_policy(self.adaptations)
+        self._bind_access(self.access, credentials_path=self.credentials_path, default_base_url=_DEFAULT_BASE_URL, settings=self.settings,
+                          credential=self.credential)
         compat = self.compat if self.compat is not None else self._registry_compat()
         if isinstance(compat, str):
             # A preset name also supplies that server's default base_url; an
@@ -263,7 +354,9 @@ class AnthropicLM(BaseProviderLM):
             # as OpenAIChatLM).
             resolved = resolve_anthropic_compat(AnthropicCompat.preset(compat))
             if self.base_url == _DEFAULT_BASE_URL:
-                self.base_url = ANTHROPIC_PRESET_BASE_URLS.get(compat.lower(), _DEFAULT_BASE_URL)
+                self.base_url = preset_base_url(
+                    ANTHROPIC_PRESET_BASE_URLS, compat, dialect="Messages", default_preset="anthropic"
+                )
         elif isinstance(compat, AnthropicCompat):
             resolved = resolve_anthropic_compat(compat)
         else:
@@ -317,7 +410,9 @@ class AnthropicLM(BaseProviderLM):
         cls = self._error_type_map.get(provider_code, ProviderError)
         if self._is_context_length_message(message):
             cls = ContextLengthError
-        elif provider_code == "not_found_error" and self._is_model_error(message):
+        elif (provider_code == "not_found_error" and self._is_model_error(message)) or is_pinned_model_not_found(
+            provider_code, message
+        ):  # MAP-15
             cls = UnsupportedModelError
         return ErrorDetail(
             code=canonical_error_code(cls),
@@ -336,7 +431,15 @@ class AnthropicLM(BaseProviderLM):
             msg = err.get("message", "") if isinstance(err, dict) else str(err)
             err_type = str(err.get("type") or err.get("code") or "") if isinstance(err, dict) else ""
             request_id = str(data.get("request_id") or "") if isinstance(data, dict) else ""
+            if self.access is not None and self.access.backend == "claude-code":
+                from ..access import claude_code_version_guidance
 
+                msg = claude_code_version_guidance(msg)
+
+            if is_pinned_auth_failure(err_type, msg):  # MAP-18
+                return self._provider_error(
+                    AuthError, msg, status=status, provider_code=err_type, request_id=request_id or None
+                )
             if self._is_context_length_message(msg):
                 return self._provider_error(
                     ContextLengthError,
@@ -350,7 +453,7 @@ class AnthropicLM(BaseProviderLM):
             # 2026-09-03); the message rule decides, as on the chat wire.
             if err_type == "DeploymentNotFound" or (
                 err_type in ("not_found_error", "resource_not_found_error") and self._is_model_error(msg)
-            ):
+            ) or is_pinned_model_not_found(err_type, msg):  # MAP-15
                 return self._provider_error(
                     UnsupportedModelError,
                     msg,
@@ -409,6 +512,8 @@ class AnthropicLM(BaseProviderLM):
     def _part(self, part) -> dict[str, Any]:
         if isinstance(part, TextPart):
             return {"type": "text", "text": part.text}
+        if isinstance(part, DataPart):
+            return {"type": "text", "text": data_part_text(part)}
         if isinstance(part, ImagePart):
             return {"type": "image", "source": anthropic_source(part)}
         if isinstance(part, DocumentPart):
@@ -451,6 +556,8 @@ class AnthropicLM(BaseProviderLM):
     def _tool_result_content(self, part) -> dict[str, Any]:
         if isinstance(part, TextPart):
             return {"type": "text", "text": part.text}
+        if isinstance(part, DataPart):
+            return {"type": "text", "text": data_part_text(part)}
         if isinstance(part, ImagePart):
             return {"type": "image", "source": anthropic_source(part)}
         if isinstance(part, DocumentPart):
@@ -459,7 +566,7 @@ class AnthropicLM(BaseProviderLM):
             # ToolResultBlockParam takes text, image and document blocks only.
             raise UnsupportedFeatureError(
                 f"{self.provider}: a {part.type} part cannot reach a tool_result block (text, image and document only; MAP-10)",
-                provider=self.provider,
+                provider=self.provider, feature=f"messages[*].tool_result.content[{part.type}]",
             )
         return {"type": "text", "text": parts_to_text((part,), provider=self.provider)}
 
@@ -470,6 +577,21 @@ class AnthropicLM(BaseProviderLM):
             text = parts_to_text(msg.parts)
             parts = [{"type": "text", "text": f"[developer]\n{text}"}]
         return {"role": role, "content": parts}
+
+    def _allowed_subset(self, request: Request) -> tuple[str, ...] | None:
+        """The names of a proper-subset allowlist, else None.  MAP-13: the
+        Messages API cannot restrict to a subset, so the adapter sends
+        ONLY those tools — that is what "may only call these" means — and
+        records it as client_side."""
+        tc = request.config.tool_choice
+        if tc is None or tc.mode == "none" or not tc.allowed:
+            return None
+        if len(tc.allowed) == 1 and tc.mode == "required":
+            return None
+        declared = {t.name for t in request.tools}
+        if set(tc.allowed) == declared:
+            return None
+        return tuple(tc.allowed)
 
     def _tool_choice_payload(self, request: Request) -> dict[str, Any] | None:
         tc = request.config.tool_choice
@@ -488,20 +610,11 @@ class AnthropicLM(BaseProviderLM):
             if len(tc.allowed) == 1 and tc.mode == "required":
                 payload["type"] = "tool"
                 payload["name"] = tc.allowed[0]
-            elif set(tc.allowed) == {t.name for t in request.tools}:
-                # Allowing every declared tool is no restriction at all.
-                payload["type"] = "any" if tc.mode == "required" else "auto"
             else:
-                # A proper-subset allowlist has no Anthropic wire form.
-                # Degrading to any/auto would let the model call excluded
-                # tools — raise, never silently widen the caller's policy.
-                raise UnsupportedFeatureError(
-                    "anthropic: tool_choice.allowed subsets are not supported — "
-                    "the Messages API can force one named tool or allow all "
-                    "declared tools, but cannot restrict to a subset. Send only "
-                    "the allowed tools in Request.tools instead",
-                    provider=self.provider,
-                )
+                # Every declared tool, or (MAP-13) a proper subset that
+                # _payload has already narrowed the tools list to: either
+                # way the wire form is any/auto over the tools sent.
+                payload["type"] = "any" if tc.mode == "required" else "auto"
         elif tc.mode == "required":
             payload["type"] = "any"
         else:
@@ -513,6 +626,7 @@ class AnthropicLM(BaseProviderLM):
         return payload
 
     def _payload(self, request: Request, stream: bool) -> dict[str, Any]:
+        check_message_media(request, dialect="anthropic", provider=self.provider)
         compat = self._resolved_compat
         if compat.model_prefixes is not None and not request.model.startswith(compat.model_prefixes):
             # The server maps foreign model names onto its own models without
@@ -539,19 +653,33 @@ class AnthropicLM(BaseProviderLM):
         # which walks backwards silently when the last block is ineligible.
         # prefix="stable" (and plain auto) mark the system block below.
         # key / resource name mechanisms the Messages API does not have.
+        if cache_cfg is not None and cache_cfg.key is not None:
+            # MAP-13: a best-effort routing hint by definition; no home on
+            # this wire, whether or not the server takes marks.
+            adapt("config.cache.key", "dropped",
+                  "the Messages API has no cache affinity key (OpenAI's prompt_cache_key); "
+                  "marks on blocks are its mechanism",
+                  asked=cache_cfg.key, provider=self.provider)
+        if cache_cfg is not None and cache_cfg.retention == "long" and compat.cache_control != "anthropic":
+            # MAP-13: the TTL rides a cache mark, and this server takes none.
+            adapt("config.cache.retention", "dropped",
+                  "this server caches implicitly and has no cache-control TTL",
+                  asked="long", provider=self.provider)
+        if not use_cache and cache_cfg is not None and cache_cfg.resource is not None:
+            # MAP-6 rule 7 on a server without marks (e.g. meta-anthropic): the
+            # same refusal; dropping it would lose the prefix it holds.
+            raise UnsupportedFeatureError(
+                f"{self.provider}: cache.resource is not supported — this server has no stored-cache tier and no cache marks; sending without it would drop the prompt prefix the resource holds",
+                provider=self.provider, feature="config.cache.resource",
+            )
         if use_cache and cache_cfg is not None:
-            if cache_cfg.key is not None:
-                raise UnsupportedFeatureError(
-                    "anthropic: cache.key is not supported — the Messages API has no "
-                    "cache affinity key (OpenAI's prompt_cache_key); marks on blocks "
-                    "are the mechanism (prefix / prefix_until_index)",
-                    provider=self.provider,
-                )
             if cache_cfg.resource is not None:
+                # MAP-13 rule 4(b): the program references a stored object
+                # that does not exist on this provider.
                 raise UnsupportedFeatureError(
                     "anthropic: cache.resource is not supported — the Messages API has no "
                     "stored-cache tier; it caches by marks on blocks",
-                    provider=self.provider,
+                    provider=self.provider, feature="config.cache.resource",
                 )
             idx = None
             if cache_cfg.prefix_until_index is not None:
@@ -580,47 +708,55 @@ class AnthropicLM(BaseProviderLM):
         )
         if reasoning is not None and not reasoning.is_off:
             if compat.reasoning_efforts is not None and reasoning.effort not in compat.reasoning_efforts:
-                # MAP-7 rule 2: a word with no native level raises here when
-                # the server would not refuse it (Moonshot's Anthropic wire
-                # answered 200 to `medium` and to `bogus`, live 2026-09-03).
-                raise UnsupportedFeatureError(
-                    f"{self.provider}: reasoning.effort={reasoning.effort!r} has no level on this server "
-                    f"(it accepts {', '.join(compat.reasoning_efforts)}) and would be accepted silently",
-                    provider=self.provider,
-                )
+                # MAP-13: an effort word with no level here is clamped to the
+                # nearest declared level (the dial is ordinal); the server
+                # would have accepted the word silently (Moonshot answered
+                # 200 to `medium` and to `bogus`, live 2026-09-03).
+                nearest = nearest_effort(reasoning.effort, compat.reasoning_efforts)
+                adapt("config.reasoning.effort", "clamped",
+                      f"this server has no {reasoning.effort!r} level (it accepts "
+                      f"{', '.join(compat.reasoning_efforts)}) and would have accepted the word silently",
+                      asked=reasoning.effort, applied=nearest, provider=self.provider)
+                reasoning = replace(reasoning, effort=nearest)
             if reasoning.summary in ("concise", "detailed"):
-                raise UnsupportedFeatureError(
-                    f"anthropic: reasoning.summary={reasoning.summary!r} is an OpenAI detail level; "
-                    "the Messages API returns thinking blocks whenever thinking runs (use 'auto' or None)",
-                    provider=self.provider,
-                )
+                # MAP-13: a visibility level the wire lacks; the thinking it
+                # returns is one summary, which is "auto".
+                adapt("config.reasoning.summary", "substituted",
+                      "the Messages API has no summary detail levels; it returns one summary of the "
+                      "thinking, which is 'auto'",
+                      asked=reasoning.summary, applied="auto", provider=self.provider)
+                reasoning = replace(reasoning, summary="auto")
             if adaptive:
                 if reasoning.thinking_budget is not None:
-                    raise UnsupportedFeatureError(
-                        f"{self.provider}: reasoning.thinking_budget is not supported on {request.model} — "
-                        + ("this server ignores budget_tokens (a silent no-op); effort is the dial"
+                    # MAP-13: effort carries the intent (MAP-7 rule 5); the
+                    # budget has no honoured field on this class.
+                    adapt("config.reasoning.thinking_budget", "dropped",
+                          ("this server ignores budget_tokens; effort is the dial"
                            if deepseek_thinking else
-                           "this server accepts budget_tokens without translating it (a silent no-op); "
-                           "effort is the dial (protocols--messages.md)"
+                           "this server accepts budget_tokens without translating it; effort is the dial "
+                           "(protocols--messages.md)"
                            if always_adaptive else
-                           "this model class takes thinking.type 'adaptive' with output_config.effort; "
-                           "budget_tokens is rejected by the API (live 2026-09-02)"),
-                        provider=self.provider,
-                    )
+                           f"{request.model} takes thinking.type 'adaptive' with output_config.effort; "
+                           "budget_tokens is rejected by the API (live 2026-09-02). Thinking is bounded only "
+                           "by max_tokens, which covers thinking and answer together: lower the effort or "
+                           "raise max_tokens"),
+                          asked=reasoning.thinking_budget, provider=self.provider)
+                    reasoning = replace(reasoning, thinking_budget=None)
                 # MAP-7: the word goes verbatim on the always-adaptive server;
                 # it answers an unsupported level with a 400 of its own.
                 if reasoning.effort == "minimal" and not (deepseek_thinking or always_adaptive or effort_only):
-                    raise UnsupportedFeatureError(
-                        "anthropic: reasoning.effort='minimal' has no level on this model class "
-                        "(output_config.effort is low|medium|high|xhigh|max); 'low' is the floor",
-                        provider=self.provider,
-                    )
+                    adapt("config.reasoning.effort", "clamped",
+                          "this model class has no 'minimal' level (output_config.effort is "
+                          "low|medium|high|xhigh|max); 'low' is the floor",
+                          asked="minimal", applied="low", provider=self.provider)
+                    reasoning = replace(reasoning, effort="low")
+            request = replace(request, config=replace(request.config, reasoning=reasoning))
         thinking_budget = None if adaptive else _reasoning_thinking_budget(request)
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
             "stream": stream,
-            "max_tokens": _max_tokens_for_anthropic(request, thinking_budget),
+            "max_tokens": _max_tokens_for_anthropic(request, thinking_budget, provider=self.provider),
         }
 
         if request.system:
@@ -632,44 +768,67 @@ class AnthropicLM(BaseProviderLM):
                 payload["system"] = [{"type": "text", "text": system_text, "cache_control": cache_marker}]
             else:
                 payload["system"] = system_text
-        if compat.sampling_params == "reject":
+        sampling_fixed = compat.sampling_params == "reject"
+        if sampling_fixed:
             for name in ("temperature", "top_p", "top_k"):
                 if getattr(request.config, name) is not None:
                     # The server documents none of these and swallows them
-                    # silently (Moonshot, live 2026-09-03: temperature 0.5 is
-                    # HTTP 200 here, "only 1 is allowed" on its chat wire).
-                    raise UnsupportedFeatureError(
-                        f"{self.provider}: config.{name} is silently ignored by this server "
-                        "(the model's sampling is fixed); omit it",
-                        provider=self.provider,
-                    )
-        if request.config.temperature is not None:
-            payload["temperature"] = request.config.temperature
-        if request.config.top_p is not None:
+                    # silently (Moonshot, live 2026-09-03).  MAP-13: omit and
+                    # record — the note supplies the visibility.
+                    adapt(f"config.{name}", "dropped",
+                          "this server ignores sampling parameters (the model's sampling is fixed)",
+                          asked=getattr(request.config, name), provider=self.provider)
+        for name in ("seed", "frequency_penalty", "presence_penalty"):
+            if getattr(request.config, name) is not None:
+                # MAP-13: a sampling hint with no field on the Messages API.
+                adapt(f"config.{name}", "dropped",
+                      f"the Messages API has no {name} field",
+                      asked=getattr(request.config, name), provider=self.provider)
+        if request.config.temperature is not None and not sampling_fixed:
+            temperature = request.config.temperature
+            if temperature > 1.0:
+                # MAP-13: the canonical range is 0–2; this wire's ceiling is
+                # 1.0 and both scales default to 1.0, so "hotter than allowed"
+                # becomes the hottest.  Never rescaled.
+                adapt("config.temperature", "clamped",
+                      "the Messages API accepts temperature in [0, 1]; the canonical range is [0, 2]",
+                      asked=temperature, applied=1.0, provider=self.provider)
+                temperature = 1.0
+            payload["temperature"] = temperature
+        if request.config.top_p is not None and not sampling_fixed:
             payload["top_p"] = request.config.top_p
-        if request.config.top_k is not None:
+        if request.config.top_k is not None and not sampling_fixed:
             payload["top_k"] = request.config.top_k
         if request.config.stop:
             payload["stop_sequences"] = list(request.config.stop)
         if request.tools:
             tools_wire: list[dict[str, Any]] = []
+            allowed_subset = self._allowed_subset(request)
             for tool in request.tools:
+                if allowed_subset is not None and tool.name not in allowed_subset:
+                    continue
                 if isinstance(tool, FunctionTool):
-                    tools_wire.append({"name": tool.name, "description": tool.description, "input_schema": tool.parameters})
+                    tools_wire.append({"name": tool.name, **tool_description(tool.description), "input_schema": tool.parameters})
                 elif isinstance(tool, BuiltinTool):
                     tools_wire.append(_builtin_to_anthropic(tool))
+            if allowed_subset is not None:
+                adapt("config.tool_choice.allowed", "client_side",
+                      "the Messages API cannot restrict to a subset of the declared tools; "
+                      "only the allowed tools were sent, which is what the allowlist means",
+                      asked=list(request.config.tool_choice.allowed), applied=[t["name"] for t in tools_wire],
+                      provider=self.provider)
             payload["tools"] = tools_wire
         tool_choice = self._tool_choice_payload(request)
         if tool_choice is not None:
             tc = request.config.tool_choice
             if compat.parallel_tool_calls == "reject" and tc is not None and tc.parallel is not None:
                 # disable_parallel_tool_use is documented as ignored
-                # (guide--anthropic-api.md); a silent no-op is refused (MAP-8 §2).
-                raise UnsupportedFeatureError(
-                    f"{self.provider}: tool_choice.parallel is silently ignored by this server "
-                    "(disable_parallel_tool_use is not applied); omit it",
-                    provider=self.provider,
-                )
+                # (guide--anthropic-api.md).  MAP-13: omit it and say so.
+                adapt("config.tool_choice.parallel", "dropped",
+                      "this server accepts disable_parallel_tool_use and does not apply it "
+                      "(guide--anthropic-api.md); the model may return several calls",
+                      asked=tc.parallel, provider=self.provider)
+                tool_choice.pop("disable_parallel_tool_use", None)
             payload["tool_choice"] = tool_choice
         if deepseek_thinking:
             # DeepSeek over the Anthropic wire (guide--anthropic-api.md; live
@@ -706,18 +865,34 @@ class AnthropicLM(BaseProviderLM):
                 "type": "enabled",
                 "budget_tokens": thinking_budget,
             }
+        if (compat.thinking_format == "anthropic" and reasoning is not None and reasoning.summary is not None
+                and payload.get("thinking", {}).get("type") in ("adaptive", "enabled")):
+            # MAP-7 rule 7 (amended 2026-11-07): the thinking is shown only when
+            # asked on Opus 4.7, 4.8 and every Claude 5 (display defaults to
+            # "omitted": a thinking block with empty text); every Claude model
+            # accepts "summarized" (live 2026-11-07, 14 models).
+            payload["thinking"]["display"] = "summarized"
         if request.config.response_format:
             if compat.structured_output == "reject":
                 # The server accepts output_config.format and ignores the
                 # schema (DeepSeek, live 2026-09-03: 200 with keys the schema
                 # never named).  Silent, so refuse before the wire.
-                raise UnsupportedFeatureError(
-                    f"{self.provider}: response_format is silently ignored by this server "
-                    "(output_config.format is accepted and not applied); describe the shape in the prompt",
-                    provider=self.provider,
-                )
-            output_config = _response_format_to_anthropic_output_config(request.config.response_format)
-            payload["output_config"] = {**payload.get("output_config", {}), **output_config}
+                # MAP-13: omit and record; the caller can describe the shape in the prompt.
+                adapt("config.response_format", "dropped",
+                      "this server accepts output_config.format and does not apply it; "
+                      "describe the shape in the prompt",
+                      asked=request.config.response_format, provider=self.provider)
+            else:
+                # MAP-14 §2: a judgment property carrying type+anyOf has its
+                # type moved into every branch (the wire 400s otherwise,
+                # receipted 2026-09-17); probabilities cannot be measured here.
+                note_unmeasurable_probabilities(request, self.provider)
+                found = request_judgments(request)
+                fmt = request.config.response_format
+                if found:
+                    fmt = {**fmt, "schema": anthropic_schema(fmt["schema"], found)}
+                output_config = _response_format_to_anthropic_output_config(fmt)
+                payload["output_config"] = {**payload.get("output_config", {}), **output_config}
         # Promoted cross-provider knobs (changes/2026-09-01-extensions-burn-down):
         # user_id rides Anthropic's metadata.user_id; store has no Anthropic
         # wire field — raise, never silently drop.
@@ -725,19 +900,25 @@ class AnthropicLM(BaseProviderLM):
             payload["service_tier"] = request.config.service_tier
         if request.config.user_id is not None:
             payload["metadata"] = {"user_id": request.config.user_id}
-        if request.config.store is not None:
-            raise UnsupportedFeatureError(
-                "anthropic: config.store is not supported — the Messages API has no "
-                "response-storage opt-out field (OpenAI and Gemini carry it)",
-                provider=self.provider,
-            )
+        if request.config.store is False:
+            # MAP-13 "satisfied": the Messages API keeps no retrievable
+            # stored-response object, so an opt-out holds by construction.
+            adapt("config.store", "satisfied",
+                  "the Messages API has no stored-response object to opt out of; "
+                  "nothing retrievable is kept",
+                  asked=False, provider=self.provider)
+        elif request.config.store is True:
+            adapt("config.store", "dropped",
+                  "the Messages API has no stored-response object to opt into "
+                  "(OpenAI and Gemini carry `store`)",
+                  asked=True, provider=self.provider)
         if request.config.logprobs is not None:
-            raise UnsupportedFeatureError(
-                "anthropic: config.logprobs is not supported — the Messages API "
-                "does not expose token log probabilities (OpenAI and Gemini "
-                "carry them)",
-                provider=self.provider,
-            )
+            # MAP-13 (decision 2026-09-14 §4.1): Response.logprobs is optional;
+            # the program sees absence, not a later crash.
+            adapt("config.logprobs", "dropped",
+                  "the Messages API does not expose token log probabilities "
+                  "(OpenAI and Gemini carry them); Response.logprobs will be absent",
+                  asked=request.config.logprobs, provider=self.provider)
         if request.config.extensions:
             passthrough = {k: v for k, v in request.config.extensions.items() if k != "prompt_caching"}
             payload.update(passthrough)
@@ -756,6 +937,7 @@ class AnthropicLM(BaseProviderLM):
         return payload
 
     def build_request(self, request: Request, stream: bool) -> TransportRequest:
+        request = self._wire_request(request)
         return self._emit(
             method="POST",
             url=f"{self.base_url.rstrip('/')}/messages",
@@ -764,12 +946,12 @@ class AnthropicLM(BaseProviderLM):
             endpoint="messages",
             stream=stream,
             model=request.model,
-            read_timeout=120.0 if stream else 60.0,
         )
 
     # ─── Response parsing ───────────────────────────────────────────
 
     def parse_response(self, request: Request, response: HttpResponse) -> Response:
+        request = self._wire_request(request)
         data = response.json()
         parts: list[Any] = []
         unmapped: list[dict[str, str]] = []
@@ -832,29 +1014,21 @@ class AnthropicLM(BaseProviderLM):
         if not parts:
             parts = [TextPart(text="")]
 
-        usage_payload = data.get("usage", {}) or {}
-        # INV-029: absent counters stay None; Usage sums the total itself
-        # only when both primaries are present.
-        usage = Usage(
-            input_tokens=usage_payload.get("input_tokens"),
-            output_tokens=usage_payload.get("output_tokens"),
-            cache_read_tokens=usage_payload.get("cache_read_input_tokens"),
-            cache_write_tokens=usage_payload.get("cache_creation_input_tokens"),
-            reasoning_tokens=_reasoning_tokens(usage_payload),
-        )
+        usage = _usage_from_anthropic(data.get("usage"))
         has_tool = any(isinstance(part, ToolCallPart) for part in parts)
         # D8 (2026-09-06): Response.id carries the message id; no
         # message-level continuation state is minted for it.
         return Response(
             id=str(data.get("id")) if data.get("id") else None,
             model=str(data.get("model") or request.model),
-            message=Message(role="assistant", parts=tuple(parts)),
+            message=Message(role="assistant", parts=replace_text_with_data(parts, request_judgments(request))),
             finish_reason=_finish_reason(data.get("stop_reason"), has_tool_call=has_tool),
             usage=usage,
             provider_data=_attach_unmapped(data, unmapped),
         )
 
     def parse_stream_events(self, request: Request, raw_event: SSEEvent) -> Iterator[StreamEvent]:
+        request = self._wire_request(request)
         if not raw_event.data:
             return
         payload = json.loads(raw_event.data)
@@ -935,15 +1109,7 @@ class AnthropicLM(BaseProviderLM):
             # message_stop is just the terminator and carries neither.
             delta = payload.get("delta", {}) if isinstance(payload.get("delta"), dict) else {}
             usage_payload = payload.get("usage", {}) if isinstance(payload.get("usage"), dict) else {}
-            usage = None
-            if usage_payload:
-                usage = Usage(
-                    input_tokens=usage_payload.get("input_tokens"),
-                    output_tokens=usage_payload.get("output_tokens"),
-                    cache_read_tokens=usage_payload.get("cache_read_input_tokens"),
-                    cache_write_tokens=usage_payload.get("cache_creation_input_tokens"),
-                    reasoning_tokens=_reasoning_tokens(usage_payload),
-                )
+            usage = _usage_from_anthropic(usage_payload) if usage_payload else None
             stop_reason = delta.get("stop_reason")
             if stop_reason is not None or usage is not None:
                 # MAP-3 (D9, 2026-09-06): this frame supplied usage (and the
@@ -980,7 +1146,6 @@ class AnthropicLM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/models",
             params={"limit": 1000},
             headers=self._headers(),
-            read_timeout=30.0,
         )
 
     def _models_from_body(self, body: str):
@@ -1013,7 +1178,6 @@ class AnthropicLM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/files",
             headers=list(headers.items()),
             body=body,
-            read_timeout=300.0,
         )
 
     def _file_info_from_body(self, body: str) -> FileInfo:
@@ -1040,7 +1204,7 @@ class AnthropicLM(BaseProviderLM):
     def _file_get_request(self, file_id: str) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}",
-            headers=self._headers(), read_timeout=60.0,
+            headers=self._headers(),
         )
 
     def _file_list_request(self, limit: int, cursor: str | None) -> TransportRequest:
@@ -1049,7 +1213,7 @@ class AnthropicLM(BaseProviderLM):
             params["page"] = cursor
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/files",
-            params=params, headers=self._headers(), read_timeout=60.0,
+            params=params, headers=self._headers(),
         )
 
     def _file_page_from_list_body(self, body: str) -> FilePage:
@@ -1062,25 +1226,24 @@ class AnthropicLM(BaseProviderLM):
     def _file_delete_request(self, file_id: str) -> TransportRequest:
         return self._emit(
             method="DELETE", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}",
-            headers=self._headers(), read_timeout=60.0,
+            headers=self._headers(),
         )
 
     def _file_download_request(self, file_id: str) -> TransportRequest:
         return self._emit(
             method="GET", url=f"{self.base_url.rstrip('/')}/files/{path_id(file_id)}/content",
-            headers=self._headers(), read_timeout=300.0,
+            headers=self._headers(),
         )
 
     # ─── Batch hooks (Message Batches API) ────────────────────────
 
     def _batch_submit_request(self, request: BatchRequest, upload_body: dict[str, Any] | None) -> TransportRequest:
+        self._batch_preflight(request)
         if request.label is not None:
-            raise UnsupportedFeatureError(
-                "anthropic: batch labels are not supported — the Message Batches "
-                "create body has no metadata field (verified live 2026-08-31); "
-                "submit without a label and correlate by id",
-                provider=self.provider,
-            )
+            adapt("label", "dropped",
+                  "the Message Batches create body has no metadata field (verified live "
+                  "2026-08-31); correlate by id",
+                  asked=request.label, provider=self.provider)
         payload = {
             "requests": [
                 {"custom_id": str(i), "params": self._payload(nested, stream=False)}
@@ -1093,7 +1256,6 @@ class AnthropicLM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/messages/batches",
             headers=self._headers(),
             payload=payload,
-            read_timeout=120.0,
         )
 
     def _batch_job_from_body(self, body: str) -> BatchJobInfo:
@@ -1115,7 +1277,6 @@ class AnthropicLM(BaseProviderLM):
             method="GET",
             url=f"{self.base_url.rstrip('/')}/messages/batches/{path_id(batch_id)}",
             headers=self._headers(),
-            read_timeout=60.0,
         )
 
     def _batch_cancel_request(self, batch_id: str) -> TransportRequest:
@@ -1123,14 +1284,13 @@ class AnthropicLM(BaseProviderLM):
             method="POST",
             url=f"{self.base_url.rstrip('/')}/messages/batches/{path_id(batch_id)}/cancel",
             headers=self._headers(),
-            read_timeout=60.0,
         )
 
     def _batch_result_fetches(self, status_body: dict[str, Any]) -> tuple[TransportRequest, ...]:
         url = status_body.get("results_url")
         if not isinstance(url, str) or not url:
             raise ProviderError("anthropic: ended batch carries no results_url", provider=self.provider)
-        return (self._emit(method="GET", url=url, headers=self._headers(), read_timeout=300.0),)
+        return (self._emit(method="GET", url=url, headers=self._headers()),)
 
     def _batch_entries(self, status_body: dict[str, Any], fetched: tuple[str, ...]) -> tuple[BatchEntry, ...]:
         entries: list[BatchEntry] = []
@@ -1178,7 +1338,6 @@ class AnthropicLM(BaseProviderLM):
             url=f"{self.base_url.rstrip('/')}/messages/batches",
             params={"limit": int(limit)},
             headers=self._headers(),
-            read_timeout=60.0,
         )
 
     def _batch_jobs_from_list_body(self, body: str) -> tuple[BatchJobInfo, ...]:

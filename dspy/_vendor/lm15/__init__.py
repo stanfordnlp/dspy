@@ -10,7 +10,9 @@ transport. Build your DSL on top; let lm15 handle the providers.
 Conformance to the canonical representation is pinned by the lm15-contract
 corpus; this package is the reference implementation, not the spec.
 
-Quick tour:
+Quick tour (tested recipes for every feature — conversations, streaming,
+tools, structured output, images and PDFs, reasoning, web search, caching,
+async, errors, image and speech generation: https://lm15.dev/skill.md):
 
     from lm15 import AnthropicLM, Request, Message
 
@@ -88,6 +90,7 @@ from .types import (
     BinaryPart,
     ToolCallPart,
     ToolResultPart,
+    DataPart,
     # tools
     FunctionTool,
     BuiltinTool,
@@ -148,6 +151,8 @@ from .features import AccessPolicy, EndpointSupport
 from .errors import (
     LM15Error,
     StreamAssemblyError,
+    CollectionLimitError,
+    StreamCleanupWarning,
     TransportError,
     LockTimeoutError,
     ConfigurationError,
@@ -163,6 +168,7 @@ from .errors import (
     UnsupportedModelError,
     UnsupportedFeatureError,
     NotConfiguredError,
+    AuthOperationError,
     RETRYABLE_ERRORS,
 )
 
@@ -175,6 +181,7 @@ from .providers import (
     ClaudeCodeLM,
     OpenAICodexLM,
     XaiLM,
+    TypeSafeLM,
 )
 from .providers.openai_chat import request_from_openai_chat, response_from_openai_chat
 from .protocols import ProviderLM
@@ -186,6 +193,7 @@ from .providers.async_base import (
     AsyncClaudeCodeLM,
     AsyncOpenAICodexLM,
     AsyncXaiLM,
+    AsyncTypeSafeLM,
 )
 
 # ── Stream assembly ──────────────────────────────────────────────────
@@ -211,15 +219,15 @@ from .router import (
     UnknownModelError,
 )
 
-# ── Tool derivation (lm15.tools) ─────────────────────────────────────
-from .tools import (
-    DerivedParam,
-    ToolConfig,
-    ToolDerivation,
-    ToolDerivationError,
-    tool,
-)
-from .tools import derive as derive_tool
+# ── Connection budget (lm15.transports) ───────────────────────────────
+from .transports import Timeouts
+
+# ── MAP-13 adaptations (lm15.adaptation) ──────────────────────────────
+from .adaptation import Adaptation, AdaptationPolicy
+
+# ── Judgments (changes/2026-09-17-judgments.md) ─────────────────────
+from .judgments import bounding_box, choice, judgments, score, yes_no
+from .types import data
 
 __all__ = [
     "__version__",
@@ -227,7 +235,7 @@ __all__ = [
     "Request", "Response", "Message", "Usage", "Config", "CacheConfig",
     "Reasoning", "ToolChoice", "ErrorDetail", "ContinuationState",
     # parts
-    "TextPart", "ThinkingPart", "RefusalPart", "CitationPart", "ImagePart",
+    "TextPart", "ThinkingPart", "RefusalPart", "CitationPart", "DataPart", "ImagePart",
     "AudioPart", "VideoPart", "DocumentPart", "BinaryPart", "ToolCallPart",
     "ToolResultPart",
     # tools
@@ -251,14 +259,18 @@ __all__ = [
     "Role", "PartType", "FinishReason", "ReasoningEffort", "ErrorCode",
     "StreamEventType", "ROLE_VALUES", "FINISH_REASONS", "ERROR_CODES",
     # errors (the catchable taxonomy + the retry predicate)
-    "LM15Error", "TransportError", "LockTimeoutError", "StreamAssemblyError", "ConfigurationError", "CapabilityError",
+    "LM15Error", "TransportError", "LockTimeoutError", "StreamAssemblyError", "CollectionLimitError", "StreamCleanupWarning", "ConfigurationError", "CapabilityError",
     "ProviderError", "AuthError", "BillingError", "RateLimitError",
     "InvalidRequestError", "ContextLengthError", "TimeoutError",
     "ServerError", "UnsupportedModelError", "UnsupportedFeatureError",
-    "NotConfiguredError", "RETRYABLE_ERRORS",
+    "NotConfiguredError", "AuthOperationError", "RETRYABLE_ERRORS",
     "AccessPolicy", "EndpointSupport",
+    # managed authentication (lm15.login / lm15.interactive; loaded on first use)
+    "Auth", "AsyncAuth", "BoundClient", "TerminalUI", "login_providers", "connect",
     # providers
-    "OpenAILM", "OpenAIChatLM", "AnthropicLM", "GeminiLM", "ClaudeCodeLM", "OpenAICodexLM", "XaiLM",
+    "providers",
+    "bounding_box", "choice", "judgments", "score", "yes_no", "data",
+    "OpenAILM", "OpenAIChatLM", "AnthropicLM", "GeminiLM", "ClaudeCodeLM", "OpenAICodexLM", "XaiLM", "TypeSafeLM", "AsyncTypeSafeLM",
     "ProviderLM",
     # the Chat Completions dialect read in: a request body -> Request (MAP-12), a response body -> Response
     "request_from_openai_chat", "response_from_openai_chat",
@@ -272,9 +284,35 @@ __all__ = [
     "ModelInfo", "ModelRegistry",
     # router (lm15.router; the rule/preset tables live there too)
     "LMRouter", "AsyncLMRouter", "RouterConfig", "Resolution",
+    "Timeouts",
+    "Adaptation", "AdaptationPolicy",
     "UnknownModelError",
     "AmbiguousModelError", "MissingCredentialError",
-    # tool derivation (lm15.tools)
-    "tool", "derive_tool", "ToolConfig", "ToolDerivation", "DerivedParam",
-    "ToolDerivationError",
 ]
+
+
+# ── Managed authentication: loaded on first use ──────────────────────
+# ``lm15.login`` pulls in threading, http.server and the login flows;
+# nothing on the request path needs them, and lm15's import time is a
+# promise, so these names resolve lazily (PEP 562).
+# ``providers`` already names the implementation package (including xai,
+# openai, etc.). Keep the descriptor collection under a non-colliding name.
+_LAZY_LOGIN = {
+    "Auth": (".login", "Auth"),
+    "AsyncAuth": (".login", "AsyncAuth"),
+    "BoundClient": (".login", "BoundClient"),
+    "TerminalUI": (".login", "TerminalUI"),
+    "login_providers": (".login", "providers"),
+    "connect": (".interactive", "connect"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_LOGIN.get(name)
+    if target is None:
+        raise AttributeError(f"module 'lm15' has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(target[0], __package__), target[1])
+    globals()[name] = value
+    return value

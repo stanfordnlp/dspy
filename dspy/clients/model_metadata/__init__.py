@@ -102,22 +102,51 @@ def _provider_names(provider):
         "moonshotai-responses": ("moonshot", "moonshotai"),
         "moonshotai-anthropic": ("moonshot", "moonshotai"),
         "vllm": ("hosted_vllm", "vllm"),
+        "fireworks": ("fireworks_ai",), "together": ("together_ai",),
     }.get(provider, (provider,))
 
 
-def model_info(provider, model):
+def _entry(data, key):
+    entry = data.get(key)
+    if not isinstance(entry, dict) or key in _RESERVED:
+        return None
+    if "alias_of" not in entry:
+        return entry
+    # Upstream pointer rows name one concrete entry, not another alias.
+    target = entry["alias_of"]
+    if len(entry) != 1 or not isinstance(target, str) or target in _RESERVED:
+        return None
+    entry = data.get(target)
+    return entry if isinstance(entry, dict) and "alias_of" not in entry else None
+
+
+def model_info(provider, model, *, namespaces=None):
     """Return a copy of the most specific matching entry, or an empty dict.
 
     Missing capability fields may inherit from a provider-matched bare entry;
     explicit false values do not. Prices never inherit from another entry.
+    ``namespaces`` names the snapshot namespaces to read for a declared
+    provider (its registration's ``metadata_namespaces``); an empty tuple
+    reads nothing. Without it the provider's own namespace table applies.
     """
     data = _load()
-    names = _provider_names(provider)
+    names = tuple(namespaces) if namespaces is not None else _provider_names(provider)
+    if not names:
+        return {}
     keys = [f"{name}/{model}" for name in names]
-    bare = data.get(model)
+    bare = _entry(data, model)
     if isinstance(bare, dict) and bare.get("litellm_provider") in names:
         keys.append(model)
-    found = next((data[key] for key in keys if key in data and key not in _RESERVED), None)
+    found_key = next((key for key in keys if _entry(data, key) is not None), None)
+    found = _entry(data, found_key)
+    rule_model = model
+    if found_key is not None and "alias_of" in data[found_key]:
+        rule_model = data[found_key]["alias_of"]
+        # Match the same model spelling as a direct lookup in this namespace.
+        for name in names:
+            if rule_model.startswith(f"{name}/"):
+                rule_model = rule_model[len(name) + 1:]
+                break
     if found is None:
         for key, entry in data.items():
             if key in _RESERVED or entry.get("litellm_provider") not in names:
@@ -136,8 +165,11 @@ def model_info(provider, model):
     for rule in rules if isinstance(rules, list) else []:
         if not isinstance(rule, dict) or not isinstance(rule.get("pattern"), str):
             continue
+        providers = rule.get("fill_missing_for_providers")
+        if found is not None and providers is not None and found.get("litellm_provider") not in providers:
+            continue
         try:
-            matches = re.search(rule["pattern"], model) is not None
+            matches = re.search(rule["pattern"], rule_model) is not None
         except re.error:
             continue
         if matches:

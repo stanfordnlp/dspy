@@ -46,7 +46,7 @@ def endpoint(monkeypatch):
             time.sleep(state["delay"])
             answer = "A" if "alpha" in json.dumps(data) else "B"
             body = {"model": "fake", "choices": [{"index": 0, "message": {"role": "assistant",
-                    "content": f"[[ ## answer ## ]]\n{answer}\n\n[[ ## completed ## ]]"}, "finish_reason": "stop"}],
+                    "content": f"<answer>{answer}</answer>"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}
             if status != 200:
                 body = {"error": {"message": "try later", "type": "rate_limit_error", "code": "rate_limit_exceeded"}}
@@ -54,7 +54,7 @@ def endpoint(monkeypatch):
             streaming = data.get("stream") and status == 200
             if streaming:
                 frames = [{"choices": [{"index": 0, "delta": {"content": t}, "finish_reason": None}]}
-                          for t in ("[[", " ## answer ## ]]\n", answer, "\n\n[[ ## completed ## ]]")]
+                          for t in ("<ans", "wer>", answer, "</answer>")]
                 frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
                 frames.append({"choices": [], "usage": body["usage"]})
                 encoded = "".join("data: " + json.dumps(f) + "\n\n" for f in frames).encode() + b"data: [DONE]\n\n"
@@ -86,7 +86,7 @@ def endpoint(monkeypatch):
 
 
 def native_lm(endpoint, **kwargs):
-    return dspy.LM("openai/fake", engine="lm15", api_base=endpoint[0], api_key="fake",
+    return dspy.LM("openai/fake", model_type="chat", engine="lm15", api_base=endpoint[0], api_key="fake",
                    cache=False, num_retries=0, **kwargs)
 
 
@@ -97,7 +97,7 @@ async def test_concurrent_programs_and_usage_are_isolated(endpoint):
     program = dspy.Predict("question -> answer")
 
     async def call(question):
-        with dspy.context(lm=lm, track_usage=True, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False)):
+        with dspy.context(lm=lm, track_usage=True):
             return await program.acall(question=question)
 
     try:
@@ -164,6 +164,41 @@ def test_same_lm_on_successive_loops(endpoint):
     assert asyncio.run(once()) == asyncio.run(once())
     assert endpoint[1]["calls"] == 2
     assert lm._engine_store == {}
+
+
+def _open_fds():
+    import os
+
+    return len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+
+
+def test_close_releases_pools_of_closed_loops(endpoint):
+    # A loop that has finished can no longer aclose() its pool; close()
+    # releases it and the sockets are closed, not only the sync pool's.
+    import gc
+
+    lm = native_lm(endpoint)
+    for _ in range(3):
+        asyncio.run(lm.acall("alpha"))
+    lm("alpha")
+    async_pools = [key for key in lm._engine_store if key[0] is not None]
+    assert len(async_pools) == 1 and async_pools[0][0].is_closed()  # earlier loops were evicted as each new one came
+    before = _open_fds()
+    lm.close()
+    gc.collect()
+    assert lm._engine_store == {}
+    if before is not None:
+        assert _open_fds() < before
+
+
+def test_a_new_loop_evicts_pools_of_closed_loops(endpoint):
+    # A long-lived LM used from many asyncio.run() calls does not keep one
+    # pool per finished loop; the next loop's pool replaces them.
+    lm = native_lm(endpoint)
+    for _ in range(4):
+        asyncio.run(lm.acall("alpha"))
+    assert len([key for key in lm._engine_store if key[0] is not None]) == 1
+    lm.close()
 
 
 @pytest.mark.asyncio
@@ -292,7 +327,7 @@ async def test_cost_lookup_runs_off_loop(endpoint, monkeypatch):
     threads = []
     loop_thread = threading.get_ident()
 
-    def info(*args):
+    def info(*args, **kwargs):
         threads.append(threading.get_ident())
         return {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
 
