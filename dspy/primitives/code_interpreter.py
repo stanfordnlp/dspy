@@ -80,6 +80,14 @@ class CodeInterpreter(Protocol):
     Pooling:
         For interpreter pooling, call start() to pre-warm instances, then
         distribute execute() calls across the pool.
+
+    Sandbox dspy bridge:
+        dspy.Flex and dspy.RLM let executed code import the real ``dspy`` and route its LM
+        calls to the host through a registered tool, so executed code must be able to import
+        the host's ``dspy`` (``PythonInterpreter.provide_dspy`` arranges it in Pyodide),
+        registered tools must be callable as globals, and state must persist across
+        execute() calls. An interpreter that runs code in the host's memory keeps using the
+        host's ``dspy`` module as is.
     """
 
     @property
@@ -159,7 +167,7 @@ def _validate_interpreter_factory(factory: Any, name: str = "interpreter_factory
     if not isinstance(factory, type) and isinstance(factory, CodeInterpreter):
         raise TypeError(
             f"{name} received an object that already implements CodeInterpreter, so its ownership "
-            "is ambiguous. Pass an existing interpreter as the first positional argument when calling the module. "
+            "is ambiguous. "
             "If this object also creates interpreters, pass a dedicated zero-argument creation callable instead."
         )
     if not callable(factory):
