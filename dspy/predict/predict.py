@@ -176,17 +176,18 @@ class Predict(Module, Parameter):
             raise ValueError(f"LM must be a dspy.BaseLM, not {type(lm)}.")
 
         # If temperature is unset or <=0.15, and n > 1, set temperature to 0.7 to keep randomness.
+        # That includes an explicit greedy request: temperature=0.0 with n > 1 is bumped too.
         #
-        # Read the caller's temperature by PRESENCE, not truthiness: an explicit
-        # temperature=0.0 is falsy, so `config.get("temperature") or ...` skipped it
-        # and decided the bump against the LM's default instead -- the same program
-        # bumped or not depending only on whether the LM carried a temperature kwarg
-        # (#10456). What the caller set in `config` (module- or call-level) is what
-        # the decision reads; only an absent one falls through to the LM's default.
+        # The decision reads the caller's temperature whenever they set one, and checks it
+        # with `is None`, not truthiness: an explicit temperature=0.0 is falsy, so
+        # `config.get("temperature") or ...` skipped it and decided the bump against the
+        # LM's default instead -- the same program bumped or not depending only on whether
+        # the LM carried a temperature kwarg (#10456). A missing temperature, or an
+        # explicit None (DSPy's own "not set", which wrappers pass through), falls back to
+        # the LM's default.
         defaults = lm.kwargs
-        if "temperature" in config:
-            temperature = config["temperature"]
-        else:
+        temperature = config.get("temperature")
+        if temperature is None:
             temperature = defaults.get("temperature")
         num_generations = config.get("n") or defaults.get("n") or defaults.get("num_generations") or 1
 

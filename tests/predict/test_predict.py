@@ -1772,11 +1772,12 @@ def _sent_temperature(lm_temperature, module_config, call_config=None):
 
 class TestTheRandomnessBumpDoesNotDependOnTheLmDefault:
     """The n>1 randomness-keeping bump decides from the temperature the CALLER
-    set, read by presence. An explicit `temperature=0.0` is falsy, so the old
-    `or` chain skipped it and decided against the LM's default instead — the
+    set, whenever they set one. An explicit `temperature=0.0` is falsy, so the
+    old `or` chain skipped it and decided against the LM's default instead — the
     same program bumped or not depending only on whether the LM carried a
-    temperature kwarg (#10456). The documented rule (unset or <=0.15 with n>1 ->
-    0.7) is unchanged; it is just applied consistently now."""
+    temperature kwarg (#10456). A missing temperature, or an explicit None,
+    still falls back to the LM's default. The documented rule (unset or <=0.15
+    with n>1 -> 0.7) is unchanged; it is just applied consistently now."""
 
     @pytest.mark.parametrize("lm_temperature", [0.9, None])
     def test_explicit_zero_decides_the_same_way_regardless_of_the_lm_default(
@@ -1801,7 +1802,7 @@ class TestTheRandomnessBumpDoesNotDependOnTheLmDefault:
 
     @pytest.mark.parametrize("lm_temperature", [0.9, None])
     def test_an_above_threshold_temperature_is_left_alone(self, lm_temperature):
-        # The caller's own value is honored, and reading it by presence does not
+        # The caller's own value is honored, and reading it directly does not
         # disturb a value that was never going to bump.
         assert _sent_temperature(lm_temperature, {"temperature": 0.2, "n": 3}) == 0.2
 
@@ -1815,3 +1816,20 @@ class TestTheRandomnessBumpDoesNotDependOnTheLmDefault:
 
     def test_a_single_generation_is_never_bumped(self):
         assert _sent_temperature(None, {"temperature": 0.0, "n": 1}) == 0.0
+
+    @pytest.mark.parametrize(
+        ("module_config", "call_config"),
+        [
+            ({"temperature": None, "n": 3}, None),
+            ({"n": 3}, {"temperature": None, "n": 3}),
+        ],
+        ids=["module-config", "call-config"],
+    )
+    def test_an_explicit_none_defers_to_a_healthy_lm_default(self, module_config, call_config):
+        # `temperature=None` is DSPy's own "not set" (`dspy.LM` defaults to it), and
+        # wrappers pass it through to mean "not specified". It must defer to the LM's
+        # 0.9 like a missing temperature, not count as a value and force the 0.7 bump.
+        assert _sent_temperature(0.9, module_config, call_config) is None
+
+    def test_an_explicit_none_with_no_lm_default_bumps(self):
+        assert _sent_temperature(None, {"temperature": None, "n": 3}) == 0.7
