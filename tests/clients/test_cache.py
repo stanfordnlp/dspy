@@ -10,7 +10,7 @@ from cachetools import LRUCache
 from diskcache import FanoutCache
 
 import dspy
-from dspy.clients.cache import Cache
+from dspy.clients.cache import Cache, request_cache
 
 
 @dataclass
@@ -632,3 +632,89 @@ def test_bound_callable_cache_key_distinguishes_instance_state(tmp_path):
     assert cache.get({"model": locked_a.encode, "texts": ["hi"]}) is None
     cache.put({"model": locked_a.encode, "texts": ["hi"]}, [1])
     assert cache.get({"model": locked_a.encode, "texts": ["hi"]}) is None
+
+
+def test_callable_cache_key_sets_mutable_state_and_custom_fingerprint(tmp_path):
+    """Ensure cross-process set stability, mutable counters, explicit fingerprints, and request_cache lock safety."""
+    import threading
+
+    import numpy as np
+
+    # 1. Cross-process stability with unordered set attributes under different PYTHONHASHSEEDs.
+    probe = (
+        "from dspy.clients.cache import Cache\n"
+        f"c = Cache(enable_disk_cache=False, enable_memory_cache=True, disk_cache_dir={str(tmp_path)!r})\n"
+        "class E:\n"
+        "    def __init__(self): self.stopwords = {'the', 'a', 'an', 'of', 'in'}\n"
+        "    def encode(self, x): return x\n"
+        "print(c.cache_key({'model': E().encode, 'texts': ['hi']}))"
+    )
+    keys = []
+    for seed in ("1", "2", "3"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True, env=env)
+        keys.append(res.stdout.strip())
+    assert len(set(keys)) == 1
+
+    # 2. Mutable instance counters updated inside encode() must not break subsequent cache hits.
+    cache = Cache(enable_disk_cache=False, enable_memory_cache=True, disk_cache_dir=str(tmp_path))
+
+    class _CountingEncoder:
+        def __init__(self):
+            self.calls = 0
+
+        def encode(self, texts: list[str]) -> list[int]:
+            self.calls += 1
+            return [len(t) for t in texts]
+
+    enc = _CountingEncoder()
+    req = {"model": enc.encode, "texts": ["hello"]}
+    assert cache.get(req) is None
+    cache.put(req, enc.encode(["hello"]))
+    for _ in range(3):
+        assert cache.get(req) == [5]
+    assert enc.calls == 1
+
+    # 3. Explicit __dspy_cache_key__ takes precedence and distinguishes configs cheaply.
+    class _FingerprintedEncoder:
+        def __init__(self, version: str):
+            self.version = version
+            self.weights = np.zeros(8, dtype=np.float32)
+            self.lock = threading.Lock()
+
+        def __dspy_cache_key__(self):
+            return ("fingerprinted", self.version)
+
+        def encode(self, texts: list[str]) -> list[int]:
+            return [len(t) for t in texts]
+
+    fp_a = _FingerprintedEncoder("v1")
+    fp_a_dup = _FingerprintedEncoder("v1")
+    fp_b = _FingerprintedEncoder("v2")
+    assert cache.cache_key({"model": fp_a.encode, "texts": ["hi"]}) == cache.cache_key(
+        {"model": fp_a_dup.encode, "texts": ["hi"]}
+    )
+    assert cache.cache_key({"model": fp_a.encode, "texts": ["hi"]}) != cache.cache_key(
+        {"model": fp_b.encode, "texts": ["hi"]}
+    )
+
+    # 4. request_cache fails closed without crashing when bound callable holds an unpicklable lock.
+    class _LockedEmbedder:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def encode(self, texts: list[str]) -> list[int]:
+            return [len(t) for t in texts]
+
+    @request_cache()
+    def _run_embed(model, texts):
+        return model(texts)
+
+    import dspy
+
+    old_cache = dspy.cache
+    dspy.cache = cache
+    try:
+        assert _run_embed(_LockedEmbedder().encode, ["hello"]) == [5]
+    finally:
+        dspy.cache = old_cache
