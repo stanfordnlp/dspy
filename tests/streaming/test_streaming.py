@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import time
 from dataclasses import dataclass
 from unittest import mock
@@ -2536,6 +2537,51 @@ def test_streamify_keeps_a_group_of_several_failures():
     assert _single_failure(group_class("two", [ValueError("a"), ValueError("b")])) is None
     assert isinstance(_single_failure(group_class("outer", [group_class("inner", [KeyError("k")])])), KeyError)
     assert _single_failure(ValueError("plain")) is None
+
+
+@pytest.mark.anyio
+async def test_streamify_aclose_after_partial_consumption():
+    """Closing a partially consumed stream closes cleanly (#10380).
+
+    GeneratorExit used to unwind through the anyio task group, which collected
+    it as an "unhandled error in a TaskGroup" and re-raised it wrapped in a
+    BaseExceptionGroup instead of letting aclose() return.
+    """
+    program = dspy.streamify(
+        dspy.Predict("question->answer"),
+        stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")],
+    )
+
+    async def long_stream(*args, **kwargs):
+        yield ModelResponseStream(
+            model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="[[ ## answer ## ]]\n"))]
+        )
+        for _ in range(50):
+            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="token "))])
+        yield ModelResponseStream(
+            model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content="\n\n[[ ## completed ## ]]"))]
+        )
+
+    with patch_streaming(side_effect=long_stream):
+        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.ChatAdapter()):
+            stream = program(question="What is the capital of France?")
+            received = None
+            async for value in stream:
+                if isinstance(value, StreamResponse):
+                    received = value
+                    break
+
+            assert received is not None, "expected at least one streamed token before closing"
+
+            # Must not raise: a consumer stopping early is normal cleanup.
+            await stream.aclose()
+
+            # The inner stream must be closed by aclose() itself. If the event
+            # loop's finalizer closes it later from another task, it cancels
+            # this task's scope and the sleep below raises CancelledError.
+            del stream
+            gc.collect()
+            await asyncio.sleep(0.05)
 
 
 @pytest.mark.asyncio
