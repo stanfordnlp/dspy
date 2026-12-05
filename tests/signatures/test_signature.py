@@ -132,6 +132,22 @@ def test_signature_instructions_none():
     assert sig1.instructions == "Given the fields `a`, `b`, produce the fields `c`."
 
 
+def test_signature_empty_instructions():
+    sig = Signature("a, b -> c", "")
+    assert sig.instructions == ""
+
+    sig_from_default = Signature("a, b -> c")
+    sig_cleared = sig_from_default.with_instructions("")
+    assert sig_cleared.instructions == ""
+    assert sig_from_default.instructions == "Given the fields `a`, `b`, produce the fields `c`."
+
+    assert sig.with_updated_fields("a", desc="first").instructions == ""
+    assert sig.append("d", OutputField()).instructions == ""
+    assert sig.delete("b").instructions == ""
+    assert sig.load_state(sig.dump_state()).instructions == ""
+    assert cloudpickle.loads(cloudpickle.dumps(sig)).instructions == ""
+
+
 def test_signature_from_dict():
     signature = Signature(
         {"input1": InputField(), "input2": InputField(), "output": OutputField()})
