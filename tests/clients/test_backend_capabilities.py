@@ -101,7 +101,8 @@ async def test_concurrent_planning_scopes_are_isolated(metadata, monkeypatch):
         await lm.aclose()
 
 
-def test_deepseek_uses_json_object_instead_of_json_schema():
+@pytest.mark.parametrize("engine", ["auto", "litellm"])
+def test_deepseek_uses_json_object_instead_of_json_schema(engine):
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -151,6 +152,7 @@ def test_deepseek_uses_json_object_instead_of_json_schema():
     try:
         lm = dspy.LM(
             "deepseek/deepseek-flash",
+            engine=engine,
             api_key="k",
             api_base=f"http://127.0.0.1:{server.server_port}",
             cache=False,
