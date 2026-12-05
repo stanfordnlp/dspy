@@ -2,7 +2,9 @@ import copy
 import inspect
 import logging
 import os
+import struct
 import threading
+import weakref
 from functools import wraps
 from hashlib import sha256
 from typing import Any
@@ -13,6 +15,152 @@ import pydantic
 
 logger = logging.getLogger(__name__)
 
+_CALLABLE_STATE_HASH_CACHE: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+_CALLABLE_STATE_HASH_LOCK = threading.Lock()
+
+
+def _canonicalize_for_cache(value: Any, seen: set[int]) -> bytes:
+    """Serialize *value* deterministically so unordered collections and ndarrays have stable hashes."""
+    if value is None:
+        return b"N"
+    if isinstance(value, bool):
+        return b"B1" if value else b"B0"
+    if isinstance(value, int):
+        return b"I:" + str(value).encode("ascii") + b";"
+    if isinstance(value, float):
+        return b"F:" + struct.pack("!d", value)
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        return b"S" + str(len(encoded)).encode("ascii") + b":" + encoded
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        return b"Y" + str(len(raw)).encode("ascii") + b":" + raw
+
+    obj_id = id(value)
+    if obj_id in seen:
+        return b"<cycle>"
+
+    custom_key_fn = getattr(value, "__dspy_cache_key__", None)
+    if callable(custom_key_fn):
+        seen.add(obj_id)
+        try:
+            cls = type(value)
+            custom_bytes = _canonicalize_for_cache(custom_key_fn(), seen)
+            header = f"{cls.__module__}.{cls.__qualname__}".encode()
+            return b"K:" + header + b":" + custom_bytes
+        finally:
+            seen.remove(obj_id)
+
+    seen.add(obj_id)
+    try:
+        if isinstance(value, (list, tuple)):
+            tag = b"L[" if isinstance(value, list) else b"T("
+            return tag + b",".join(_canonicalize_for_cache(item, seen) for item in value) + b"]"
+        if isinstance(value, (set, frozenset)):
+            tag = b"E{" if isinstance(value, set) else b"Z{"
+            parts = sorted(_canonicalize_for_cache(item, seen) for item in value)
+            return tag + b",".join(parts) + b"}"
+        if isinstance(value, dict):
+            entries = sorted(
+                (_canonicalize_for_cache(k, seen), _canonicalize_for_cache(v, seen)) for k, v in value.items()
+            )
+            return b"D{" + b",".join(k + b"=>" + v for k, v in entries) + b"}"
+
+        cls = type(value)
+        if cls.__module__ == "numpy" and cls.__name__ == "ndarray":
+            dtype = value.dtype
+            header = f"NP:{dtype.str}:{value.shape}:".encode()
+            if dtype == object:
+                items = b",".join(_canonicalize_for_cache(item, seen) for item in value.flat)
+                return header + sha256(items).digest()
+            arr = value if value.flags.c_contiguous else value.copy(order="C")
+            return header + sha256(memoryview(arr).cast("B")).digest()
+
+        if hasattr(value, "__dict__") or hasattr(cls, "__slots__"):
+            state_items: list[tuple[str, Any]] = []
+            if hasattr(value, "__dict__"):
+                state_items.extend(value.__dict__.items())
+            slots = getattr(cls, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot not in ("__dict__", "__weakref__") and hasattr(value, slot):
+                    state_items.append((slot, getattr(value, slot)))
+            # Objects that use custom __getstate__ (or no Python attributes) fall through to cloudpickle
+            if state_items and getattr(cls, "__getstate__", None) in (None, object.__getstate__):
+                state_items.sort(key=lambda pair: pair[0])
+                encoded_attrs = b",".join(k.encode() + b"=" + _canonicalize_for_cache(v, seen) for k, v in state_items)
+                return f"O:{cls.__module__}.{cls.__qualname__}:".encode() + encoded_attrs + b";"
+
+        return b"P:" + cloudpickle.dumps(value)
+    finally:
+        seen.remove(obj_id)
+
+
+def _hash_callable_state(state: Any) -> str:
+    custom_key_fn = getattr(state, "__dspy_cache_key__", None)
+    if callable(custom_key_fn):
+        cls = type(state)
+        raw = f"{cls.__module__}.{cls.__qualname__}:".encode() + _canonicalize_for_cache(custom_key_fn(), set())
+        return sha256(raw).hexdigest()
+
+    with _CALLABLE_STATE_HASH_LOCK:
+        cached = _CALLABLE_STATE_HASH_CACHE.get(state)
+    if cached is not None:
+        return cached
+
+    state_hash = sha256(_canonicalize_for_cache(state, set())).hexdigest()
+    with _CALLABLE_STATE_HASH_LOCK:
+        try:
+            _CALLABLE_STATE_HASH_CACHE[state] = state_hash
+        except TypeError:
+            pass
+    return state_hash
+
+
+def _safe_deepcopy_request(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _safe_deepcopy_request(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_safe_deepcopy_request(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_safe_deepcopy_request(v) for v in value)
+    try:
+        return copy.deepcopy(value)
+    except TypeError:
+        return value
+
+
+def _callable_cache_key(value):
+    if inspect.ismethod(value):
+        target_fn = value.__func__
+        state = value.__self__
+    elif not inspect.isfunction(value) and not inspect.isbuiltin(value) and not isinstance(value, type):
+        if type(value).__module__ == "unittest.mock":
+            return f"<callable:{getattr(value, '__name__', 'lambda')}>"
+        target_fn = type(value).__call__
+        state = value
+    else:
+        target_fn = value
+        state = None
+
+    try:
+        source_repr = f"<callable_source:{inspect.getsource(target_fn)}>"
+    except (TypeError, OSError):
+        source_repr = f"<callable:{getattr(value, '__name__', 'lambda')}>"
+
+    extra_parts = []
+    if state is not None:
+        extra_parts.append(f"state={_hash_callable_state(state)}")
+    closure = getattr(target_fn, "__closure__", None)
+    if closure:
+        closure_hash = sha256(_canonicalize_for_cache(tuple(cell.cell_contents for cell in closure), set())).hexdigest()
+        extra_parts.append(f"closure={closure_hash}")
+
+    if extra_parts:
+        return f"{source_repr}:{'|'.join(extra_parts)}"
+    return source_repr
+
 
 def _transform_value(value):
     if isinstance(value, type) and issubclass(value, pydantic.BaseModel):
@@ -20,10 +168,7 @@ def _transform_value(value):
     elif isinstance(value, pydantic.BaseModel):
         return value.model_dump(mode="json")
     elif callable(value):
-        try:
-            return f"<callable_source:{inspect.getsource(value)}>"
-        except (TypeError, OSError):
-            return f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
+        return _callable_cache_key(value)
     elif isinstance(value, dict):
         return {k: _transform_value(v) for k, v in value.items()}
     else:
@@ -255,10 +400,10 @@ def request_cache(
             if cache_arg_name:
                 # When `cache_arg_name` is provided, use the value of the argument with this name as the request for
                 # caching.
-                modified_request = copy.deepcopy(kwargs[cache_arg_name])
+                modified_request = _safe_deepcopy_request(kwargs[cache_arg_name])
             else:
                 # When `cache_arg_name` is not provided, use the entire kwargs as the request for caching.
-                modified_request = copy.deepcopy(kwargs)
+                modified_request = _safe_deepcopy_request(kwargs)
                 for i, arg in enumerate(args):
                     modified_request[f"positional_arg_{i}"] = arg
             modified_request["_fn_identifier"] = fn_identifier
@@ -280,7 +425,7 @@ def request_cache(
 
             # Otherwise, compute and store the result
             # Make a copy of the original request in case it's modified in place, e.g., deleting some fields
-            original_request = copy.deepcopy(modified_request)
+            original_request = _safe_deepcopy_request(modified_request)
             result = fn(*args, **kwargs)
             # `enable_memory_cache` can be provided at call time to avoid indefinite growth.
             cache.put(original_request, result, ignored_args_for_cache_key, enable_memory_cache)
@@ -301,7 +446,7 @@ def request_cache(
 
             # Otherwise, compute and store the result
             # Make a copy of the original request in case it's modified in place, e.g., deleting some fields
-            original_request = copy.deepcopy(modified_request)
+            original_request = _safe_deepcopy_request(modified_request)
             result = await fn(*args, **kwargs)
             cache.put(original_request, result, ignored_args_for_cache_key, enable_memory_cache)
 
