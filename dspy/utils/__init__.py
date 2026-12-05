@@ -13,14 +13,28 @@ from dspy.utils.syncify import syncify
 
 def download(url):
     filename = os.path.basename(url)
-    remote_size = int(requests.head(url, allow_redirects=True).headers.get("Content-Length", 0))
+    head_resp = requests.head(url, allow_redirects=True, headers={"Accept-Encoding": "identity"})
+    remote_size = int(head_resp.headers.get("Content-Length", 0))
+    content_encoding = head_resp.headers.get("Content-Encoding", "").strip().lower()
+    is_compressed = bool(content_encoding and content_encoding != "identity")
     local_size = os.path.getsize(filename) if os.path.exists(filename) else 0
 
-    if not os.path.exists(filename) or local_size != remote_size:
+    needs_download = not os.path.exists(filename) or local_size == 0
+    if not needs_download and not is_compressed and remote_size > 0:
+        needs_download = local_size != remote_size
+
+    if needs_download:
         print(f"Downloading '{filename}'...")
-        with requests.get(url, stream=True) as r, open(filename, "wb") as f:
-            for chunk in r.iter_content(chunk_size=8192):
-                f.write(chunk)
+        tmp_filename = f"{filename}.tmp"
+        try:
+            with requests.get(url, stream=True) as r, open(tmp_filename, "wb") as f:
+                r.raise_for_status()
+                for chunk in r.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            os.replace(tmp_filename, filename)
+        finally:
+            if os.path.exists(tmp_filename):
+                os.remove(tmp_filename)
 
 
 __all__ = [
