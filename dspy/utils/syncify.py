@@ -28,7 +28,9 @@ def run_async(coro):
     raise ValueError(
         "You are calling a syncified program from within a running event loop, which cannot be "
         "converted to a sync call. Please use the module's native async path instead, e.g. "
-        "`await program.aforward(...)` (or `await program.acall(...)`)."
+        "`await program.acall(...)` (or `await program.aforward(...)`). If you used "
+        "`syncify(program, in_place=False)`, await the original `program`, not the returned wrapper, "
+        "which has no async path."
     )
 
 

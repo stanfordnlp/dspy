@@ -77,6 +77,24 @@ def test_syncify_raises_inside_a_running_event_loop():
     asyncio.run(call_inside_loop())
 
 
+def test_syncify_wrapper_error_points_to_the_original_module():
+    """The wrapper has no async path, so the error must send callers to the original module, and that advice must work."""
+
+    class MyProgram(dspy.Module):
+        async def aforward(self, x: int) -> int:
+            return x + 1
+
+    program = MyProgram()
+    sync_program = dspy.syncify(program, in_place=False)
+
+    async def call_inside_loop():
+        with pytest.raises(ValueError, match="await the original `program`, not the returned wrapper"):
+            sync_program(1)
+        assert await program.acall(1) == 2
+
+    asyncio.run(call_inside_loop())
+
+
 def test_syncify_raise_path_does_not_leak_a_coroutine():
     """The refused coroutine is closed, so no 'never awaited' RuntimeWarning escapes."""
 
