@@ -749,6 +749,7 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         assistant_reasoning_content="include_empty",
         tool_result_name="omit",
         strict_tools="omit",
+        json_schema="reject",
         cache_control="none",
         user_field="user_id",
         tool_result_media="reject",  # MAP-10: HTTP 200 and the model sees [Unsupported Image] — silent degrade

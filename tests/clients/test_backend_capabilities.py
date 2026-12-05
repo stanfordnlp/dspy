@@ -99,3 +99,70 @@ async def test_concurrent_planning_scopes_are_isolated(metadata, monkeypatch):
         assert lm.supports_response_schema
     finally:
         await lm.aclose()
+
+
+@pytest.mark.parametrize("engine", ["auto", "litellm"])
+def test_deepseek_uses_json_object_instead_of_json_schema(engine):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen_formats = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length))
+            rf = body.get("response_format")
+            seen_formats.append(rf)
+            if isinstance(rf, dict) and rf.get("type") == "json_schema":
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps({"error": {"message": "invalid response_format type json_schema"}}).encode()
+                )
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "model": "deepseek-flash",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": '{"answer": "42"}'},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                    }
+                ).encode()
+            )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        lm = dspy.LM(
+            "deepseek/deepseek-flash",
+            engine=engine,
+            api_key="k",
+            api_base=f"http://127.0.0.1:{server.server_port}",
+            cache=False,
+            num_retries=0,
+        )
+        assert not lm.supports_response_schema
+        with dspy.context(lm=lm, adapter=dspy.JSONAdapter()):
+            out = dspy.Predict("question -> answer")(question="What is 6*7?")
+        assert out.answer == "42"
+        assert seen_formats == [{"type": "json_object"}]
+    finally:
+        server.shutdown()
+        server.server_close()
