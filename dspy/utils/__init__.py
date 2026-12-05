@@ -25,9 +25,16 @@ def download(url):
 
     if needs_download:
         print(f"Downloading '{filename}'...")
-        with requests.get(url, stream=True) as r, open(filename, "wb") as f:
-            for chunk in r.iter_content(chunk_size=8192):
-                f.write(chunk)
+        tmp_filename = f"{filename}.tmp"
+        try:
+            with requests.get(url, stream=True) as r, open(tmp_filename, "wb") as f:
+                r.raise_for_status()
+                for chunk in r.iter_content(chunk_size=8192):
+                    f.write(chunk)
+            os.replace(tmp_filename, filename)
+        finally:
+            if os.path.exists(tmp_filename):
+                os.remove(tmp_filename)
 
 
 __all__ = [
