@@ -839,5 +839,9 @@ async def test_react_tool_args_mutation_does_not_corrupt_history(mocker, use_asy
         result = react(question="test")
 
     assert result.answer == "done"
-    recorded_call = result.history.messages[0]["tool_calls"].tool_calls[0]
+    recorded_tool_calls = result.history.messages[0]["tool_calls"]
+    recorded_call = recorded_tool_calls.tool_calls[0]
     assert recorded_call.args == {"items": ["orig"], "meta": {"k": 1}}
+    recorded_result = recorded_tool_calls.tool_call_results.tool_call_results[0]
+    assert recorded_result.is_error is False
+    assert recorded_result.value == "count=2"
