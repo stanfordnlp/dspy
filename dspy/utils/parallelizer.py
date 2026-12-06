@@ -241,10 +241,17 @@ class ParallelExecutor:
 
                 def submit(idx, item):
                     nonlocal submission_counter
-                    nf = executor.submit(worker, parent_overrides, submission_counter, idx, item)
+                    try:
+                        nf = executor.submit(worker, parent_overrides, submission_counter, idx, item)
+                    except RuntimeError:
+                        # The pool is shutting down (e.g. interpreter teardown on long evals).
+                        # Resubmission is best-effort: skip it rather than crash the whole
+                        # evaluation with "cannot schedule new futures after shutdown".
+                        return False
                     futures_map[nf] = (submission_counter, idx, item)
                     futures_set.add(nf)
                     submission_counter += 1
+                    return True
 
                 recovery_grace = None
 
