@@ -51,7 +51,8 @@ for engine in ("auto", "litellm"):
 assert len(transport.requests) == 1
 """
     result = subprocess.run([sys.executable, "-c", code], env={
-        "HOME": str(tmp_path), "PATH": os.environ.get("PATH", ""),
+        **os.environ,
+        "HOME": str(tmp_path),
         "LITELLM_LOCAL_MODEL_COST_MAP": "True", "PYTHON_DOTENV_DISABLED": "1",
     }, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
