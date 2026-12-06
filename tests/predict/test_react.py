@@ -492,6 +492,44 @@ def test_react_rejects_reserved_input_field_names(reserved):
         dspy.ReAct(f"{reserved}: str -> answer: str", tools=[])
 
 
+def test_react_rejects_duplicate_tool_names():
+    class Orders:
+        def search(self, query: str) -> str:
+            return f"orders:{query}"
+
+    class Customers:
+        def search(self, query: str) -> str:
+            return f"customers:{query}"
+
+    with pytest.raises(ValueError, match=r"Duplicate tool name\(s\) `search`.*dspy\.Tool\(func, name=\.\.\.\)"):
+        dspy.ReAct("question -> answer", tools=[Orders().search, Customers().search])
+
+    with pytest.raises(ValueError, match=r"Duplicate tool name\(s\) `<lambda>`"):
+        dspy.ReAct("question -> answer", tools=[lambda x: x, lambda y: y])
+
+    tool_a = dspy.Tool(Orders().search, name="search")
+    tool_b = dspy.Tool(Customers().search, name="search")
+    with pytest.raises(ValueError, match=r"Duplicate tool name\(s\) `search`"):
+        dspy.ReAct("question -> answer", tools=[tool_a, tool_b])
+
+    renamed = dspy.ReAct(
+        "question -> answer",
+        tools=[
+            dspy.Tool(Orders().search, name="search_orders"),
+            dspy.Tool(Customers().search, name="search_customers"),
+        ],
+    )
+    assert set(renamed.tools) == {"search_orders", "search_customers", "submit"}
+
+
+def test_react_rejects_reserved_submit_tool_name():
+    def submit(answer: str) -> str:
+        return answer
+
+    with pytest.raises(ValueError, match=r"`submit` is reserved by ReAct.*dspy\.Tool\(func, name=\.\.\.\)"):
+        dspy.ReAct("question -> answer", tools=[submit])
+
+
 def _lookup_turn(query):
     return {
         "next_thought": f"Look up {query}.",
