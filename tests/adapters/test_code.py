@@ -61,3 +61,29 @@ The code is a simple print statement.
 """
     code = dspy.Code(code=dirty_code_with_reasoning)
     assert code.code == "print('Hello, world!')"
+
+
+def test_code_with_triple_backtick_literal():
+    # https://github.com/stanfordnlp/dspy/issues/11027
+    code = dspy.Code(code='```python\nx = "```escape```"\nprint(x)\n```')
+    assert code.code == 'x = "```escape```"\nprint(x)'
+
+
+def test_code_with_multiple_fenced_blocks():
+    code = dspy.Code(code="```python\nprint('first')\n```\n\nSome text in between.\n\n```python\nprint('second')\n```")
+    assert code.code == "print('first')"
+
+
+def test_code_with_triple_backtick_literal_and_reasoning():
+    dirty_code = """
+The generated code is:
+```python
+x = "```escape```"
+print(x)
+```
+
+The reasoning is:
+The code prints the escaped string.
+"""
+    code = dspy.Code(code=dirty_code)
+    assert code.code == 'x = "```escape```"\nprint(x)'
