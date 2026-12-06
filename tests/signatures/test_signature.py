@@ -644,3 +644,11 @@ def test_predict_cloudpickle_roundtrip():
     loaded = pickle.loads(data)
 
     assert list(loaded.signature.fields.keys()) == ["question", "answer"]
+
+
+def test_empty_instructions_preserved():
+    sig = Signature("a, b -> c", "")
+    assert sig.instructions == ""
+
+    sig2 = Signature("a, b -> c", "Initial instructions").with_instructions("")
+    assert sig2.instructions == ""
