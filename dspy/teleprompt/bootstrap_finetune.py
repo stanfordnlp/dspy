@@ -66,7 +66,6 @@ class BootstrapFinetune(FinetuneTeleprompter):
         all_predictors_have_lms(student)
 
         logger.info("Bootstrapping data...")
-        trace_data = []
 
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
