@@ -76,6 +76,10 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         logger.info("Preparing the train data...")
         key_to_data = {}
+        # Traces are recorded from the teacher program(s), so calls are matched to a
+        # predictor by its index in the teacher. The teacher is a structural copy of
+        # the student, so its predictor index lines up with the student's.
+        program_for_traces = teachers[0]
         for pred_ind, pred in enumerate(student.predictors()):
             data_pred_ind = None if self.multitask else pred_ind
             if pred.lm is None:
@@ -88,7 +92,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
             if training_key not in key_to_data:
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind
+                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind, program=program_for_traces
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -164,7 +168,9 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None):
+    def _prepare_finetune_data(
+        self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None, program: Module | None = None
+    ):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
@@ -174,9 +180,21 @@ class BootstrapFinetune(FinetuneTeleprompter):
         data = []
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
+        # Map each predictor object to its index in the program. We match on which
+        # predictor made a call, not on the call's position in the trace. A
+        # predictor's position in an execution trace is the order the calls happened
+        # in, which only lines up with its index in the program when every predictor
+        # is called exactly once, in program order. Routes that call predictors a
+        # different number of times (e.g. a branch that skips or repeats a step)
+        # would otherwise get their calls routed to the wrong fine-tuning job.
+        program_predictors = list(program.predictors()) if program is not None else None
         for item in trace_data:
-            for trace_pred_ind, _ in enumerate(item["trace"]):
-                if pred_ind is None or trace_pred_ind == pred_ind:
+            for trace_pred_ind, (trace_pred, _, _) in enumerate(item["trace"]):
+                if program_predictors is not None:
+                    call_pred_ind = program_predictors.index(trace_pred)
+                else:
+                    call_pred_ind = trace_pred_ind
+                if pred_ind is None or call_pred_ind == pred_ind:
                     call_data = build_call_data_from_trace(
                         trace=item["trace"],
                         pred_ind=trace_pred_ind,

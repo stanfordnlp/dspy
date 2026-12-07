@@ -122,3 +122,52 @@ def test_prepare_finetune_data_includes_all_predictors_without_filter():
         {"inputs": {"input": "predictor-0"}, "outputs": {"output": "zero"}},
         {"inputs": {"input": "predictor-1"}, "outputs": {"output": "one"}},
     ]
+
+
+class RoutedProgram(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.preprocess = Predict("text -> result")
+        self.answer = Predict("text -> result")
+
+    def forward(self, text):
+        if text == "full":
+            self.preprocess(text="first-preprocess")
+            self.preprocess(text="second-preprocess")
+        self.answer(text=f"{text}-answer")
+
+
+def make_routed_program_trace():
+    # The `full` route calls preprocess twice before answer; the `short` route
+    # calls only answer. A call's position in the trace therefore doesn't match
+    # the predictor's index in the program.
+    program = RoutedProgram()
+    return program, [
+        {
+            "trace": [
+                (program.preprocess, {"text": "first-preprocess"}, {"result": "preprocess result"}),
+                (program.preprocess, {"text": "second-preprocess"}, {"result": "preprocess result"}),
+                (program.answer, {"text": "full-answer"}, {"result": "answer result"}),
+            ]
+        },
+        {
+            "trace": [
+                (program.answer, {"text": "short-answer"}, {"result": "answer result"}),
+            ]
+        },
+    ]
+
+
+def test_prepare_finetune_data_routes_by_predictor_identity_not_call_position():
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    program, trace_data = make_routed_program_trace()
+
+    preprocess_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=0, program=program
+    )
+    answer_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, program=program
+    )
+
+    assert [d["inputs"]["text"] for d in preprocess_data] == ["first-preprocess", "second-preprocess"]
+    assert [d["inputs"]["text"] for d in answer_data] == ["full-answer", "short-answer"]
