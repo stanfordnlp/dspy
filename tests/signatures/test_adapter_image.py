@@ -486,7 +486,7 @@ def test_canonical_factories_do_not_warn(tmp_path):
     with pytest.MonkeyPatch.context() as monkeypatch:
         response = type("Response", (), {"content": b"pngdata", "headers": {"Content-Type": "image/png"}})()
         response.raise_for_status = lambda: None
-        monkeypatch.setattr("dspy.adapters.types.image.requests.get", lambda *args, **kwargs: response)
+        monkeypatch.setattr("requests.get", lambda *args, **kwargs: response)
         dspy.Image.from_url("https://example.com/dog.jpg")
 
     with warnings.catch_warnings():
