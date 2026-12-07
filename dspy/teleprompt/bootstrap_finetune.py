@@ -71,15 +71,14 @@ class BootstrapFinetune(FinetuneTeleprompter):
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
         num_threads = self.num_threads or dspy.settings.num_threads
-        for t in teachers:
-            trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
+        # Keep each trace tagged with the teacher that produced it, so calls can be
+        # matched against that teacher's own predictors further down.
+        trace_data = []
+        for teacher_ind, t in enumerate(teachers):
+            trace_data += [(teacher_ind, item) for item in bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)]
 
         logger.info("Preparing the train data...")
         key_to_data = {}
-        # Traces are recorded from the teacher program(s), so calls are matched to a
-        # predictor by its index in the teacher. The teacher is a structural copy of
-        # the student, so its predictor index lines up with the student's.
-        program_for_traces = teachers[0]
         for pred_ind, pred in enumerate(student.predictors()):
             data_pred_ind = None if self.multitask else pred_ind
             if pred.lm is None:
@@ -92,7 +91,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
             if training_key not in key_to_data:
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind, program=program_for_traces
+                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind, teachers=teachers
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -169,39 +168,67 @@ class BootstrapFinetune(FinetuneTeleprompter):
         return key_to_lm
 
     def _prepare_finetune_data(
-        self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None, program: Module | None = None
+        self,
+        trace_data: list,
+        lm: LM,
+        pred_ind: int | None = None,
+        teachers: list[Module] | None = None,
+        program: Module | None = None,
     ):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
-            trace_data = [d for d in trace_data if d["score"]]
+            trace_data = [d for d in trace_data if (d[1] if isinstance(d, tuple) else d)["score"]]
             logger.info(f"After filtering with the metric, {len(trace_data)} examples remain")
 
         data = []
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
-        # Map each predictor object to its index in the program. We match on which
-        # predictor made a call, not on the call's position in the trace. A
-        # predictor's position in an execution trace is the order the calls happened
-        # in, which only lines up with its index in the program when every predictor
-        # is called exactly once, in program order. Routes that call predictors a
-        # different number of times (e.g. a branch that skips or repeats a step)
-        # would otherwise get their calls routed to the wrong fine-tuning job.
-        program_predictors = list(program.predictors()) if program is not None else None
+        # When filtering down to a single predictor's calls, match on which predictor
+        # made the call rather than on the call's position in the trace. A predictor's
+        # position in an execution trace is the order the calls happened in, which only
+        # lines up with its index in the program when every predictor is called exactly
+        # once, in program order. Routes that call predictors a different number of
+        # times (e.g. a branch that skips or repeats a step) would otherwise get their
+        # calls routed to the wrong fine-tuning job.
+        #
+        # Each trace is recorded from one teacher, so a call is looked up in that
+        # teacher's own predictors. With no predictor filter there's nothing to match,
+        # and the lookup is skipped entirely -- wrapper modules like BestOfN and Refine
+        # run copied predictors that only exist inside the trace, so they must not be
+        # treated as missing from the program.
+        def resolve_programs():
+            if teachers is not None:
+                return teachers
+            return [program] if program is not None else None
+
+        programs = resolve_programs()
         for item in trace_data:
-            for trace_pred_ind, (trace_pred, _, _) in enumerate(item["trace"]):
-                if program_predictors is not None:
-                    call_pred_ind = program_predictors.index(trace_pred)
-                else:
-                    call_pred_ind = trace_pred_ind
-                if pred_ind is None or call_pred_ind == pred_ind:
-                    call_data = build_call_data_from_trace(
-                        trace=item["trace"],
-                        pred_ind=trace_pred_ind,
-                        adapter=adapter,
-                        exclude_demos=self.exclude_demos,
-                    )
-                    data.append(call_data)
+            if isinstance(item, tuple):
+                # Tagged traces always come with their source teachers.
+                teacher_ind, trace_item = item
+                program_predictors = list(programs[teacher_ind].predictors()) if programs else None
+            else:
+                trace_item = item
+                program_predictors = list(programs[0].predictors()) if programs else None
+            for trace_pred_ind, (trace_pred, _, _) in enumerate(trace_item["trace"]):
+                if pred_ind is not None:
+                    if program_predictors is not None:
+                        # Match the call to the predictor that made it.
+                        if program_predictors.index(trace_pred) != pred_ind:
+                            continue
+                    elif trace_pred_ind != pred_ind:
+                        # No program to resolve predictors against; fall back to the
+                        # call's position, which holds for single-call-per-predictor
+                        # programs.
+                        continue
+                call_data = build_call_data_from_trace(
+                    trace=trace_item["trace"],
+                    pred_ind=trace_pred_ind,
+                    adapter=adapter,
+                    exclude_demos=self.exclude_demos,
+                )
+                data.append(call_data)
 
         import random
 
