@@ -127,6 +127,35 @@ def test_exception_args(pooled_interpreter):
         interpreter.execute(code)
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ('{"a": 1}[:3]', r"KeyError: \['slice\(None, 3, None\)'\]"),
+        ("raise ValueError({(1, 2): 'bad'})", r"ValueError: \[\"\{\(1, 2\): 'bad'\}\"\]"),
+        ("x = []; x.append(x); raise ValueError(x)", r"ValueError: \['\[\[\.\.\.\]\]'\]"),
+        (
+            "class Bad:\n    def __repr__(self):\n        raise RuntimeError\nraise ValueError(Bad())",
+            r"ValueError: \['<[\w.]*Bad object at 0x[0-9a-f]+>'\]",
+        ),
+    ],
+)
+def test_exception_with_unserializable_args_is_recoverable(pooled_interpreter, code, expected):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=expected):
+        interpreter.execute(code)
+    assert interpreter.execute("2 + 2") == 4
+
+
+def test_unserializable_result_does_not_report_stale_exception_args(pooled_interpreter):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=r"ValueError: \['old'\]"):
+        interpreter.execute("raise ValueError('old')")
+    with pytest.raises(CodeExecutionError, match="BigInt") as exc_info:
+        interpreter.execute("1 << 100")
+    assert "old" not in str(exc_info.value)
+    assert interpreter.execute("2 + 2") == 4
+
+
 def test_generated_exception_name_cannot_spoof_interpreter_failure(pooled_interpreter):
     interpreter = pooled_interpreter
     with pytest.raises(CodeExecutionError, match="CodeInterpreterError"):
