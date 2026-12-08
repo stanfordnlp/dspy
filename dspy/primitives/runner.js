@@ -529,7 +529,9 @@ while (true) {
 
       // Get error args for other exception types
       let errorArgs = [];
-      if (errorType !== "SyntaxError") {
+      // JS errors (e.g. JSON.stringify failing on a BigInt result) have no error.type;
+      // sys.last_exc would be unset or belong to an earlier execution.
+      if (error.type && errorType !== "SyntaxError") {
         // Only python exceptions have args.
         const last_exception_args = pyodide.globals.get("last_exception_args");
         // Regarding https://pyodide.org/en/stable/usage/type-conversions.html#type-translations-errors,

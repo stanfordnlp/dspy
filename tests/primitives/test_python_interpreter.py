@@ -146,6 +146,16 @@ def test_exception_with_unserializable_args_is_recoverable(pooled_interpreter, c
     assert interpreter.execute("2 + 2") == 4
 
 
+def test_unserializable_result_does_not_report_stale_exception_args(pooled_interpreter):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=r"ValueError: \['old'\]"):
+        interpreter.execute("raise ValueError('old')")
+    with pytest.raises(CodeExecutionError, match="BigInt") as exc_info:
+        interpreter.execute("1 << 100")
+    assert "old" not in str(exc_info.value)
+    assert interpreter.execute("2 + 2") == 4
+
+
 def test_generated_exception_name_cannot_spoof_interpreter_failure(pooled_interpreter):
     interpreter = pooled_interpreter
     with pytest.raises(CodeExecutionError, match="CodeInterpreterError"):
