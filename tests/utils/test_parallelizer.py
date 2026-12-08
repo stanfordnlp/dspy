@@ -1,4 +1,5 @@
 import collections
+import logging
 import threading
 import time
 from unittest import mock
@@ -697,3 +698,24 @@ def test_none_returning_tasks_are_counted_as_complete(num_threads):
 
     assert results == [None] * len(data)
     assert update_progress.call_args == mock.call(mock.ANY, len(data), len(data))
+
+
+@pytest.mark.parametrize("num_threads", [1, 2])
+def test_provide_traceback_logs_exception_stack(caplog, num_threads):
+    """Failed items should log their real stack trace rather than NoneType: None."""
+
+    def failing_task(_item):
+        raise ValueError("boom")
+
+    executor = ParallelExecutor(
+        num_threads=num_threads,
+        provide_traceback=True,
+        max_errors=5,
+        disable_progress_bar=True,
+    )
+    with caplog.at_level(logging.ERROR, logger="dspy.utils.parallelizer"):
+        executor.execute(failing_task, [1])
+
+    assert "NoneType: None" not in caplog.text
+    assert "failing_task" in caplog.text
+    assert "ValueError: boom" in caplog.text

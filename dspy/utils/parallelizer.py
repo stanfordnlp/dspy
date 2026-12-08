@@ -99,7 +99,8 @@ class ParallelExecutor:
             if self.error_count >= self.max_errors:
                 self.cancel_jobs.set()
         if self.provide_traceback:
-            logger.error(f"Error for {item}: {e}\n{traceback.format_exc()}")
+            formatted_tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+            logger.error(f"Error for {item}: {e}\n{formatted_tb}")
         else:
             logger.error(f"Error for {item}: {e}. Set `provide_traceback=True` for traceback.")
 
