@@ -8,6 +8,7 @@ import pytest
 
 import dspy
 from dspy import InputField, OutputField, Signature, infer_prefix
+from dspy.signatures.signature import make_signature
 from dspy.utils.dummies import DummyLM
 
 
@@ -67,6 +68,20 @@ def test_with_signature():
     signature2 = signature1.with_instructions("This is a test")
     assert signature2.instructions == "This is a test"
     assert signature1 is not signature2, "The type should be immutable"
+
+
+def test_empty_instructions_preserved():
+    sig_direct = Signature("a -> b", "")
+    assert sig_direct.instructions == ""
+
+    sig_with = Signature("a -> b", "Non-empty").with_instructions("")
+    assert sig_with.instructions == ""
+
+    sig_make = make_signature("a -> b", instructions="")
+    assert sig_make.instructions == ""
+
+    # None still falls back to default instructions
+    assert make_signature("a -> b", instructions=None).instructions != ""
 
 
 def test_append_instructions():
