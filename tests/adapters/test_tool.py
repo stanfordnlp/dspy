@@ -1129,3 +1129,19 @@ def test_tool_calls_none_reaches_empty_tool_calls_semantics():
             raised = e
     assert raised is not None
     assert "empty_tool_calls" in str(raised), f"expected empty_tool_calls semantics, got: {raised}"
+
+
+def test_tool_call_execute_does_not_mutate_args():
+    def mutate_args(items: list[str], meta: dict[str, int]) -> str:
+        items.append("mutated")
+        meta["extra"] = 99
+        return f"count={len(items)}"
+
+    tool_call = dspy.ToolCalls.ToolCall(
+        name="mutate_args",
+        args={"items": ["orig"], "meta": {"k": 1}},
+    )
+    result = tool_call.execute(functions=[dspy.Tool(mutate_args)])
+
+    assert result == "count=2"
+    assert tool_call.args == {"items": ["orig"], "meta": {"k": 1}}
