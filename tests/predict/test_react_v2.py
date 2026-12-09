@@ -387,10 +387,8 @@ def test_react_v2_resolves_default_factory_before_first_turn():
 
     assert pred.history.messages[0]["x"] == 4
     first_call_messages = lm.history[0]["messages"]
-    rendered = "
-".join(str(message.get("content")) for message in first_call_messages)
-    assert "[[ ## x ## ]]
-4" in rendered
+    rendered = "\n".join(str(message.get("content")) for message in first_call_messages)
+    assert "[[ ## x ## ]]\n4" in rendered
 
 
 def test_react_v2_does_not_reinsert_static_default_on_later_turns():
@@ -422,9 +420,6 @@ def test_react_v2_does_not_reinsert_static_default_on_later_turns():
 
     assert pred.history.messages[0]["x"] == 99
     second_call_messages = lm.history[1]["messages"]
-    rendered = "
-".join(str(message.get("content")) for message in second_call_messages)
-    assert "[[ ## x ## ]]
-4" not in rendered
-    assert "[[ ## x ## ]]
-99" in rendered
+    rendered = "\n".join(str(message.get("content")) for message in second_call_messages)
+    assert "[[ ## x ## ]]\n4" not in rendered
+    assert "[[ ## x ## ]]\n99" in rendered
