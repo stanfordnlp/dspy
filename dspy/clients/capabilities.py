@@ -144,7 +144,7 @@ def _litellm_capabilities(lm, selection):
         params = litellm.get_supported_openai_params(model=model, custom_llm_provider=provider)
         supports_schema = (
             False
-            if provider == "deepseek" or model.startswith("deepseek/")
+            if provider == "deepseek" or model.startswith(("deepseek/", "openrouter/deepseek/"))
             else bool(litellm.supports_response_schema(model=model, custom_llm_provider=provider))
         )
         return Capabilities(

@@ -103,6 +103,9 @@ async def test_concurrent_planning_scopes_are_isolated(metadata, monkeypatch):
 
 @pytest.mark.parametrize("engine", ["auto", "litellm"])
 def test_deepseek_uses_json_object_instead_of_json_schema(engine):
+    if engine == "litellm":
+        pytest.importorskip("litellm")
+
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -166,3 +169,25 @@ def test_deepseek_uses_json_object_instead_of_json_schema(engine):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_openrouter_deepseek_disables_response_schema(metadata, monkeypatch):
+    from types import SimpleNamespace
+
+    native_lm = dspy.LM("openrouter/deepseek/deepseek-chat", engine="auto", api_key="k", api_base="https://example.invalid")
+    assert not native_lm.supports_response_schema
+    native_lm.close()
+
+    fake_litellm = SimpleNamespace(
+        get_supported_openai_params=lambda **kwargs: ["response_format"],
+        supports_function_calling=lambda **kwargs: True,
+        supports_reasoning=lambda *args, **kwargs: False,
+        supports_response_schema=lambda **kwargs: True,
+    )
+    monkeypatch.setattr("dspy.clients._litellm.get_litellm", lambda feature=None: fake_litellm)
+
+    deepseek_lm = dspy.LM("openrouter/deepseek/deepseek-chat", engine="litellm")
+    assert not deepseek_lm.supports_response_schema
+
+    openai_lm = dspy.LM("openrouter/openai/gpt-4o", engine="litellm")
+    assert openai_lm.supports_response_schema
