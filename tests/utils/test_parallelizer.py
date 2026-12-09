@@ -210,6 +210,32 @@ def test_straggler_resubmitted_at_most_once_per_item():
     assert calls[0] <= 2, f"straggler resubmitted more than once (invoked {calls[0]} times)"
 
 
+def test_failed_item_does_not_block_straggler_completion():
+    """A failed example counts as done: with a failure present, a resubmitted
+    straggler finishing must end the run instead of waiting on the hung original."""
+    attempts = collections.Counter()
+    lock = threading.Lock()
+
+    def task(item):
+        with lock:
+            attempts[item] += 1
+        if item == "fail":
+            raise ValueError("parse error")
+        if item == "slow" and attempts[item] == 1:
+            time.sleep(30)
+        return item
+
+    data = ["ok", "slow", "fail"]
+    executor = ParallelExecutor(num_threads=3, max_errors=10, timeout=0.2, straggler_limit=1, disable_progress_bar=True)
+    start = time.time()
+    results = executor.execute(task, data)
+    elapsed = time.time() - start
+
+    assert elapsed < 10, f"run took {elapsed:.0f}s, it kept waiting on the hung original call"
+    assert results == ["ok", "slow", None]
+    assert executor.failed_indices == [2]
+
+
 def test_timeout_zero_disables_straggler_resubmission():
     """With timeout=0, straggler resubmission is disabled: a slow task is invoked
     exactly once and the eval still completes."""
