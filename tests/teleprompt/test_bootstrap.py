@@ -152,6 +152,14 @@ def test_compile_with_predict_instances():
     assert hasattr(compiled_student, "_compiled") and compiled_student._compiled, "Student compilation flag not set"
 
 
+def test_compile_with_empty_trainset_raises_value_error():
+    bootstrap = BootstrapFewShot(metric=simple_metric)
+
+    with dspy.context(lm=DummyLM([])):
+        with pytest.raises(ValueError, match=r"Trainset cannot be empty\."):
+            bootstrap.compile(SimpleModule("question -> answer"), trainset=[])
+
+
 def test_bootstrap_effectiveness():
     # This test verifies if the bootstrapping process improves the student's predictions
     student = SimpleModule("input -> output")
