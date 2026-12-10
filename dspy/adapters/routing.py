@@ -14,15 +14,31 @@ def _has_extraction_field_overrides(fields) -> bool:
     )
 
 
+def _is_cleared_extraction_fields(signature, fields) -> bool:
+    from dspy.adapters.types.decision import decision_type
+
+    return bool(fields) and all(
+        name in signature.output_fields
+        and isinstance(cfg, dict)
+        and not cfg
+        and decision_type(signature.output_fields[name]) is None
+        for name, cfg in fields.items()
+    )
+
+
 def validate_predict_fields(signature, fields) -> None:
     """Validate ``Predict.fields`` for either extraction calibration or decision calibration."""
     if not fields:
         return
     if not isinstance(fields, dict):
         raise ValueError("Predict `fields` must be a mapping of output names to configuration.")
-    if _has_extraction_field_overrides(fields):
-        from dspy.adapters.extraction import validate_extraction_fields
+    from dspy.adapters.extraction import has_extraction_annotations, validate_extraction_fields
 
+    if (
+        _has_extraction_field_overrides(fields)
+        or has_extraction_annotations(signature)
+        or _is_cleared_extraction_fields(signature, fields)
+    ):
         validate_extraction_fields(signature, fields)
         return
     DecisionState(signature, fields)
@@ -52,8 +68,9 @@ def resolve_adapter(lm, adapter, signature, fields, declared_signature=None):
 
     is_extraction_sig = has_extraction_annotations(signature)
     is_extraction_fields = _has_extraction_field_overrides(fields)
+    is_cleared_extraction = isinstance(fields, dict) and _is_cleared_extraction_fields(signature, fields)
     system_one = getattr(lm, "supports_decision_requests", False) is True
-    decision_fields = {} if is_extraction_fields else fields
+    decision_fields = {} if (is_extraction_fields or is_extraction_sig or is_cleared_extraction) else fields
     state = DecisionState(signature, decision_fields, system_one=system_one, declared_signature=declared_signature)
     for name, field in signature.output_fields.items():
         if name not in state.types and any(
