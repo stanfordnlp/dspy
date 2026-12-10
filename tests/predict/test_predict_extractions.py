@@ -261,6 +261,31 @@ def test_predict_fields_null_threshold_and_save_load_roundtrip(tmp_path):
     assert pred_null.po.guess == "PO-42"
     assert len(engine.requests) == 1  # DSPy cache reused across threshold change!
 
+    # Clearing a threshold to {} still saves, reloads, and runs on both native and generative LMs.
+    reloaded.fields["po"] = {}
+    cleared_path = tmp_path / "po_cleared.json"
+    reloaded.save(cleared_path)
+    cleared = dspy.Predict(PoSig)
+    cleared.load(cleared_path)
+    assert cleared.fields == {"po": {}}
+    with dspy.context(lm=DummyLM([{"po": None}]), adapter=JSONAdapter()):
+        cleared_gen = cleared(document="No clear PO")
+    assert cleared_gen.po.value is None
+
+    # Plain signature with cleared threshold entry {} also saves and runs cleanly.
+    class PlainPoSigSave(dspy.Signature):
+        document: str = dspy.InputField()
+        po: str | None = dspy.OutputField()
+
+    plain_cleared = dspy.Predict(PlainPoSigSave)
+    plain_cleared.fields["po"] = {}
+    plain_path = tmp_path / "plain_cleared.json"
+    plain_cleared.save(plain_path)
+    plain_reloaded = dspy.Predict(PlainPoSigSave)
+    plain_reloaded.load(plain_path)
+    with dspy.context(lm=DummyLM([{"po": None}]), adapter=JSONAdapter()):
+        assert plain_reloaded(document="doc").po is None
+
     # Native demos should unwrap Extracted (no stale span/p_null leaked into prompt).
     sent_text = "".join(p.text for p in engine.requests[0].messages[0].parts if isinstance(p, TextPart))
     assert "span" not in sent_text
