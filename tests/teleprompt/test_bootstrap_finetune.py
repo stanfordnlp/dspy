@@ -220,3 +220,21 @@ def test_prepare_finetune_data_skips_lookup_without_filter():
             "copied",
         ]
     )
+
+
+def test_prepare_finetune_data_skips_wrapper_copied_predictors_when_filtered():
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    program, raw_trace_data = make_routed_program_trace()
+
+    # A wrapper module (BestOfN, Refine, ...) runs copied predictors that only exist
+    # inside the trace. Under a predictor filter the identity lookup must skip them
+    # instead of raising ValueError, and keep the calls that do belong to the target.
+    foreign = Predict("text -> result")
+    trace_data = [(0, item) for item in raw_trace_data]
+    trace_data.append((0, {"trace": [(foreign, {"text": "copied"}, {"result": "copied result"})]}))
+
+    answer_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, teachers=[program]
+    )
+
+    assert [d["inputs"]["text"] for d in answer_data] == ["full-answer", "short-answer"]

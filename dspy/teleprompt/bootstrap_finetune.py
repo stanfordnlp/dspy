@@ -213,6 +213,12 @@ class BootstrapFinetune(FinetuneTeleprompter):
             for trace_pred_ind, (trace_pred, _, _) in enumerate(trace_item["trace"]):
                 if pred_ind is not None:
                     if program_predictors is not None:
+                        # Wrapper modules (BestOfN, Refine, ...) run copied predictors
+                        # that live only inside the trace, so a call from one of them
+                        # can't belong to any program predictor -- skip it rather than
+                        # let the identity lookup raise.
+                        if trace_pred not in program_predictors:
+                            continue
                         # Match the call to the predictor that made it.
                         if program_predictors.index(trace_pred) != pred_ind:
                             continue
