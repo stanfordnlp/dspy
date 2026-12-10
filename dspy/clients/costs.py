@@ -4,6 +4,7 @@ Unknown pricing is not zero. Hosted tools and unmodelled billing dimensions
 return no estimate instead of claiming a complete bill from token prices alone.
 """
 
+import math
 import re
 
 from dspy.clients.model_metadata import model_info, rate, source_info
@@ -39,6 +40,27 @@ def _estimate_cost(response, *, provider, requested_model, request=None, namespa
     if namespaces is None and reported is not None:
         return reported, {"kind": "reported", "currency": "USD", "source": "litellm",
                           "field": "_hidden_params.response_cost"}
+    from dspy.clients.backend_selection import extraction_envelope
+
+    envelope = extraction_envelope(response)
+    if envelope is not None:
+        extraction_meta, envelope_key = envelope
+        if isinstance(extraction_meta.get("usage"), dict):
+            extraction_cost = extraction_meta["usage"].get("cost")
+            if (
+                extraction_cost is not None
+                and not isinstance(extraction_cost, bool)
+                and isinstance(extraction_cost, (int, float))
+                and math.isfinite(extraction_cost)
+                and extraction_cost >= 0
+            ):
+                source = str(extraction_meta.get("provider") or provider or envelope_key).lower()
+                return float(extraction_cost), {
+                    "kind": "reported",
+                    "currency": "USD",
+                    "source": source,
+                    "field": f"{envelope_key}.usage.cost",
+                }
 
     if provider is None:
         return unknown("custom engine has no pricing provider")
