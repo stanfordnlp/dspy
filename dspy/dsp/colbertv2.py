@@ -4,6 +4,7 @@ import requests
 
 from dspy.clients.cache import request_cache
 from dspy.dsp.utils import dotdict
+from dspy.utils.callback import with_callbacks
 
 # TODO: Ideally, this takes the name of the index and looks up its port.
 
@@ -20,6 +21,7 @@ class ColBERTv2:
         self.post_requests = post_requests
         self.url = f"{url}:{port}" if port else url
 
+    @with_callbacks
     def __call__(
         self,
         query: str,

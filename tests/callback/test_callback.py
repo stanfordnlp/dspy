@@ -1,11 +1,20 @@
 import asyncio
+import contextvars
+import threading
 import time
 
 import cloudpickle
+import numpy as np
 import pytest
 
 import dspy
-from dspy.utils.callback import ACTIVE_CALL_ID, BaseCallback, with_callbacks
+from dspy.utils.callback import (
+    ACTIVE_CALL_ID,
+    BaseCallback,
+    register_callback,
+    unregister_callback,
+    with_callbacks,
+)
 from dspy.utils.callback_context import _bind_active_call_id
 from dspy.utils.dummies import DummyLM
 
@@ -55,6 +64,12 @@ class MyCallback(BaseCallback):
 
     def on_tool_end(self, call_id, outputs, exception):
         self.calls.append({"handler": "on_tool_end", "outputs": outputs, "exception": exception})
+
+    def on_embedding_start(self, call_id, instance, inputs):
+        self.calls.append({"handler": "on_embedding_start", "instance": instance, "inputs": inputs})
+
+    def on_embedding_end(self, call_id, outputs, exception):
+        self.calls.append({"handler": "on_embedding_end", "outputs": outputs, "exception": exception})
 
 
 def test_bind_active_call_id_restores_context_after_exception():
@@ -424,3 +439,132 @@ def test_active_id():
     assert len(set(callback.call_ids)) == 3
     parent_call_id = callback.call_ids[0]
     assert callback.parent_call_ids == [None, parent_call_id, parent_call_id]
+
+
+def test_registered_callback_survives_configure_and_context():
+    callback = MyCallback()
+    context_callback = MyCallback()
+
+    class MyModule(dspy.Module):
+        def forward(self, x):
+            return x
+
+    # Register from another thread: the registry is process-wide, unlike thread-local settings.
+    thread = threading.Thread(target=lambda: register_callback(callback))
+    thread.start()
+    thread.join()
+    register_callback(callback)
+    try:
+        dspy.configure(callbacks=[])
+        with dspy.context(callbacks=[context_callback]):
+            MyModule()(x=1)
+    finally:
+        unregister_callback(callback)
+
+    # Registering twice still runs the callback once per call.
+    assert [call["handler"] for call in callback.calls] == ["on_module_start", "on_module_end"]
+    assert [call["handler"] for call in context_callback.calls] == ["on_module_start", "on_module_end"]
+
+    MyModule()(x=2)
+    assert len(callback.calls) == 2
+
+
+def test_end_callbacks_unwind_contextvars_in_reverse_order():
+    span = contextvars.ContextVar("span", default=None)
+    events = []
+
+    class SpanCallback(BaseCallback):
+        def __init__(self, name):
+            self.name = name
+            self.tokens = {}
+
+        def on_module_start(self, call_id, instance, inputs):
+            events.append(f"start {self.name}")
+            self.tokens[call_id] = span.set(self.name)
+
+        def on_module_end(self, call_id, outputs, exception):
+            events.append(f"end {self.name} (span={span.get()})")
+            span.reset(self.tokens.pop(call_id))
+
+    class MyModule(dspy.Module):
+        def forward(self):
+            return span.get()
+
+    registered, global_, local = SpanCallback("registered"), SpanCallback("global"), SpanCallback("local")
+    dspy.configure(callbacks=[global_])
+    module = MyModule(callbacks=[local])
+
+    register_callback(registered)
+    try:
+        assert module() == "local"
+    finally:
+        unregister_callback(registered)
+
+    assert events == [
+        "start registered",
+        "start global",
+        "start local",
+        "end local (span=local)",
+        "end global (span=global)",
+        "end registered (span=registered)",
+    ]
+    assert span.get() is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_embedder_callbacks(asynchronous):
+    def embed(texts):
+        return [[float(len(text)), 1.0] for text in texts]
+
+    local_callback = MyCallback()
+    global_callback = MyCallback()
+    embedder = dspy.Embedder(embed, caching=False, callbacks=[local_callback])
+
+    with dspy.context(callbacks=[global_callback]):
+        if asynchronous:
+            result = await embedder.acall(["hi", "hello"], batch_size=1)
+        else:
+            result = embedder(["hi", "hello"], batch_size=1)
+
+    for callback in (global_callback, local_callback):
+        assert [call["handler"] for call in callback.calls] == ["on_embedding_start", "on_embedding_end"]
+        assert callback.calls[0]["instance"] is embedder
+        assert callback.calls[0]["inputs"] == {
+            "inputs": ["hi", "hello"],
+            "batch_size": 1,
+            "caching": None,
+            "kwargs": {},
+        }
+        assert callback.calls[1]["outputs"] is result
+        assert callback.calls[1]["exception"] is None
+    assert result.tolist() == [[2.0, 1.0], [5.0, 1.0]]
+
+
+def test_retriever_callbacks(monkeypatch):
+    def embed(texts):
+        return np.array([[1.0, 0.0] if "cat" in text else [0.0, 1.0] for text in texts])
+
+    local_callback = MyCallback()
+    global_callback = MyCallback()
+    dspy.configure(callbacks=[global_callback])
+
+    retriever = dspy.retrievers.Embeddings(corpus=["cat", "dog"], embedder=embed, k=1, callbacks=[local_callback])
+    retrieved = retriever("cat")
+
+    monkeypatch.setattr("dspy.dsp.colbertv2.colbertv2_get_request", lambda url, query, k: [{"long_text": "doc"}])
+    colbert = dspy.ColBERTv2(url="http://test")
+    passages = colbert("query", k=1, simplify=True)
+
+    assert retrieved.passages == ["cat"]
+    assert passages == ["doc"]
+    assert [call["handler"] for call in local_callback.calls] == ["on_module_start", "on_module_end"]
+    assert local_callback.calls[0]["inputs"] == {"query": "cat"}
+    assert [(call["handler"], call.get("instance")) for call in global_callback.calls] == [
+        ("on_module_start", retriever),
+        ("on_module_end", None),
+        ("on_module_start", colbert),
+        ("on_module_end", None),
+    ]
+    assert global_callback.calls[2]["inputs"] == {"query": "query", "k": 1, "simplify": True}
+    assert global_callback.calls[3]["outputs"] == ["doc"]
