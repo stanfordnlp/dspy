@@ -212,7 +212,8 @@ def test_real_interpreter_callbacks_preserve_lazy_startup_tool_nesting_and_final
     assert observed == [
         (source, handler)
         for handler in expected_handlers
-        for source in ("global", "instance")
+        # End handlers unwind in reverse order of start handlers.
+        for source in (("instance", "global") if handler.endswith("_end") else ("global", "instance"))
     ]
     first_execute, startup_start, startup_end, tool_start, tool_end, first_end = instance_callback.events[:6]
     second_execute, second_end, shutdown_start, shutdown_end = instance_callback.events[6:]
