@@ -100,8 +100,15 @@ async def test_with_callbacks_wrappers_round_trip_through_cloudpickle():
     sync_fn = cloudpickle.loads(cloudpickle.dumps(with_callbacks(lambda self: "sync")))
     async_fn = cloudpickle.loads(cloudpickle.dumps(with_callbacks(async_fn)))
 
-    assert sync_fn(object()) == "sync"
-    assert await async_fn(object()) == "async"
+    # Loaded wrappers must read the live registry, not a snapshot taken when they were pickled.
+    callback = MyCallback()
+    register_callback(callback)
+    try:
+        assert sync_fn(object()) == "sync"
+        assert await async_fn(object()) == "async"
+    finally:
+        unregister_callback(callback)
+    assert [call["handler"] for call in callback.calls] == ["on_module_start", "on_module_end"] * 2
 
 
 @pytest.mark.parametrize(

@@ -415,15 +415,6 @@ def with_callbacks(fn: F) -> F:
             except Exception as e:
                 logger.warning(f"Error when applying callback {callback}'s end handler on function {fn.__name__}: {e}.")
 
-    def _get_active_callbacks(instance: object) -> list[BaseCallback]:
-        """Get combined registered, global, and instance-level callbacks."""
-        callbacks: list[BaseCallback] = [
-            *_REGISTERED_CALLBACKS,
-            *dspy.settings.get("callbacks", []),
-            *getattr(instance, "callbacks", []),
-        ]
-        return callbacks
-
     if inspect.iscoroutinefunction(fn):
 
         @functools.wraps(fn)
@@ -487,6 +478,17 @@ def with_callbacks(fn: F) -> F:
 
         sync_wrapper.__dict__["__dspy_with_callbacks__"] = True
         return cast(F, sync_wrapper)
+
+
+def _get_active_callbacks(instance: object) -> list[BaseCallback]:
+    """Get combined registered, global, and instance-level callbacks."""
+    # Module level so cloudpickled wrappers reference it and read the live registry.
+    callbacks: list[BaseCallback] = [
+        *_REGISTERED_CALLBACKS,
+        *dspy.settings.get("callbacks", []),
+        *getattr(instance, "callbacks", []),
+    ]
+    return callbacks
 
 
 def _get_on_start_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
