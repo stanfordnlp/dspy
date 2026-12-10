@@ -246,7 +246,9 @@ def _select_engine(lm, call, asynchronous):
         try:
             backend.plan(call.request)
         except UnsupportedFeatureError:
-            if binding is not None:
+            from dspy.clients.backend_selection import dialect_spec_for
+
+            if binding is not None or dialect_spec_for(resolution.provider, _definitions(lm._providers)) is not None:
                 raise
             return compatibility_engine()
     return backend, resolution.provider
