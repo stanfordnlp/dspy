@@ -2,6 +2,7 @@ import copy
 import inspect
 import logging
 import os
+import pickle
 import threading
 from functools import wraps
 from hashlib import sha256
@@ -133,7 +134,7 @@ class Cache:
 
             try:
                 response = self.disk_cache.get(key)
-            except DeserializationError:
+            except (DeserializationError, pickle.PickleError):
                 logger.debug("Failed to deserialize disk cache entry %s", key)
                 self.disk_cache.delete(key)
                 return None
