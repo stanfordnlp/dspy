@@ -510,6 +510,30 @@ def test_restricted_and_unrestricted_share_wire_format(tmp_path):
     assert restricted.get(request) == {"value": "hello"}
 
 
+@pytest.mark.parametrize("nested, size", [(False, 3), (True, 3), (False, 10000)])
+def test_restricted_array_is_a_miss_when_cache_reopened_unrestricted(tmp_path, nested, size):
+    np = pytest.importorskip("numpy")
+    request = {"model": "test", "prompt": "array"}
+    restricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=tmp_path, restrict_pickle=True,
+    )
+    array = np.arange(size)
+    restricted.put(request, {"embedding": array} if nested else array)
+    restricted.put({"prompt": "plain"}, {"value": "still readable"})
+    key = restricted.cache_key(request)
+    restricted.disk_cache.close()
+
+    unrestricted = Cache(
+        enable_disk_cache=True, enable_memory_cache=False,
+        disk_cache_dir=tmp_path, restrict_pickle=False,
+    )
+    assert key in unrestricted.disk_cache
+    assert unrestricted.get(request) is None
+    assert key not in unrestricted.disk_cache
+    assert unrestricted.get({"prompt": "plain"}) == {"value": "still readable"}
+
+
 @dataclass
 class _UnlistedDataclass:
     value: int

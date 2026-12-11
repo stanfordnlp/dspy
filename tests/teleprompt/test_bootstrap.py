@@ -290,3 +290,26 @@ def test_metric_threshold_none_uses_metric_value_as_success(metric_value, expect
     )
 
     assert len(compiled_student.predictor.demos) == expected_demos
+
+
+@pytest.mark.extra
+@pytest.mark.parametrize("override, expected_demos", [({}, 2), ({"max_demos": 1}, 1)], ids=["documented", "explicit"])
+def test_optuna_compile_uses_constructor_demo_limit_when_omitted(override, expected_demos):
+    pytest.importorskip("optuna")
+    from dspy.teleprompt import BootstrapFewShotWithOptuna
+
+    optimizer = BootstrapFewShotWithOptuna(
+        metric=simple_metric,
+        max_bootstrapped_demos=2,
+        max_labeled_demos=0,
+        num_candidate_programs=1,
+    )
+    trainset = [example.with_inputs("input") for example in examples]
+    trainset.append(Example(input="What color is grass?", output="green").with_inputs("input"))
+    responses = [{"output": value} for value in ("blue", "Ring-ding-ding-ding-dingeringeding!", "green")]
+    with dspy.context(lm=DummyLM(responses * 20)):
+        compiled = optimizer.compile(
+            SimpleModule("input -> output"), trainset=trainset, valset=[examples[0]], **override
+        )
+    assert compiled.predictor.demos
+    assert len(optimizer.compiled_teleprompter.predictor.demos) == expected_demos
