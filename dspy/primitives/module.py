@@ -1,6 +1,7 @@
 import logging
 import sys
-from typing import Any, TextIO
+from collections.abc import Sequence
+from typing import Any, TextIO, TypeVar
 
 from dspy.dsp.utils.settings import settings
 from dspy.predict.parallel import Parallel
@@ -13,6 +14,8 @@ from dspy.utils.inspect_history import pretty_print_history
 from dspy.utils.usage_tracker import track_usage
 
 logger = logging.getLogger(__name__)
+
+_BatchInput = TypeVar("_BatchInput", bound=Example | dict[str, Any])
 
 
 class ProgramMeta(type):
@@ -269,7 +272,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
 
     def batch(
         self,
-        examples: list[Example],
+        examples: Sequence[_BatchInput],
         num_threads: int | None = None,
         max_errors: int | None = None,
         return_failed_examples: bool = False,
@@ -277,12 +280,13 @@ class Module(BaseModule, metaclass=ProgramMeta):
         disable_progress_bar: bool = False,
         timeout: int = 120,
         straggler_limit: int = 3,
-    ) -> list[Example] | tuple[list[Example], list[Example], list[Exception]]:
+    ) -> list[Example] | tuple[list[Example], list[_BatchInput], list[Exception]]:
         """
-        Processes a list of dspy.Example instances in parallel using the Parallel module.
+        Run the module in parallel and return results in input order.
 
         Args:
-            examples: List of dspy.Example instances to process.
+            examples: Each dict supplies keyword arguments. For a `dspy.Example`,
+                only fields selected by `with_inputs()` are passed.
             num_threads: Number of threads to use for parallel processing.
             max_errors: Maximum number of errors allowed before stopping execution.
                 If ``None``, inherits from ``dspy.settings.max_errors``.
@@ -295,11 +299,8 @@ class Module(BaseModule, metaclass=ProgramMeta):
         Returns:
             List of results, and optionally failed examples and exceptions.
         """
-        # Create a list of execution pairs (self, example)
-        exec_pairs = [(self, example.inputs()) for example in examples]
-
-        # Create an instance of Parallel
-        parallel_executor = Parallel(
+        exec_pairs = [(self, ex if isinstance(ex, dict) else ex.inputs()) for ex in examples]
+        parallel = Parallel(
             num_threads=num_threads,
             max_errors=max_errors,
             return_failed_examples=return_failed_examples,
@@ -308,14 +309,7 @@ class Module(BaseModule, metaclass=ProgramMeta):
             timeout=timeout,
             straggler_limit=straggler_limit,
         )
-
-        # Execute the forward method of Parallel
-        if return_failed_examples:
-            results, failed_examples, exceptions = parallel_executor.forward(exec_pairs)
-            return results, failed_examples, exceptions
-        else:
-            results = parallel_executor.forward(exec_pairs)
-            return results
+        return parallel(exec_pairs)
 
     def _set_lm_usage(self, tokens: dict[str, Any], output: Any):
         # Some optimizers (e.g., GEPA bootstrap tracing) temporarily patch
