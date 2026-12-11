@@ -77,7 +77,7 @@ def _estimate_cost(response, *, provider, requested_model, request=None, namespa
     # Prefer the provider's actual served tier when it reports one.
     raw = response.provider_data or {}
     tier = raw.get("service_tier") or (raw.get("usageMetadata") or {}).get("serviceTier") or tier
-    tier = {"default": None, "standard": None, "auto": None, "ON_DEMAND": None}.get(tier, tier)
+    tier = {"default": None, "standard": None, "auto": None, "ON_DEMAND": None, "unspecified": None}.get(tier, tier)
     if tier not in (None, "priority", "flex"):
         return unknown("unrecognised service-tier pricing")
     suffix = f"_{tier}" if tier else ""
