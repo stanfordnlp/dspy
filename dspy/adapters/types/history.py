@@ -250,7 +250,7 @@ def _text_parts_for_replay(
 ):
     from dspy.lm15 import TextPart
 
-    if not text_parts_meta:
+    if not text_parts_meta or not any(cont for _, cont in text_parts_meta):
         return (TextPart(formatted_content),) if formatted_content else ()
     if len(text_parts_meta) == 1:
         _, cont = text_parts_meta[0]

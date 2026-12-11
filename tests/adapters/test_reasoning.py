@@ -635,6 +635,120 @@ def test_gemini_multi_part_text_signatures_replay_in_order(monkeypatch, storage)
     ]
 
 
+@pytest.mark.parametrize("storage", ["object", "json"])
+@pytest.mark.parametrize("first_part_signed", [True, False])
+@pytest.mark.parametrize("target_provider", ["openai_chat", "openai_o3_chat", "deepseek", "anthropic", "openai_responses"])
+def test_gemini_multi_part_text_replays_without_inserted_newlines_on_other_backends(
+    monkeypatch, storage, first_part_signed, target_provider
+):
+    import json
+
+    from dspy.adapters.base import prompt_to_openai_messages
+    from tests.clients.test_lm_engine_execution import DualResponse, native_transport
+
+    class AnswerOnlySig(dspy.Signature):
+        question: str = dspy.InputField()
+        history: dspy.History = dspy.InputField()
+        answer: str = dspy.OutputField()
+
+    class ConvSig(dspy.Signature):
+        question: str = dspy.InputField()
+        history: dspy.History = dspy.InputField()
+        reasoning: dspy.Reasoning = dspy.OutputField()
+        answer: str = dspy.OutputField()
+
+    sig = AnswerOnlySig if target_provider == "openai_chat" else ConvSig
+
+    first_text_part = {"text": '{"answer": "hel'}
+    if first_part_signed:
+        first_text_part["thoughtSignature"] = "sig_part_1"
+
+    turn1 = DualResponse(status=200, body=json.dumps({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {"thought": True, "text": "plan", "thoughtSignature": "sig_thought_1"},
+                    first_text_part,
+                    {"text": 'lo"}', "thoughtSignature": "sig_part_2"},
+                ],
+            },
+            "finishReason": "STOP",
+        }],
+        "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 6, "totalTokenCount": 14},
+    }).encode())
+
+    transport1 = native_transport(monkeypatch, [turn1])
+    gemini_lm = dspy.LM("gemini/gemini-2.5-pro", engine="lm15", api_key="fake", cache=False, num_retries=0)
+    predict = dspy.Predict(sig)
+    adapter = dspy.JSONAdapter()
+    with dspy.context(lm=gemini_lm, adapter=adapter):
+        first = predict(question="First", history=dspy.History(messages=[]))
+    assert len(transport1.requests) == 1
+    assert first.answer == "hello"
+
+    history = _round_trip_history(dspy.History(messages=[{"question": "First", **first}]), storage)
+
+    if target_provider == "openai_chat":
+        exported = prompt_to_openai_messages(adapter.format(sig, [], {"question": "Continue", "history": history}))
+        exported_assistant = next(m for m in exported if m["role"] == "assistant")
+        assert exported_assistant["content"] == '{"answer": "hello"}'
+
+    targets = {
+        "openai_chat": ("openai/gpt-4o", "chat", {
+            "id": "c2", "model": "gpt-4o",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"answer": "world"}'},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        }),
+        "openai_o3_chat": ("openai/o3", "chat", {
+            "id": "c2", "model": "o3",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"answer": "world"}'},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        }),
+        "deepseek": ("deepseek/deepseek-reasoner", "chat", {
+            "id": "c2", "model": "deepseek-reasoner",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"answer": "world"}'},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        }),
+        "anthropic": ("anthropic/claude-sonnet-4-5", "chat", {
+            "id": "m2", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": '{"answer": "world"}'}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 4},
+        }),
+        "openai_responses": ("openai/gpt-5", "responses", {
+            "id": "r2", "model": "gpt-5", "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": '{"answer": "world"}'},
+            ]}],
+            "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
+        }),
+    }
+    model, model_type, body = targets[target_provider]
+    transport2 = native_transport(monkeypatch, [DualResponse(status=200, body=json.dumps(body).encode())])
+    target_lm = dspy.LM(model, model_type=model_type, engine="lm15", api_key="fake", cache=False, num_retries=0)
+    with dspy.context(lm=target_lm, adapter=adapter):
+        second = predict(question="Continue", history=history)
+    assert second.answer == "world"
+
+    raw_wire = transport2.requests[0].body.decode("utf-8")
+    assert "sig_thought_1" not in raw_wire and "sig_part_1" not in raw_wire and "sig_part_2" not in raw_wire
+    wire2 = json.loads(raw_wire)
+    if target_provider in ("openai_chat", "openai_o3_chat"):
+        assistant_row = next(m for m in wire2["messages"] if m["role"] == "assistant")
+        assert assistant_row["content"] == '{"answer": "hello"}'
+    elif target_provider == "deepseek":
+        assistant_row = next(m for m in wire2["messages"] if m["role"] == "assistant")
+        assert assistant_row == {"role": "assistant", "content": '{"answer": "hello"}', "reasoning_content": "plan"}
+    elif target_provider == "anthropic":
+        assert wire2["messages"][1]["content"] == [{"type": "text", "text": '{"answer": "hello"}'}]
+    else:
+        assistant_item = next(item for item in wire2["input"] if item.get("role") == "assistant")
+        assert assistant_item["content"] == [{"type": "output_text", "text": '{"answer": "hello"}'}]
+
+
 def test_mixed_continuation_across_multiple_candidates_succeeds(monkeypatch):
     import json
 

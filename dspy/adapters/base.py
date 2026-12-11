@@ -16,7 +16,12 @@ from dspy.adapters.types.tool import Tool, ToolCalls
 from dspy.adapters.utils import apply_output_field_defaults, serialize_for_json
 from dspy.clients.base_lm import BaseLM
 from dspy.clients.call_result import response_text
-from dspy.clients.capabilities import assistant_replay_policy, tool_result_media, with_capability_planning
+from dspy.clients.capabilities import (
+    AssistantReplayPolicy,
+    assistant_replay_policy,
+    tool_result_media,
+    with_capability_planning,
+)
 from dspy.clients.requests import build_request
 from dspy.dsp.utils.settings import settings
 from dspy.lm15 import DataPart, Message, Request, Response, TextPart, ThinkingPart
@@ -59,6 +64,7 @@ def prompt_to_openai_messages(prompt: Prompt) -> list[dict[str, Any]]:
     from dspy.lm15 import Request
 
     request = Request(model="conversion-only", messages=prompt.messages, system=prompt.system)
+    request = _apply_assistant_replay_policy(request, AssistantReplayPolicy(provider="", thinking="omit"))
     return request_kwargs(request, "chat")["messages"]
 
 
@@ -745,8 +751,25 @@ def _place_tool_result_media(request: Request, lm: BaseLM, lm_kwargs: dict[str, 
     return replace(request, messages=tuple(messages)) if len(messages) != len(request.messages) else request
 
 
-def _adapt_assistant_continuations(request: Request, lm: BaseLM, lm_kwargs: dict[str, Any]) -> Request:
-    """Keep only assistant thinking parts and continuation state that the target backend replays natively."""
+def _collapse_unsigned_text_parts(parts: list[Part]) -> list[Part]:
+    """Join adjacent unsigned text fragments without separators, matching `response_text`."""
+    collapsed: list[Part] = []
+    for part in parts:
+        if (
+            isinstance(part, TextPart)
+            and not part.continuation
+            and collapsed
+            and isinstance(collapsed[-1], TextPart)
+            and not collapsed[-1].continuation
+        ):
+            collapsed[-1] = TextPart(collapsed[-1].text + part.text)
+        else:
+            collapsed.append(part)
+    return collapsed
+
+
+def _apply_assistant_replay_policy(request: Request, policy: AssistantReplayPolicy) -> Request:
+    """Filter assistant thinking and continuation state according to ``policy``."""
     if not any(
         message.continuation or any(part.type == "thinking" or part.continuation for part in message.parts)
         for message in request.messages
@@ -754,7 +777,6 @@ def _adapt_assistant_continuations(request: Request, lm: BaseLM, lm_kwargs: dict
     ):
         return request
 
-    policy = assistant_replay_policy(lm, lm_kwargs, request)
     if policy.provider is None and policy.thinking == "all":
         return request
 
@@ -816,8 +838,9 @@ def _adapt_assistant_continuations(request: Request, lm: BaseLM, lm_kwargs: dict
             messages.append(message)
             continue
         msg_cont = filter_continuations(message.continuation)
-        parts = []
+        parts: list[Part] = []
         parts_changed = msg_cont != message.continuation
+        dropped_text_continuation = False
         for part in message.parts:
             if isinstance(part, ThinkingPart):
                 adapted = adapt_thinking_part(part)
@@ -830,14 +853,21 @@ def _adapt_assistant_continuations(request: Request, lm: BaseLM, lm_kwargs: dict
             elif part.continuation:
                 part_cont = filter_continuations(part.continuation)
                 if part_cont != part.continuation:
-                    if isinstance(part, TextPart) and not part.text and not part_cont:
-                        parts_changed = True
-                        continue
+                    if isinstance(part, TextPart):
+                        dropped_text_continuation = True
+                        if not part.text and not part_cont:
+                            parts_changed = True
+                            continue
                     part = replace(part, continuation=part_cont)
                     parts_changed = True
                 parts.append(part)
             else:
                 parts.append(part)
+        if dropped_text_continuation:
+            collapsed = _collapse_unsigned_text_parts(parts)
+            if len(collapsed) != len(parts):
+                parts = collapsed
+                parts_changed = True
         if not parts:
             parts = [TextPart("")]
             parts_changed = True
@@ -847,6 +877,19 @@ def _adapt_assistant_continuations(request: Request, lm: BaseLM, lm_kwargs: dict
         else:
             messages.append(message)
     return replace(request, messages=tuple(messages)) if changed else request
+
+
+def _adapt_assistant_continuations(request: Request, lm: BaseLM, lm_kwargs: dict[str, Any]) -> Request:
+    """Keep only assistant thinking parts and continuation state that the target backend replays natively."""
+    if not any(
+        message.continuation or any(part.type == "thinking" or part.continuation for part in message.parts)
+        for message in request.messages
+        if message.role == "assistant"
+    ):
+        return request
+
+    policy = assistant_replay_policy(lm, lm_kwargs, request)
+    return _apply_assistant_replay_policy(request, policy)
 
 
 def _tool_result_content(value: Any) -> str | tuple[Part, ...]:
