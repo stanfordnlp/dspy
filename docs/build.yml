@@ -1,9 +1,9 @@
 llms:
     markdown_description: >
-      DSPy is the framework for programming—rather than prompting—language models.
-      DSPy unifies techniques for prompting, fine-tuning, reasoning, tool use, and evaluation of LMs.
-      It provides a systematic approach to building AI applications through composable modules,
-      optimization techniques, and evaluation frameworks.
+      DSPy is a framework for programming language models rather than hand-tuning prompts.
+      You separate what a system should do (Python control flow, typed signatures, and data)
+      from how today's model runs it (modules, adapters, and optimizers).
+      Start with the Why DSPy section for the design model or if you are a coding agent building with DSPy.
     sections:
       Get Started:
         - index.md: DSPy overview and quick start guide

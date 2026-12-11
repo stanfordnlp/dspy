@@ -1,23 +1,17 @@
-# Program, don’t prompt
+# Program, don't prompt
 
-DSPy is a declarative framework for programming language models.
+This tutorial walks through DSPy by building one program from scratch: a haiku writer that starts as four lines of Python and grows into a tool-using, metric-evaluated, GEPA-optimized agent. For the design model behind DSPy and why separating program intent from model-specific prompts matters, read [What DSPy is for](../why-dspy/index.md) and [Principles of AI programming](../why-dspy/principles.md).
 
-We describe our tasks as structured inputs and outputs. Often, we compose multiple tasks into multi-step programs and agents where each piece stays independently inspectable, swappable, and tunable. DSPy handles prompt construction, context management, and optimization that tunes each step to improve the whole program.
+## What we'll learn
 
-When a step needs to act on the world (to search, fetch, or compute), we give it tools as plain Python functions. Functions also serve as metrics: you define one to grade the output, and DSPy generates a better program accordingly. The optimizer tunes the prompt for any model you pick, so a small, cheap model can often match or beat a hand-prompted frontier one.
-
-DSPy helps us program LLMs, rather than prompting them, creating modular, maintainable and optimizable AI software.
-
-## What we’ll learn today
-
-In this tutorial we’ll build a haiku-writing program that starts with four lines of Python and grows into a tool-using, prompt-optimized agent. Along the way we’ll touch each of DSPy’s core components. We’ll learn:
-
-- How to install DSPy, configure a **language model** and write a simple DSPy program.  
-- What a **Signature** is, and why DSPy uses signatures instead of hand-written prompt strings.  
-- What a **Module** is, how `Predict`, `ChainOfThought`, and `ReAct` differ, and when to reach for each.  
-- How to compose a custom `dspy.Module` that decomposes a task into named, independent stages.  
-- How to write **metrics** and use **optimizers** to compile better versions of our program.  
-- How to save optimized programs and reload them.
+- Install DSPy, configure a language model with `dspy.LM`, and run a first program with `dspy.Predict`.
+- Expand signatures with multiple inputs, outputs, Python types, and class-based `dspy.Signature` definitions.
+- Switch inference strategies by changing the module from `dspy.Predict` to `dspy.ChainOfThought`.
+- Give a program Python tools with `dspy.ReAct`.
+- Compose a custom `dspy.Module` that chains named sub-modules in Python.
+- Write a metric function and run a baseline evaluation on `dspy.Example` data.
+- Optimize signature instructions automatically with `dspy.GEPA`.
+- Save an optimized program and reload it for later runs.
 
 ---
 

@@ -1,79 +1,36 @@
-**If you're looking to understand the framework, please go to the [DSPy Docs at dspy.ai](https://dspy.ai)**
+**To read the documentation, visit [dspy.ai](https://dspy.ai).**
 
-&nbsp;
+# Modifying the DSPy documentation
 
---------
+The site builds with [Zensical](https://zensical.org/) through `docs/scripts/build_docs.py` (see `.github/workflows/docs-push.yml`).
 
-&nbsp;
+## Build locally
 
-The content below is focused on how to modify the documentation site.
-
-&nbsp;
-
-# Modifying the DSPy Documentation
-
-
-This website is built using [Material for MKDocs](https://squidfunk.github.io/mkdocs-material/), a Material UI inspired theme for MKDocs.
-
-## Building docs locally
-
-To build and test the documentation locally:
-
-1. Navigate to the `docs` directory:
-   ```bash
-   cd docs
-   ```
-
-2. Install the necessary dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. In docs/ directory, run the command below to generate the API docs and index them:
-   ```bash
-   python scripts/generate_api_docs.py
-   python scripts/generate_api_summary.py
-   ```
-
-4. (Optional) On MacOS you may also need to install libraries for building the site
-   ```bash
-   brew install cairo freetype libffi libjpeg libpng zlib
-   export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib
-   ```
-
-5. Run the build command:
-   ```bash
-   mkdocs build
-   ```
-
-This will generate a static build of the documentation site in the `site` directory. You can then serve this directory to view the site locally using:
+From the repository root, install the docs dependencies and DSPy in editable mode, then run the build script:
 
 ```bash
-mkdocs serve
+pip install -r docs/requirements.txt -e .
+python docs/scripts/build_docs.py current --config docs/mkdocs.yml --output docs/site
 ```
 
-If you see the build failing make sure to fix it before pushing.
+Preview the built site locally with:
 
-## Continuous Integration (CI) Build Checks
+```bash
+python -m http.server --directory docs/site
+```
 
-We have automated build checks set up in our CI pipeline to ensure the documentation builds successfully before merging changes. These checks:
+If you add or rename public Python APIs, regenerate the API reference stubs from `docs/` before building:
 
-1. Run the `mkdocs build` command
-2. Verify that the build completes without errors
-3. Help catch potential issues early in the development process
+```bash
+cd docs
+python scripts/generate_api_docs.py
+python scripts/generate_api_summary.py
+```
 
-If the CI build check fails, please review your changes and ensure the documentation builds correctly locally before pushing updates.
+## CI and deployment
 
-## Contributing to the `docs` Folder
+Pull requests that touch `docs/`, `dspy/`, `pyproject.toml`, or `uv.lock` run `python docs/scripts/build_docs.py current --config docs/mkdocs.yml --output docs/site`. Pushes to `main` build and publish `current` to `dspy.ai`.
 
-This guide is for contributors looking to make changes to the documentation in the `dspy/docs` folder. 
+## `llms.txt`
 
-1. **Pull the up-to-date version of the website**: Please pull the latest version of the live documentation site via cloning the dspy repo.  The current docs are in the `dspy/docs` folder.
-
-2. **Push your new changes on a new branch**: Feel free to add or edit existing documentation and open a PR for your changes. Once your PR is reviewed and approved, the changes will be ready to merge into main. 
-
-3. **Updating the website**: Once your changes are merged to main, the changes would be reflected on live websites usually in 5-15 mins.
-
-## LLMs.txt
-
-The build process generates an `/llms.txt` file for LLM consumption, plus a Markdown copy of every rendered page at `<page>/index.md` for its links to point to. Configure sections in `build.yml` under `llms`; the generator lives in `scripts/zensical_build.py`.
+The build generates `/llms.txt` and a Markdown copy of each page at `<route>/index.md`. Configure its description and sections in `docs/build.yml` under `llms`; the generator lives in `docs/scripts/zensical_build.py`.
