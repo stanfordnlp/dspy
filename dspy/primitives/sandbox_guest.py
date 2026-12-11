@@ -474,7 +474,7 @@ class HostLM(BaseLM):
 def _raise_lm_error(out: Any) -> Any:
     if isinstance(out, dict) and LM_ERROR_KEY in out:
         error = out[LM_ERROR_KEY]
-        raise getattr(exceptions, error["type"], exceptions.LMError)(error["message"])
+        raise getattr(exceptions, error["type"], exceptions.LMError)(message=error["message"])
     return out
 
 

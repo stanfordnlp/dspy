@@ -1830,7 +1830,8 @@ def test_id_less_protocol_errors_are_terminal():
         interpreter._handle_out_of_band_message(parse_error, "during test")
 
 
-def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
+@pytest.mark.parametrize("noise", ["", " \t", "not-json"])
+def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch, noise):
     """#10165: an id-less async error arriving ahead of the real response (the
     wire trace an unhandled rejection produces) must not be mistaken for it."""
     request_id = "a" * 32
@@ -1845,8 +1846,15 @@ def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
         def poll(self):
             return None
 
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
     interpreter = PythonInterpreter()
     interpreter.deno_process = FakeDeno([
+        noise,
         json.dumps({"jsonrpc": "2.0", "error": {"code": -32007, "message": "Unhandled async error: PythonError"}, "id": None}),
         json.dumps({"jsonrpc": "2.0", "result": {"output": "ok\n"}, "id": request_id}),
     ])
