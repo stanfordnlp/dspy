@@ -33,7 +33,7 @@ from rich.text import Text
 import typer
 
 # Configure DSPy
-lm = dspy.LM(model='openai/gpt-4o-mini')
+lm = dspy.LM(model='openai/gpt-5.4-nano')
 dspy.configure(lm=lm)
 
 console = Console()

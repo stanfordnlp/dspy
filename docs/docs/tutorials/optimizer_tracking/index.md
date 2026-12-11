@@ -74,7 +74,7 @@ import dspy
 from dspy.datasets.gsm8k import GSM8K, gsm8k_metric
 
 # Configure your language model
-lm = dspy.LM(model="openai/gpt-4o")
+lm = dspy.LM(model="openai/gpt-5.4-mini")
 dspy.configure(lm=lm)
 
 # Load dataset
@@ -117,7 +117,7 @@ Clicking on the parent run reveals the big picture of your optimization process.
 #### Step 4: Examining Child Runs
 Each child run provides a detailed snapshot of a specific optimization attempt. When you select a child run from the experiment page, you can explore several aspects of that particular intermediate program.
 On the run parameter tab or artifact tab, you can review the instructions and few-shot examples used for the intermediate program.
-One of the most powerful features is the Traces tab, which provides a step-by-step view of your program's execution. Here you can understand exactly how your DSPy program processes inputs and generates outputs.
+The Traces tab provides a step-by-step view of your program's execution so you can see how your DSPy program processes inputs and generates outputs.
 
 ![Child Run](./child_run.png)
 

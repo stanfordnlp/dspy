@@ -1,49 +1,52 @@
 # Build AI Programs with DSPy
 
-This section contains hands-on tutorials that guide you through building production-ready AI applications using DSPy. Each tutorial demonstrates practical use cases and shows you how to leverage DSPy's modular programming approach to create robust, maintainable AI systems.
+These tutorials show how to compose signatures, modules, tools, and Python control flow into working applications.
 
 ## Core Applications
 
 ### [Managing Conversation History](../conversation_history/index.md)
-Learn how to manage conversation history in DSPy applications.
+Pass multi-turn context across calls with `dspy.History` and include conversation turns in few-shot examples.
 
 ### [Building AI Agents with DSPy](../customer_service_agent/index.ipynb)
-Learn to create intelligent agents that can handle complex customer service scenarios. This tutorial shows how to build agents that can understand context, maintain conversation state, and provide helpful responses.
+Build a customer service agent with `dspy.ReAct` and typed Python tools.
 
 ### [Building AI Applications by Customizing DSPy Modules](../custom_module/index.ipynb)
-Discover how to create custom DSPy modules tailored to your specific needs. Learn the patterns for building reusable, composable components that can be shared across different applications.
+Write custom `dspy.Module` subclasses that combine multiple predictors and plain Python control flow.
 
 ## Retrieval-Augmented Generation (RAG)
 
 ### [Retrieval-Augmented Generation (RAG)](../rag/index.ipynb)
-Master the fundamentals of RAG systems with DSPy. Learn how to combine retrieval mechanisms with language models to build systems that can answer questions using external knowledge sources.
+Combine local embedding retrieval with a DSPy QA module, evaluate with `SemanticF1`, and optimize with `MIPROv2`.
 
 ### [Building RAG as Agent](../agents/index.ipynb)
-Take RAG to the next level by building `ReAct` agent-based systems that can reason about when and how to retrieve information, making your RAG systems more intelligent and adaptive.
+Use `dspy.ReAct` to search and browse Wikipedia dynamically, then optimize the agent for recall.
 
 ### [Multi-Hop RAG](../multihop_search/index.ipynb)
-Build sophisticated RAG systems that can perform multi-step reasoning across multiple information sources, perfect for complex research and analysis tasks.
+Run iterative retrieval steps across multiple documents to answer multi-hop questions.
 
 ## Specialized Use Cases
 
 ### [Entity Extraction](../entity_extraction/index.ipynb)
-Learn to build systems that can identify and extract specific entities from text, essential for information processing and data analysis applications.
+Extract typed entities from text with structured signatures and optimize extraction accuracy.
 
 ### [Classification](../classification/index.md)
-Build robust text classification systems using DSPy's modular approach with a topic classification example.
+Categorize historical events with a small LM using a modular DSPy pipeline.
+
+### [Decision-Making with Jev Types](../jev_decisions/index.md)
+Build probability-backed boolean, scored, and categorical decisions with `Noul`, `Score`, and `Choice`, and calibrate thresholds with `ReAnchor`.
 
 ### [Privacy-Conscious Delegation](../papillon/index.md)
-Explore advanced techniques for building AI systems that respect privacy constraints while maintaining high performance by combining a small local model and an advanced external model.
+Combine a small local LM with an external model so private user details stay local while task quality stays high.
 
-## Advanced Reasoning
+## Code Execution
 
 ### [Code execution with RLM](../../api/modules/RLM.md)
-Learn to build systems that can generate and execute code to solve complex problems, combining the power of language models with programmatic reasoning.
+Explore large contexts and solve programmatic tasks inside a sandboxed Python interpreter with `dspy.RLM`.
 
 ## Multimodal Applications
 
 ### [Image Generation Prompt iteration](../image_generation_prompting/index.ipynb)
-Discover how to use DSPy to iteratively improve image generation prompts, creating better visual content through systematic optimization.
+Iteratively revise image generation prompts against visual feedback using `dspy.Image`.
 
 ### [Audio](../audio/index.ipynb)
-Explore audio processing applications with DSPy, learning to build systems that can understand, process, and generate audio content.
+Pass audio inputs and outputs through DSPy signatures using `dspy.Audio`.

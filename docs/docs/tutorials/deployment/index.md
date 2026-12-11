@@ -7,7 +7,7 @@ Below, we'll assume you have the following simple DSPy program that you want to 
 ```python
 import dspy
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 dspy_program = dspy.ChainOfThought("question -> answer")
 ```
 
@@ -39,7 +39,7 @@ class Question(BaseModel):
     text: str
 
 # Configure your language model and 'asyncify' your DSPy program.
-lm = dspy.LM("openai/gpt-4o-mini")
+lm = dspy.LM("openai/gpt-5.4-nano")
 dspy.configure(lm=lm, async_max_workers=4) # default is 8
 dspy_program = dspy.ChainOfThought("question -> answer")
 dspy_program = dspy.asyncify(dspy_program)
@@ -150,7 +150,7 @@ import mlflow
 mlflow.set_tracking_uri("http://127.0.0.1:5000/")
 mlflow.set_experiment("deploy_dspy_program")
 
-lm = dspy.LM("openai/gpt-4o-mini")
+lm = dspy.LM("openai/gpt-5.4-nano")
 dspy.configure(lm=lm)
 
 class MyProgram(dspy.Module):

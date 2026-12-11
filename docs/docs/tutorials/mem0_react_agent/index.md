@@ -15,7 +15,7 @@ By the end of this tutorial, you'll have a memory-enabled agent that can:
 ## Prerequisites
 
 - Basic understanding of DSPy and ReAct agents
-- Python 3.9+ installed
+- Python 3.10+ installed
 - API keys for your preferred LLM provider
 
 ## Installation and Setup
@@ -43,7 +43,7 @@ config = {
     "llm": {
         "provider": "openai",
         "config": {
-            "model": "gpt-4o-mini",
+            "model": "gpt-5.4-nano",
             "temperature": 0.1
         }
     },
@@ -205,7 +205,7 @@ def run_memory_agent_demo():
     """Demonstration of memory-enhanced ReAct agent."""
 
     # Configure DSPy
-    lm = dspy.LM(model='openai/gpt-4o-mini')
+    lm = dspy.LM(model='openai/gpt-5.4-nano')
     dspy.configure(lm=lm)
 
     # Initialize memory system

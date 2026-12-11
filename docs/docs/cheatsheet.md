@@ -4,15 +4,13 @@ sidebar_position: 999
 
 # DSPy Cheatsheet
 
-This page will contain snippets for frequent usage patterns.
+Snippets for frequent DSPy 3.5 patterns.
 
 ## DSPy Programs
 
 ### Forcing fresh LM outputs
 
-DSPy caches LM calls. Provide a unique ``rollout_id`` and set a non-zero
-``temperature`` (e.g., 1.0) to bypass an existing cache entry while still caching
-the new result:
+DSPy caches LM calls. Provide a unique `rollout_id` and a non-zero `temperature` (such as `1.0`) to bypass an existing cache entry while caching the new result:
 
 ```python
 predict = dspy.Predict("question -> answer")
@@ -34,10 +32,11 @@ class BasicQA(dspy.Signature):
 ```python
 generate_answer = dspy.ChainOfThought(BasicQA)
 
-# Call the predictor on a particular input alongside a hint.
-question='What is the color of the sky?'
+question = "What is the color of the sky?"
 pred = generate_answer(question=question)
 ```
+
+In DSPy 3.5, `pred.reasoning` is a `dspy.Reasoning` or `None` by default. Pass `rationale_field_type=str` to request an explicit text reasoning field.
 
 ### dspy.RLM
 
@@ -46,41 +45,42 @@ Use [RLM](api/modules/RLM.md) for sandboxed Python reasoning, with optional tool
 ```python
 rlm = dspy.RLM(BasicQA)
 
-question = 'Sarah has 5 apples. She buys 7 more apples from the store. How many apples does Sarah have now?'
+question = "Sarah has 5 apples. She buys 7 more apples from the store. How many apples does Sarah have now?"
 result = rlm(question=question)
 
 print(f"Question: {question}")
-print(f"Final Predicted Answer (after RLM process): {result.answer}")
+print(f"Answer: {result.answer}")
 ```
 
 ### dspy.ReAct
 
 ```python
-react_module = dspy.ReAct(BasicQA, tools=[])
+def add(a: int, b: int) -> int:
+    """Add two integers."""
+    return a + b
 
-question = 'Sarah has 5 apples. She buys 7 more apples from the store. How many apples does Sarah have now?'
+react_module = dspy.ReAct(BasicQA, tools=[add])
+
+question = "Sarah has 5 apples. She buys 7 more apples from the store. How many apples does Sarah have now?"
 result = react_module(question=question)
 
 print(f"Question: {question}")
-print(f"Final Predicted Answer (after ReAct process): {result.answer}")
+print(f"Answer: {result.answer}")
 ```
 
 ### dspy.Retrieve
 
 ```python
-colbertv2_wiki17_abstracts = dspy.ColBERTv2(url='http://20.102.90.50:2017/wiki17_abstracts')
+colbertv2_wiki17_abstracts = dspy.ColBERTv2(url="http://20.102.90.50:2017/wiki17_abstracts")
 dspy.configure(rm=colbertv2_wiki17_abstracts)
 
-#Define Retrieve Module
 retriever = dspy.Retrieve(k=3)
 
-query='When was the first FIFA World Cup held?'
-
-# Call the retriever on a particular query.
+query = "When was the first FIFA World Cup held?"
 topK_passages = retriever(query).passages
 
 for idx, passage in enumerate(topK_passages):
-    print(f'{idx+1}]', passage, '\n')
+    print(f"{idx+1}]", passage, "\n")
 ```
 
 ### dspy.Parallel
@@ -93,39 +93,36 @@ predict = dspy.Predict("question -> answer")
 result = parallel(
     [
         (predict, dspy.Example(question="1+1").with_inputs("question")),
-        (predict, dspy.Example(question="2+2").with_inputs("question"))
+        (predict, dspy.Example(question="2+2").with_inputs("question")),
     ]
 )
-result
 ```
 
 ## DSPy Metrics
 
 ### Function as Metric
 
-To create a custom metric you can create a function that returns either a number or a boolean value:
+A custom metric is a Python function that accepts `(example, pred, trace=None)` and returns a number or boolean:
 
 ```python
 def parse_integer_answer(answer, only_first_line=True):
     try:
         if only_first_line:
-            answer = answer.strip().split('\n')[0]
+            answer = answer.strip().split("\n")[0]
 
-        # find the last token that has a number in it
+        # Find the last token that has a number in it.
         answer = [token for token in answer.split() if any(c.isdigit() for c in token)][-1]
-        answer = answer.split('.')[0]
-        answer = ''.join([c for c in answer if c.isdigit()])
+        answer = answer.split(".")[0]
+        answer = "".join([c for c in answer if c.isdigit()])
         answer = int(answer)
-
     except (ValueError, IndexError):
-        # print(answer)
         answer = 0
 
     return answer
 
-# Metric Function
-def gsm8k_metric(gold, pred, trace=None) -> int:
-    return int(parse_integer_answer(str(gold.answer))) == int(parse_integer_answer(str(pred.answer)))
+
+def gsm8k_metric(gold, pred, trace=None) -> bool:
+    return parse_integer_answer(str(gold.answer)) == parse_integer_answer(str(pred.answer))
 ```
 
 ### LLM as Judge
@@ -134,14 +131,14 @@ def gsm8k_metric(gold, pred, trace=None) -> int:
 class FactJudge(dspy.Signature):
     """Judge if the answer is factually correct based on the context."""
 
-    context = dspy.InputField(desc="Context for the prediction")
-    question = dspy.InputField(desc="Question to be answered")
-    answer = dspy.InputField(desc="Answer for the question")
+    context: str = dspy.InputField(desc="Context for the prediction")
+    question: str = dspy.InputField(desc="Question to be answered")
+    answer: str = dspy.InputField(desc="Answer for the question")
     factually_correct: bool = dspy.OutputField(desc="Is the answer factually correct based on the context?")
 
 judge = dspy.ChainOfThought(FactJudge)
 
-def factuality_metric(example, pred):
+def factuality_metric(example, pred, trace=None) -> bool:
     factual = judge(context=example.context, question=example.question, answer=pred.answer)
     return factual.factually_correct
 ```
@@ -151,12 +148,43 @@ def factuality_metric(example, pred):
 ```python
 from dspy.evaluate import Evaluate
 
-evaluate_program = Evaluate(devset=devset, metric=your_defined_metric, num_threads=NUM_THREADS, display_progress=True, display_table=num_rows_to_display)
+evaluate_program = Evaluate(
+    devset=devset,
+    metric=your_defined_metric,
+    num_threads=NUM_THREADS,
+    display_progress=True,
+    display_table=num_rows_to_display,
+)
 
-evaluate_program(your_dspy_program)
+result = evaluate_program(your_dspy_program)
 ```
 
 ## DSPy Optimizers
+
+### GEPA
+
+[GEPA](api/optimizers/GEPA/overview.md) reflects on execution traces and optional text feedback to evolve prompt instructions (or `dspy.Flex` code).
+
+```python
+import dspy
+
+def metric_with_feedback(gold, pred, trace=None, pred_name=None, pred_trace=None):
+    correct = gold.answer.strip().lower() == pred.answer.strip().lower()
+    feedback = "Correct." if correct else f"Expected {gold.answer!r}, got {pred.answer!r}."
+    return dspy.Prediction(score=1.0 if correct else 0.0, feedback=feedback)
+
+optimizer = dspy.GEPA(
+    metric=metric_with_feedback,
+    auto="light",  # or "medium", "heavy", or max_metric_calls=...
+    reflection_lm=dspy.LM("openai/gpt-5.4", temperature=1.0),
+)
+
+optimized_program = optimizer.compile(
+    your_dspy_program,
+    trainset=trainset,
+    valset=valset,
+)
+```
 
 ### LabeledFewShot
 
@@ -164,7 +192,10 @@ evaluate_program(your_dspy_program)
 from dspy.teleprompt import LabeledFewShot
 
 labeled_fewshot_optimizer = LabeledFewShot(k=8)
-your_dspy_program_compiled = labeled_fewshot_optimizer.compile(student = your_dspy_program, trainset=trainset)
+your_dspy_program_compiled = labeled_fewshot_optimizer.compile(
+    student=your_dspy_program,
+    trainset=trainset,
+)
 ```
 
 ### BootstrapFewShot
@@ -172,35 +203,55 @@ your_dspy_program_compiled = labeled_fewshot_optimizer.compile(student = your_ds
 ```python
 from dspy.teleprompt import BootstrapFewShot
 
-fewshot_optimizer = BootstrapFewShot(metric=your_defined_metric, max_bootstrapped_demos=4, max_labeled_demos=16, max_rounds=1, max_errors=10)
+fewshot_optimizer = BootstrapFewShot(
+    metric=your_defined_metric,
+    max_bootstrapped_demos=4,
+    max_labeled_demos=16,
+    max_rounds=1,
+    max_errors=10,
+)
 
-your_dspy_program_compiled = fewshot_optimizer.compile(student = your_dspy_program, trainset=trainset)
+your_dspy_program_compiled = fewshot_optimizer.compile(
+    student=your_dspy_program,
+    trainset=trainset,
+)
 ```
 
-#### Using another LM for compilation, specifying in teacher_settings
+#### Using another LM as teacher via `teacher_settings`
 
 ```python
 from dspy.teleprompt import BootstrapFewShot
 
-fewshot_optimizer = BootstrapFewShot(metric=your_defined_metric, max_bootstrapped_demos=4, max_labeled_demos=16, max_rounds=1, max_errors=10, teacher_settings=dict(lm=gpt4))
+teacher_lm = dspy.LM("openai/gpt-5.4")
+fewshot_optimizer = BootstrapFewShot(
+    metric=your_defined_metric,
+    max_bootstrapped_demos=4,
+    max_labeled_demos=16,
+    max_rounds=1,
+    max_errors=10,
+    teacher_settings=dict(lm=teacher_lm),
+)
 
-your_dspy_program_compiled = fewshot_optimizer.compile(student = your_dspy_program, trainset=trainset)
+your_dspy_program_compiled = fewshot_optimizer.compile(
+    student=your_dspy_program,
+    trainset=trainset,
+)
 ```
 
-#### Compiling a compiled program - bootstrapping a bootstrapped program
+#### Bootstrapping from a previously compiled teacher
 
 ```python
-your_dspy_program_compiledx2 = teleprompter.compile(
+your_dspy_program_compiledx2 = fewshot_optimizer.compile(
     your_dspy_program,
     teacher=your_dspy_program_compiled,
     trainset=trainset,
 )
 ```
 
-#### Saving/loading a compiled program
+#### Saving and loading a compiled program
 
 ```python
-save_path = './v1.json'
+save_path = "./v1.json"
 your_dspy_program_compiledx2.save(save_path)
 ```
 
@@ -211,18 +262,24 @@ loaded_program.load(path=save_path)
 
 ### BootstrapFewShotWithRandomSearch
 
-Detailed documentation on BootstrapFewShotWithRandomSearch can be found [here](api/optimizers/BootstrapFewShotWithRandomSearch.md).
+See [BootstrapFewShotWithRandomSearch](api/optimizers/BootstrapFewShotWithRandomSearch.md) for all parameters.
 
 ```python
 from dspy.teleprompt import BootstrapFewShotWithRandomSearch
 
-fewshot_optimizer = BootstrapFewShotWithRandomSearch(metric=your_defined_metric, max_bootstrapped_demos=2, num_candidate_programs=8, num_threads=NUM_THREADS)
+fewshot_optimizer = BootstrapFewShotWithRandomSearch(
+    metric=your_defined_metric,
+    max_bootstrapped_demos=2,
+    num_candidate_programs=8,
+    num_threads=NUM_THREADS,
+)
 
-your_dspy_program_compiled = fewshot_optimizer.compile(student = your_dspy_program, trainset=trainset, valset=devset)
-
+your_dspy_program_compiled = fewshot_optimizer.compile(
+    student=your_dspy_program,
+    trainset=trainset,
+    valset=devset,
+)
 ```
-
-Other custom configurations are similar to customizing the `BootstrapFewShot` optimizer.
 
 ### Ensemble
 
@@ -230,8 +287,17 @@ Other custom configurations are similar to customizing the `BootstrapFewShot` op
 from dspy.teleprompt import BootstrapFewShotWithRandomSearch
 from dspy.teleprompt.ensemble import Ensemble
 
-fewshot_optimizer = BootstrapFewShotWithRandomSearch(metric=your_defined_metric, max_bootstrapped_demos=2, num_candidate_programs=8, num_threads=NUM_THREADS)
-your_dspy_program_compiled = fewshot_optimizer.compile(student = your_dspy_program, trainset=trainset, valset=devset)
+fewshot_optimizer = BootstrapFewShotWithRandomSearch(
+    metric=your_defined_metric,
+    max_bootstrapped_demos=2,
+    num_candidate_programs=8,
+    num_threads=NUM_THREADS,
+)
+your_dspy_program_compiled = fewshot_optimizer.compile(
+    student=your_dspy_program,
+    trainset=trainset,
+    valset=devset,
+)
 
 ensemble_optimizer = Ensemble(reduce_fn=dspy.majority)
 programs = [x["program"] for x in your_dspy_program_compiled.candidate_programs]
@@ -260,7 +326,9 @@ finetune_optimizer = dspy.BootstrapFinetune(
     train_kwargs=provider_train_kwargs,
 )
 finetune_program = finetune_optimizer.compile(
-    student, teacher=teacher, trainset=trainset,
+    student,
+    teacher=teacher,
+    trainset=trainset,
 )
 # The returned program already has its fine-tuned LMs assigned.
 ```
@@ -275,38 +343,42 @@ program. See the [BootstrapFinetune API](api/optimizers/BootstrapFinetune.md).
 
 ### COPRO
 
-Detailed documentation on COPRO can be found [here](api/optimizers/COPRO.md).
+See [COPRO](api/optimizers/COPRO.md) for all parameters.
 
 ```python
 from dspy.teleprompt import COPRO
 
 eval_kwargs = dict(num_threads=16, display_progress=True, display_table=0)
 
-copro_teleprompter = COPRO(prompt_model=model_to_generate_prompts, metric=your_defined_metric, breadth=num_new_prompts_generated, depth=times_to_generate_prompts, init_temperature=prompt_generation_temperature, verbose=False)
+copro_teleprompter = COPRO(
+    prompt_model=model_to_generate_prompts,
+    metric=your_defined_metric,
+    breadth=num_new_prompts_generated,
+    depth=times_to_generate_prompts,
+    init_temperature=prompt_generation_temperature,
+)
 
-compiled_program_optimized_signature = copro_teleprompter.compile(your_dspy_program, trainset=trainset, eval_kwargs=eval_kwargs)
+compiled_program_optimized_signature = copro_teleprompter.compile(
+    your_dspy_program,
+    trainset=trainset,
+    eval_kwargs=eval_kwargs,
+)
 ```
 
 ### MIPROv2
 
-Note: detailed documentation can be found [here](api/optimizers/MIPROv2.md). `MIPROv2` is the latest extension of `MIPRO` which includes updates such as (1) improvements to instruction proposal and (2) more efficient search with minibatching.
+See [MIPROv2](api/optimizers/MIPROv2.md) for manual hyperparameter configuration. `auto="light"` (or `"medium"` or `"heavy"`) chooses candidate and trial counts automatically.
 
-#### Optimizing with MIPROv2
-
-This shows how to perform an easy out-of-the box run with `auto=light`, which configures many hyperparameters for you and performs a light optimization run. You can alternatively set `auto=medium` or `auto=heavy` to perform longer optimization runs. The more detailed `MIPROv2` documentation [here](api/optimizers/MIPROv2.md) also provides more information about how to set hyperparameters by hand.
+#### Optimizing instructions and demos with MIPROv2
 
 ```python
-# Import the optimizer
 from dspy.teleprompt import MIPROv2
 
-# Initialize optimizer
 teleprompter = MIPROv2(
     metric=gsm8k_metric,
-    auto="light", # Can choose between light, medium, and heavy optimization runs
+    auto="light",  # "light", "medium", or "heavy"
 )
 
-# Optimize program
-print(f"Optimizing program with MIPRO...")
 optimized_program = teleprompter.compile(
     program.deepcopy(),
     trainset=trainset,
@@ -314,28 +386,21 @@ optimized_program = teleprompter.compile(
     max_labeled_demos=4,
 )
 
-# Save optimize program for future use
-optimized_program.save(f"mipro_optimized")
+optimized_program.save("mipro_optimized.json")
 
-# Evaluate optimized program
-print(f"Evaluate optimized program...")
 evaluate(optimized_program, devset=devset[:])
 ```
 
-#### Optimizing instructions only with MIPROv2 (0-Shot)
+#### Optimizing instructions only with MIPROv2 (0-shot)
 
 ```python
-# Import the optimizer
 from dspy.teleprompt import MIPROv2
 
-# Initialize optimizer
 teleprompter = MIPROv2(
     metric=gsm8k_metric,
-    auto="light", # Can choose between light, medium, and heavy optimization runs
+    auto="light",
 )
 
-# Optimize program
-print(f"Optimizing program with MIPRO...")
 optimized_program = teleprompter.compile(
     program.deepcopy(),
     trainset=trainset,
@@ -343,11 +408,8 @@ optimized_program = teleprompter.compile(
     max_labeled_demos=0,
 )
 
-# Save optimize program for future use
-optimized_program.save(f"mipro_optimized")
+optimized_program.save("mipro_optimized.json")
 
-# Evaluate optimized program
-print(f"Evaluate optimized program...")
 evaluate(optimized_program, devset=devset[:])
 ```
 
@@ -355,31 +417,42 @@ evaluate(optimized_program, devset=devset[:])
 
 ```python
 from sentence_transformers import SentenceTransformer
-from dspy import Embedder
+from dspy import ChainOfThought, Embedder
 from dspy.teleprompt import KNNFewShot
-from dspy import ChainOfThought
 
-knn_optimizer = KNNFewShot(k=3, trainset=trainset, vectorizer=Embedder(SentenceTransformer("all-MiniLM-L6-v2").encode))
+knn_optimizer = KNNFewShot(
+    k=3,
+    trainset=trainset,
+    vectorizer=Embedder(SentenceTransformer("all-MiniLM-L6-v2").encode),
+)
 
 qa_compiled = knn_optimizer.compile(student=ChainOfThought("question -> answer"))
 ```
 
 ### BootstrapFewShotWithOptuna
 
+Requires `pip install "dspy[optuna]"`.
+
 ```python
 from dspy.teleprompt import BootstrapFewShotWithOptuna
 
-fewshot_optuna_optimizer = BootstrapFewShotWithOptuna(metric=your_defined_metric, max_bootstrapped_demos=2, num_candidate_programs=8, num_threads=NUM_THREADS)
+fewshot_optuna_optimizer = BootstrapFewShotWithOptuna(
+    metric=your_defined_metric,
+    max_bootstrapped_demos=2,
+    num_candidate_programs=8,
+    num_threads=NUM_THREADS,
+)
 
-your_dspy_program_compiled = fewshot_optuna_optimizer.compile(student=your_dspy_program, trainset=trainset, valset=devset)
+your_dspy_program_compiled = fewshot_optuna_optimizer.compile(
+    student=your_dspy_program,
+    trainset=trainset,
+    valset=devset,
+)
 ```
-
-Other custom configurations are similar to customizing the `dspy.BootstrapFewShot` optimizer.
-
 
 ### SIMBA
 
-SIMBA, which stands for Stochastic Introspective Mini-Batch Ascent, is a prompt optimizer that accepts arbitrary DSPy programs and proceeds in a sequence of mini-batches seeking to make incremental improvements to the prompt instructions or few-shot examples.
+SIMBA (Stochastic Introspective Mini-Batch Ascent) optimizes instructions and few-shot demonstrations over mini-batches.
 
 ```python
 from dspy.teleprompt import SIMBA
@@ -389,7 +462,6 @@ simba = SIMBA(metric=your_defined_metric, max_steps=12, max_demos=10)
 optimized_program = simba.compile(student=your_dspy_program, trainset=trainset)
 ```
 
-
 ## DSPy Tools and Utilities
 
 ### dspy.Tool
@@ -398,7 +470,7 @@ optimized_program = simba.compile(student=your_dspy_program, trainset=trainset)
 import dspy
 
 def search_web(query: str) -> str:
-    """Search the web for information"""
+    """Search the web for information."""
     return f"Search results for: {query}"
 
 tool = dspy.Tool(search_web)
@@ -408,10 +480,10 @@ result = tool(query="Python programming")
 ### dspy.streamify
 
 ```python
-import dspy
 import asyncio
+import dspy
 
-predict = dspy.Predict("question->answer")
+predict = dspy.Predict("question -> answer")
 
 stream_predict = dspy.streamify(
     predict,
@@ -420,30 +492,29 @@ stream_predict = dspy.streamify(
 
 async def read_output_stream():
     output_stream = stream_predict(question="Why did a chicken cross the kitchen?")
-
     async for chunk in output_stream:
         print(chunk)
 
 asyncio.run(read_output_stream())
 ```
 
-
 ### dspy.asyncify
 
 ```python
+import asyncio
 import dspy
 
 dspy_program = dspy.ChainOfThought("question -> answer")
 dspy_program = dspy.asyncify(dspy_program)
 
-asyncio.run(dspy_program(question="What is DSPy"))
+asyncio.run(dspy_program(question="What is DSPy?"))
 ```
-
 
 ### Track Usage
 
 ```python
 import dspy
+
 dspy.configure(track_usage=True)
 
 result = dspy.ChainOfThought(BasicQA)(question="What is 2+2?")
@@ -455,7 +526,6 @@ print(f"Token usage: {result.get_lm_usage()}")
 ```python
 import dspy
 
-# Configure cache settings
 dspy.configure_cache(
     enable_disk_cache=False,
     enable_memory_cache=False,
@@ -464,18 +534,18 @@ dspy.configure_cache(
 
 ## DSPy `Refine` and `BestOfN`
 
->`dspy.Suggest` and `dspy.Assert` are replaced by `dspy.Refine` and `dspy.BestOfN` in DSPy 2.6.
-
 ### BestOfN
 
-Runs a module up to `N` times with different rollout IDs (bypassing cache) and returns the best prediction, as defined by the `reward_fn`, or the first prediction that passes the `threshold`.
+Runs a module up to `N` times with different rollout IDs (bypassing cache) and returns the first prediction that meets `threshold` or the highest-scoring prediction according to `reward_fn`.
 
 ```python
 import dspy
 
 qa = dspy.ChainOfThought("question -> answer")
+
 def one_word_answer(args, pred):
-    return 1.0 if len(pred.answer) == 1 else 0.0
+    return 1.0 if len(pred.answer.split()) == 1 else 0.0
+
 best_of_3 = dspy.BestOfN(module=qa, N=3, reward_fn=one_word_answer, threshold=1.0)
 best_of_3(question="What is the capital of Belgium?").answer
 # Brussels
@@ -483,34 +553,33 @@ best_of_3(question="What is the capital of Belgium?").answer
 
 ### Refine
 
-Refines a module by running it up to `N` times with different rollout IDs (bypassing cache) and returns the best prediction, as defined by the `reward_fn`, or the first prediction that passes the `threshold`. After each attempt (except the final one), `Refine` automatically generates detailed feedback about the module's performance and uses this feedback as hints for subsequent runs, creating an iterative refinement process.
+Runs a module up to `N` times with different rollout IDs and generates feedback hints from failed attempts to guide later attempts.
 
 ```python
 import dspy
 
 qa = dspy.ChainOfThought("question -> answer")
+
 def one_word_answer(args, pred):
-    return 1.0 if len(pred.answer) == 1 else 0.0
-best_of_3 = dspy.Refine(module=qa, N=3, reward_fn=one_word_answer, threshold=1.0)
-best_of_3(question="What is the capital of Belgium?").answer
+    return 1.0 if len(pred.answer.split()) == 1 else 0.0
+
+refine = dspy.Refine(module=qa, N=3, reward_fn=one_word_answer, threshold=1.0)
+refine(question="What is the capital of Belgium?").answer
 # Brussels
 ```
 
 #### Error Handling
 
-By default, `Refine` will try to run the module up to N times until the threshold is met. If the module encounters an error, it will keep going up to N failed attempts. You can change this behavior by setting `fail_count` to a smaller number than `N`.
+By default, `BestOfN` and `Refine` tolerate up to `N` failed attempts (`fail_count=N`). Set `fail_count` lower to raise earlier:
 
 ```python
-refine = dspy.Refine(module=qa, N=3, reward_fn=one_word_answer, threshold=1.0, fail_count=1)
-...
+refine = dspy.Refine(
+    module=qa,
+    N=3,
+    reward_fn=one_word_answer,
+    threshold=1.0,
+    fail_count=1,
+)
 refine(question="What is the capital of Belgium?")
-# If we encounter just one failed attempt, the module will raise an error.
-```
-
-If you want to run the module up to N times without any error handling, you can set `fail_count` to `N`. This is the default behavior.
-
-```python
-refine = dspy.Refine(module=qa, N=3, reward_fn=one_word_answer, threshold=1.0, fail_count=3)
-...
-refine(question="What is the capital of Belgium?")
+# Raises if the first attempt fails.
 ```

@@ -294,7 +294,7 @@ create a file named `dspy_mcp_agent.py`, and follow the guide to add code to it.
 ### Gather Tools from MCP Servers
 
 We first need to gather all available tools from the MCP server and make them
-usable by DSPy. DSPy provides an API [`dspy.Tool`](https://dspy.ai/api/primitives/Tool/)
+usable by DSPy. DSPy provides an API [`dspy.Tool`](../../api/primitives/Tool.md)
 as the standard tool interface. Let's convert all the MCP tools to `dspy.Tool`.
 
 We use the MCP SDK v2 high-level `Client` to start the server, fetch its available tools, and convert
@@ -365,7 +365,7 @@ class DSPyAirlineCustomerService(dspy.Signature):
 And choose an LM for our agent:
 
 ```python
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 ```
 
 Then we create the ReAct agent by passing the tools and signature into the `dspy.ReAct` API. We can now
@@ -398,7 +398,7 @@ class DSPyAirlineCustomerService(dspy.Signature):
     )
 
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 
 async def run(user_request):
@@ -435,7 +435,7 @@ The model finishes by calling `submit` with `process_result`; ReAct does not add
 Inspect `result.history.messages` to see the structured tool calls and their results.
 
 The `history` field contains the thinking and acting process. If you're curious about what's happening
-under the hood, check out the [Observability Guide](https://dspy.ai/tutorials/observability/) to set up MLflow,
+under the hood, check out the [Observability Guide](../observability/index.md) to set up MLflow,
 which visualizes every step happening inside `dspy.ReAct`!
 
 

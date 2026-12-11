@@ -175,9 +175,9 @@ def gather_repository_info(repo_url):
 ```python
 def generate_llms_txt_for_dspy():
     # Configure DSPy (use your preferred LM)
-    lm = dspy.LM(model="gpt-4o-mini")
-    dspy.configure(lm=lm)
     os.environ["OPENAI_API_KEY"] = "<YOUR OPENAI KEY>"
+    lm = dspy.LM(model="openai/gpt-5.4-nano")
+    dspy.configure(lm=lm)
     
     # Initialize our analyzer
     analyzer = RepositoryAnalyzer()

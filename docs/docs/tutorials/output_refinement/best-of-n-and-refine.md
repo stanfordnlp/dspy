@@ -1,6 +1,6 @@
 # Output Refinement: BestOfN and Refine
 
-Both `BestOfN` and `Refine` are DSPy modules designed to improve the reliability and quality of predictions by making multiple `LM` calls with different rollout IDs to bypass caching. Both modules stop when they have reached `N` attempts or when the `reward_fn` returns an award above the `threshold`.
+Both `BestOfN` and `Refine` are DSPy modules designed to improve the reliability and quality of predictions by making multiple `LM` calls with different rollout IDs to bypass caching. Both modules stop when they have reached `N` attempts or when the `reward_fn` returns a reward at or above the `threshold`.
 
 ## BestOfN
 
@@ -8,7 +8,7 @@ Both `BestOfN` and `Refine` are DSPy modules designed to improve the reliability
 
 ### Basic Usage
 
-Lets say we wanted to have the best chance of getting a one word answer from the model. We could use `BestOfN` to try multiple rollout IDs and return the best result.
+Let's say we want the best chance of getting a one-word answer from the model. We can use `BestOfN` to try multiple rollout IDs and return the best result.
 
 ```python
 import dspy
@@ -104,8 +104,8 @@ class FactualityJudge(dspy.Signature):
 factuality_judge = dspy.ChainOfThought(FactualityJudge)
 
 def factuality_reward(args, pred: dspy.Prediction) -> float:
-    statement = pred.answer    
-    result = factuality_judge(statement)    
+    statement = pred.answer
+    result = factuality_judge(statement=statement)
     return 1.0 if result.is_factual else 0.0
 
 refined_qa = dspy.Refine(
@@ -147,4 +147,4 @@ print(result.summary)
 
 ## Migration from `dspy.Suggest` and `dspy.Assert`
 
-`BestOfN` and `Refine` are the replacements for `dspy.Suggest` and `dspy.Assert` as of DSPy 2.6.
+`dspy.Suggest` and `dspy.Assert` have been removed. Use `BestOfN` and `Refine` for inference-time checks and retries, or plain Python for hard rules.

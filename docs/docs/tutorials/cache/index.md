@@ -7,14 +7,14 @@ In this tutorial, we will explore the design of DSPy's caching mechanism and dem
 DSPy's caching system is architected in three distinct layers:
 
 1.  **In-memory cache**: Implemented using `cachetools.LRUCache`, this layer provides fast access to frequently used data.
-2.  **On-disk cache**: Leveraging `diskcache.FanoutCache`, this layer offers persistent storage for cached items.
+2.  **On-disk cache**: Built on `diskcache.FanoutCache`, this layer offers persistent storage for cached items.
 3.  **Prompt cache (Server-side cache)**: This layer is managed by the LLM service provider (e.g., OpenAI, Anthropic).
 
 DSPy controls its in-memory and on-disk answer caches. Provider-side prompt caching is separate: DSPy can pass caching instructions, but the provider determines eligibility, retention, and billing.
 
 ## Using DSPy Cache
 
-By default, both in-memory and on-disk caching are automatically enabled in DSPy. No specific action is required to start using the cache. When a cache hit occurs, you will observe a significant reduction in the module call's execution time. Furthermore, if usage tracking is enabled, the usage metrics for a cached call will be `None`.
+By default, both in-memory and on-disk caching are automatically enabled in DSPy. No specific action is required to start using the cache. When a cache hit occurs, you will observe a significant reduction in the module call's execution time. Furthermore, if usage tracking is enabled, `get_lm_usage()` returns `{}` (an empty dictionary) for a cached call.
 
 Consider the following example:
 
@@ -25,7 +25,7 @@ import time
 
 os.environ["OPENAI_API_KEY"] = "{your_openai_key}"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"), track_usage=True)
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"), track_usage=True)
 
 predict = dspy.Predict("question->answer")
 
@@ -42,7 +42,7 @@ A sample output looks like:
 
 ```
 Time elapse:  4.384113
-Total usage: {'openai/gpt-4o-mini': {'completion_tokens': 97, 'prompt_tokens': 144, 'total_tokens': 241, 'completion_tokens_details': {'accepted_prediction_tokens': 0, 'audio_tokens': 0, 'reasoning_tokens': 0, 'rejected_prediction_tokens': 0, 'text_tokens': None}, 'prompt_tokens_details': {'audio_tokens': 0, 'cached_tokens': 0, 'text_tokens': None, 'image_tokens': None}}}
+Total usage: {'openai/gpt-5.4-nano': {'completion_tokens': 97, 'prompt_tokens': 144, 'total_tokens': 241, 'completion_tokens_details': {'accepted_prediction_tokens': 0, 'audio_tokens': 0, 'reasoning_tokens': 0, 'rejected_prediction_tokens': 0, 'text_tokens': None}, 'prompt_tokens_details': {'audio_tokens': 0, 'cached_tokens': 0, 'text_tokens': None, 'image_tokens': None}}}
 
 Time elapse:  0.000529
 Total usage: {}
@@ -50,7 +50,7 @@ Total usage: {}
 
 ## Using Provider-Side Prompt Caching
 
-In addition to DSPy's built-in caching mechanism, you can leverage provider-side prompt caching offered by LLM providers like Anthropic and OpenAI. This feature is particularly useful when working with modules like `dspy.ReAct()` that send similar prompts repeatedly, as it reduces both latency and costs by caching prompt prefixes on the provider's servers.
+In addition to DSPy's built-in caching mechanism, you can use provider-side prompt caching offered by LLM providers like Anthropic and OpenAI. This feature is particularly useful when working with modules like `dspy.ReAct()` that send similar prompts repeatedly, as it reduces both latency and costs by caching prompt prefixes on the provider's servers.
 
 ### Native lm15 engines
 
@@ -220,22 +220,30 @@ class CustomCache(dspy.clients.Cache):
         {write your cache write logic}
 ```
 
-To ensure seamless integration with the rest of DSPy, it is recommended to implement your custom cache using the same method signatures as the base class, or at a minimum, include `**kwargs` in your method definitions to prevent runtime errors during cache read/write operations.
+To ensure compatibility with the rest of DSPy, implement your custom cache using the same method signatures as the base class, or at a minimum include `**kwargs` in your method definitions to prevent runtime errors during cache read/write operations.
 
 Once your custom cache class is defined, you can instruct DSPy to use it:
 
 ```python
-dspy.cache = CustomCache()
+dspy.cache = CustomCache(
+    enable_disk_cache=True,
+    enable_memory_cache=True,
+    disk_cache_dir=dspy.clients.DISK_CACHE_DIR,
+)
 ```
 
-Let's illustrate this with a practical example. Suppose we want the cache key computation to depend solely on the request message content, ignoring other parameters like the specific LM being called. We can create a custom cache as follows:
+Let's illustrate this with a practical example. Suppose we want the cache key computation to depend solely on the canonical system prompt and message content, ignoring other parameters like the specific LM being called. We can create a custom cache as follows:
 
 ```python
 class CustomCache(dspy.clients.Cache):
 
     def cache_key(self, request: dict[str, Any], ignored_args_for_cache_key: Optional[list[str]] = None) -> str:
-        messages = request.get("messages", [])
-        return sha256(orjson.dumps(messages, option=orjson.OPT_SORT_KEYS)).hexdigest()
+        inner = request.get("request", {})
+        payload = {
+            "system": inner.get("system"),
+            "messages": inner.get("messages", []),
+        }
+        return sha256(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)).hexdigest()
 
 dspy.cache = CustomCache(enable_disk_cache=True, enable_memory_cache=True, disk_cache_dir=dspy.clients.DISK_CACHE_DIR)
 ```
@@ -249,7 +257,7 @@ import time
 
 os.environ["OPENAI_API_KEY"] = "{your_openai_key}"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 predict = dspy.Predict("question->answer")
 
@@ -258,7 +266,7 @@ result1 = predict(question="Who is the GOAT of soccer?")
 print(f"Time elapse: {time.time() - start: 2f}")
 
 start = time.time()
-with dspy.context(lm=dspy.LM("openai/gpt-4.1-mini")):
+with dspy.context(lm=dspy.LM("openai/gpt-5.4-mini")):
     result2 = predict(question="Who is the GOAT of soccer?")
 print(f"Time elapse: {time.time() - start: 2f}")
 ```
@@ -269,19 +277,23 @@ The time elapsed will indicate that the cache is not hit on the second call. How
 import dspy
 import os
 import time
-from typing import Dict, Any, Optional
+from typing import Any, Optional
 import orjson
 from hashlib import sha256
 
 os.environ["OPENAI_API_KEY"] = "{your_openai_key}"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 class CustomCache(dspy.clients.Cache):
 
     def cache_key(self, request: dict[str, Any], ignored_args_for_cache_key: Optional[list[str]] = None) -> str:
-        messages = request.get("messages", [])
-        return sha256(orjson.dumps(messages, option=orjson.OPT_SORT_KEYS)).hexdigest()
+        inner = request.get("request", {})
+        payload = {
+            "system": inner.get("system"),
+            "messages": inner.get("messages", []),
+        }
+        return sha256(orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)).hexdigest()
 
 dspy.cache = CustomCache(enable_disk_cache=True, enable_memory_cache=True, disk_cache_dir=dspy.clients.DISK_CACHE_DIR)
 
@@ -292,7 +304,7 @@ result1 = predict(question="Who is the GOAT of volleyball?")
 print(f"Time elapse: {time.time() - start: 2f}")
 
 start = time.time()
-with dspy.context(lm=dspy.LM("openai/gpt-4.1-mini")):
+with dspy.context(lm=dspy.LM("openai/gpt-5.4-mini")):
     result2 = predict(question="Who is the GOAT of volleyball?")
 print(f"Time elapse: {time.time() - start: 2f}")
 ```

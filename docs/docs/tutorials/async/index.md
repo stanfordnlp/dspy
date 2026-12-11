@@ -1,7 +1,7 @@
 # Async DSPy Programming
 
 DSPy provides native support for asynchronous programming, allowing you to build more efficient and
-scalable applications. This guide will walk you through how to leverage async capabilities in DSPy,
+scalable applications. This guide walks through how to use async capabilities in DSPy,
 covering both built-in modules and custom implementations.
 
 ## Why Use Async in DSPy?
@@ -59,7 +59,7 @@ import os
 
 os.environ["OPENAI_API_KEY"] = "your_api_key"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 predict = dspy.Predict("question->answer")
 
 async def main():
@@ -73,7 +73,7 @@ asyncio.run(main())
 
 ### Working with Async Tools
 
-DSPy's `Tool` class seamlessly integrates with async functions. When you provide an async
+DSPy's `Tool` class works directly with async functions. When you provide an async
 function to `dspy.Tool`, you can execute it using `acall()`. This is particularly useful
 for I/O-bound operations or when working with external services.
 
@@ -104,6 +104,7 @@ asyncio.run(main())
 If you need to call an async tool from synchronous code, you can enable automatic async-to-sync conversion:
 
 ```python
+import asyncio
 import dspy
 
 async def async_tool(x: int) -> int:
@@ -140,7 +141,7 @@ import asyncio
 import os
 
 os.environ["OPENAI_API_KEY"] = "your_api_key"
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 class MyModule(dspy.Module):
     def __init__(self):
@@ -150,7 +151,7 @@ class MyModule(dspy.Module):
     async def aforward(self, question, **kwargs):
         # Execute predictions sequentially but asynchronously
         answer = await self.predict1.acall(question=question)
-        return await self.predict2.acall(answer=answer)
+        return await self.predict2.acall(answer=answer.answer)
 
 
 async def main():

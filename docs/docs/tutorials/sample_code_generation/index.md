@@ -31,7 +31,7 @@ from urllib.parse import urljoin, urlparse
 import time
 
 # Configure DSPy
-lm = dspy.LM(model='openai/gpt-4o-mini')
+lm = dspy.LM(model='openai/gpt-5.4-nano')
 dspy.configure(lm=lm)
 
 class DocumentationFetcher:
