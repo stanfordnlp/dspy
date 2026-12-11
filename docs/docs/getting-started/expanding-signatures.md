@@ -80,12 +80,12 @@ Novel jokes echo
 
 Inline types instruct DSPy to coerce the LM’s output into the types we ask for, and surface clear warnings when they can’t. This catches a class of silent failures that prompt-only systems hide.
 
-Types also let us communicate structural details that are easier to express in code than in natural language. [Richer types](../diving-deeper/signatures-in-depth.md) – like Pydantic models, `TypedDicts`, or `dataclasses` – can pack plenty of details that help LMs correctly complete a task.
+Types also put hard structural constraints in code instead of prose. [Richer types](../diving-deeper/signatures-in-depth.md) (such as Pydantic models, `TypedDict`s, or `dataclasses`) carry exact schemas that DSPy validates at the boundary.
 
-This is especially helpful when typing output fields. For example, if we wanted to modify our program to generate several haikus we could make our output field name plural and type it as a `list[str]`:
+This is especially helpful when typing output fields. To generate several haikus, make the output field name plural and type it as `list[str]`:
 
-```
-haiku_bot = dspy.Predict("location, mood -> haikus:list[str]")
+```py
+haiku_bot = dspy.Predict("location, mood -> haikus: list[str]")
 result = haiku_bot(location="a sunny beach", mood="relaxed")
 print(f"Generated {len(result.haikus)} haikus, here's the first:")
 print(result.haikus[0])

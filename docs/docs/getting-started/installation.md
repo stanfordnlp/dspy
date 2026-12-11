@@ -2,32 +2,19 @@
 
 Install DSPy with `pip install dspy` or run `uv add dspy` to add DSPy to a virtual environment. DSPy works in Python 3.10+ environments.
 
-For the optional LiteLLM compatibility engine, install `pip install "dspy[litellm]"`
-or run `uv add "dspy[litellm]"`. Native imports and calls do not require LiteLLM.
-If a call selects compatibility without the extra installed, DSPy raises an error
-with the installation command. Application-owned integrations can also use this
-extra; see the bounded [text-only Bedrock Nova recipe](../api/models/LM.md#application-owned-exception-text-only-bedrock-nova).
+For the optional LiteLLM compatibility engine, install `pip install "dspy[litellm]"` or run `uv add "dspy[litellm]"`. Native imports and calls do not require LiteLLM. If a call selects compatibility without the extra installed, DSPy raises an error with the installation command. Application-owned integrations can also use this extra; see the bounded [text-only Bedrock Nova recipe](../api/models/LM.md#application-owned-exception-text-only-bedrock-nova).
 
-The extra excludes LiteLLM 1.106.0–1.106.7 and 1.108.0–1.108.3. Those releases
-import MCP 2-only gateway code during ordinary Responses calls and Chat calls
-with tools, even when no MCP gateway is requested. LiteLLM 1.108.4 fixes that
-unnecessary import ([upstream fix](https://github.com/BerriAI/litellm/pull/45961)).
-Older versions outside this affected interval remain eligible; installing the
-extra does not require MCP or upgrade it to version 2. The exclusion also applies
-when MCP 2 would make an affected release work, because package requirements
-cannot express a constraint conditional on another package's installed version.
-For actual LiteLLM MCP gateway use, install LiteLLM's own `mcp` extra and follow
-its version-specific requirements; DSPy's separate `mcp` extra does not activate it.
+The extra excludes LiteLLM 1.106.0 to 1.106.7 and 1.108.0 to 1.108.3 because those releases import MCP 2 gateway code during ordinary calls even when no MCP gateway is requested ([upstream fix](https://github.com/BerriAI/litellm/pull/45961)). Older releases outside those ranges and 1.108.4+ remain eligible, and installing the extra does not require MCP. For LiteLLM's own MCP gateway, install LiteLLM's `mcp` extra directly.
 
 ## Connecting to a language model
 
-DSPy connects to language models with the `dspy.LM` class. To set up a language model, we provide a `"provider/model"` format string and an API key:
+DSPy connects to language models with the `dspy.LM` class. To set up a language model, pass a `"provider/model"` string and an API key:
 
 ```py
 import dspy
 
 # Pass the key explicitly...
-lm = dspy.LM("openai/gpt-5-nano", api_key="YOUR_OPENAI_API_KEY")
+lm = dspy.LM("openai/gpt-5.4-nano", api_key="YOUR_OPENAI_API_KEY")
 
 dspy.configure(lm=lm)
 ```
@@ -70,12 +57,7 @@ For example, after setting `ANTHROPIC_API_KEY`:
 dspy.configure(lm=dspy.LM("anthropic/claude-sonnet-4-5-20250929"))
 ```
 
-Native Vertex uses its own `vertex:` route, not the LiteLLM `vertex_ai/` prefix or
-`vertex_project` / `vertex_location` kwargs. A service-account file can be selected
-with `GOOGLE_APPLICATION_CREDENTIALS`. Set `GOOGLE_CLOUD_LOCATION` explicitly when
-region matters; its default is `global`. Azure LM calls use the native v1 route,
-not the old `api_version` configuration. Use `model_type="responses"` for a native
-Responses endpoint; `model_type="text"` requires optional LiteLLM compatibility.
+Native Vertex uses its own `vertex:` route, not the LiteLLM `vertex_ai/` prefix or `vertex_project` / `vertex_location` kwargs. A service-account file can be selected with `GOOGLE_APPLICATION_CREDENTIALS`. Set `GOOGLE_CLOUD_LOCATION` explicitly when region matters; its default is `global`. Azure LM calls use the native v1 route, not the old `api_version` configuration. `model_type` defaults to `"auto"`, which selects the Responses API for OpenAI and Azure; pass `model_type="chat"` for a Chat-only endpoint, or `model_type="text"` with optional LiteLLM compatibility.
 
 For an OpenAI-compatible Chat Completions server using bearer authentication:
 
@@ -84,14 +66,11 @@ lm = dspy.LM(
     "openai/your-model-name",
     api_base="https://your-provider.example/v1",
     api_key="YOUR_PROVIDER_KEY",
+    model_type="chat",
 )
 ```
 
-An unlisted service can be [registered](../tutorials/custom_lm_engines/index.md#declaring-a-provider-instead-of-writing-an-engine)
-when it uses a supported wire dialect. Other protocols or authentication flows
-can use optional LiteLLM compatibility where supported, or a custom engine.
-Compatibility support does not establish native parity. Embeddings have a separate
-[OpenAI SDK or callable interface](../api/models/Embedder.md), with no LiteLLM fallback.
+An unlisted service can be [registered](../tutorials/custom_lm_engines/index.md#declaring-a-provider-instead-of-writing-an-engine) when it uses a supported wire dialect. Other protocols or authentication flows can use optional LiteLLM compatibility where supported, or a custom engine. Compatibility support does not establish native parity. Embeddings have a separate [OpenAI SDK or callable interface](../api/models/Embedder.md), with no LiteLLM fallback.
 
 ---
 

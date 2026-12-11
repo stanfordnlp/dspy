@@ -2,7 +2,7 @@
 
 ## Intent
 
-A `dspy.Module` is the unit of composition: subclass it, define some sub-modules in `__init__`, and write a `forward()` that pipes inputs through them. Modules are how custom logic — control flow, branching, multiple LM calls, post-processing — fits into the DSPy ecosystem in a way that optimizers, save/load, settings overrides, and parallel execution all keep working.
+A `dspy.Module` is the unit of composition and inference strategy: subclass it, define sub-modules in `__init__`, and write `forward()` in plain Python to handle control flow, branching, multiple LM calls, and hard rules. Split a program into sub-modules to express what your system needs rather than to work around a single model's quirks (see [Principles of AI programming](../why-dspy/principles.md)). Keeping composition inside `dspy.Module` ensures optimizers, save/load, settings overrides, and parallel execution keep working.
 
 Read this when you’ve outgrown `Predict` / `ChainOfThought` / `ReAct` on their own and want to compose them, or when you want to understand what `__call__` does to your `forward()` behind the scenes.
 
@@ -14,23 +14,23 @@ That’s the contract: define sub-modules in `__init__`, do the work in `forward
 
 ### 2. Sub-modules are discovered by walking `self.__dict__`, not registered
 
-Assignment is the registration. There’s no `register_module()` call and no inheritance trick. The tree-walk methods (`named_predictors`, `named_parameters`, `named_sub_modules`) inspect `self.__dict__` at call time and recurse into lists and dicts as well as direct attributes. Discovery being lazy means you don’t have to remember to register, but it also means a sub-module hidden inside a closure or a non-walked container is invisible to optimizers and to `dump_state`.
+Assignment is the registration. There’s no `register_module()` call and no inheritance trick. The tree-walk methods (`named_predictors`, `named_parameters`, `named_sub_modules`) inspect `self.__dict__` at call time and recurse into lists, tuples, and dicts as well as direct attributes. Lazy discovery means you don’t have to remember to register, but a sub-module hidden inside a closure or a non-walked container is invisible to optimizers and to `dump_state`.
 
 ### 3. `Parameter` is the marker that flags an attribute as optimizer-visible
 
-When you assign `self.max_iters = 5`, the tree walk skips it. When you assign `self.predict = dspy.Predict(...)`, it’s a `Parameter` and gets included. This keeps `dump_state` small and the optimizer’s search space focused — only the things that should learn are exposed. `Predict` is a `Parameter`; `Retrieve` is too; plain Python attributes are not.
+When you assign `self.max_iters = 5`, the tree walk skips it. When you assign `self.predict = dspy.Predict(...)`, it’s a `Parameter` and gets included. This keeps `dump_state` small and the optimizer’s search space focused so only learnable components are exposed. `Predict` is a `Parameter`; `Flex` and `Retrieve` are too; plain Python attributes are not.
 
 ### 4. `__call__` wraps `forward()` with infrastructure
 
-Going through `__call__` is what pushes `self` onto `settings.caller_modules`, opens a usage-tracking context when `settings.track_usage` is true, and runs the callback decorator chain. Calling `forward()` directly bypasses all of that — usage doesn’t get tallied, callbacks don’t fire, the caller stack doesn’t update. The deprecation warning on direct `forward` calls is there for that reason. Always invoke a module as `module(...)`.
+Going through `__call__` pushes `self` onto `settings.caller_modules`, opens a usage-tracking context when `settings.track_usage` is true, and runs the callback decorator chain. Calling `forward()` directly bypasses all of that, so usage doesn’t get tallied, callbacks don’t fire, and the caller stack doesn’t update. The deprecation warning on direct `forward` calls is there for that reason. Always invoke a module as `module(...)`.
 
 ### 5. Async sits alongside sync via `acall()` / `aforward()`
 
-`acall` mirrors `__call__`‘s infrastructure for async; `aforward` is the async counterpart to `forward`. A module that doesn’t define `aforward` falls back to running the sync `forward` in a worker thread via `asyncify`. That gives you a path from “sync only” to “fully async” without rewriting the world — async one sub-module at a time, leave the rest as-is.
+`acall` mirrors `__call__`‘s infrastructure for async; `aforward` is the async counterpart to `forward`. A module that doesn’t define `aforward` falls back to running the sync `forward` in a worker thread via `asyncify`. That gives you a path from “sync only” to “fully async” one sub-module at a time while leaving the rest as-is.
 
 ### 6. Settings propagate via context, not constructor args
 
-Sub-modules read `dspy.settings.lm` (and `.adapter`, `.callbacks`) at call time. The consequence: `with dspy.context(lm=other_lm): result = my_module(...)` swaps the LM for every sub-module inside, no rewiring needed. The price is implicit state — a sub-module’s behavior depends on whoever calls it, not only on what was assigned in `__init__`. The composition story is worth the tradeoff.
+Sub-modules read `dspy.settings.lm` (and `.adapter`, `.callbacks`) at call time. `with dspy.context(lm=other_lm): result = my_module(...)` swaps the LM for every sub-module inside with no rewiring. The tradeoff is implicit state: a sub-module’s behavior depends on whoever calls it, not only on what was assigned in `__init__`.
 
 ### 7. `_compiled=True` freezes a sub-module’s parameters from optimizers
 
@@ -51,49 +51,49 @@ Grouped by what you’re trying to do.
 ### Defining a module
 
 **`dspy.Module(callbacks=None)`**  
-Subclass it. The base stores `callbacks`, `history`, and the `_compiled` flag — nothing more. The interesting behavior is in `__call__` and the tree-walk methods.
+Subclass it. The base stores `callbacks`, `history`, and the `_compiled` flag, and nothing more. The interesting behavior is in `__call__` and the tree-walk methods.
 
 **`Module.__call__(*args, **kwargs)`**  
-Pushes `self` onto `settings.caller_modules`, opens a usage-tracking context if `settings.track_usage`, runs `forward` (decorated with `@with_callbacks`), and returns the `Prediction`. If `forward` returns something other than a `Prediction`, you’ll get a warning — usage tracking relies on the `Prediction` return type. Direct calls to `module.forward(...)` log a deprecation warning.
+Pushes `self` onto `settings.caller_modules`, opens a usage-tracking context if `settings.track_usage`, runs `forward` (decorated with `@with_callbacks`), and returns the `Prediction`. If `forward` returns something other than a `Prediction`, DSPy logs a warning because usage tracking relies on the `Prediction` return type. Direct calls to `module.forward(...)` log a deprecation warning.
 
 **`Module.forward(**kwargs)`**  
-What you override. Accept signature inputs as keyword arguments, do your work, return a `Prediction`. Don’t put settings reads in `__init__` — read them inside `forward` so the current LM and adapter are picked up at call time, not at construction time.
+What you override. Accept signature inputs as keyword arguments, do your work, return a `Prediction`. Read settings inside `forward`, not `__init__`, so the current LM and adapter are picked up at call time rather than construction time.
 
 **`Module.acall(*args, **kwargs)` / `Module.aforward(**kwargs)`**  
-Async variants. `acall` is the public entry; `aforward` is what you override. If you don’t define `aforward`, `acall` falls back to running `forward` inside `asyncify`. Useful when one sub-module is async-only — you can `await` it from `aforward` without making the rest of the program async.
+Async variants. `acall` is the public entry; `aforward` is what you override. If you don't define `aforward`, `acall` falls back to running `forward` inside `asyncify`. This is useful when one sub-module is async-only and you want to `await` it from `aforward` without making the rest of the program async.
 
 **`ProgramMeta`**  
-The metaclass on `Module`. You won’t subclass or instantiate it. It installs `_base_init` as a fallback so `super().__init__()` isn’t strictly required. When an error trace lands inside it, the cause is usually a missing `super().__init__()`.
+The metaclass on `Module`. You won't subclass or instantiate it. It installs `_base_init` as a fallback so `super().__init__()` isn't strictly required. When an error trace lands inside it, the cause is usually a missing `super().__init__()`.
 
 ### Walking the module tree
 
-All of these rely on the same primitive: walk `self.__dict__`, recurse into lists and dicts, yield anything that matches the target type.
+All of these rely on the same primitive: walk `self.__dict__`, recurse into lists, tuples, and dicts, and yield anything that matches the target type.
 
 **`Module.named_predictors()` / `Module.predictors()`**  
-Discovers every `Predict` instance under this module. Used by optimizers to find what to optimize. Order is the order of discovery (depth-first through `__dict__`).
+Discovers every `Predict` instance under this module. Used by optimizers to find what to optimize. Order is the order of discovery (breadth-first through `__dict__`).
 
 **`Module.named_parameters()` / `Module.parameters()`**  
 Discovers every `Parameter`. Honors `_compiled`: a sub-module marked compiled is skipped, and the optimizer leaves its parameters alone.
 
-**`Module.named_sub_modules(type_=BaseModule, skip_compiled=False)`**  
-The generator the others build on. Use it directly when you want a custom walk — every `ReAct` instance, every sub-module of a specific user class, anything you can filter by `type_`.
+**`Module.named_sub_modules(type_=None, skip_compiled=False)`**  
+The generator the others build on (`type_=None` defaults to `BaseModule`). Use it directly when you want a custom walk, such as every `ReAct` instance or every sub-module of a specific user class.
 
 **`Module.map_named_predictors(func)`**  
-Applies `func` to each predictor and replaces it in place. The hook teleprompts use when swapping in optimized predictors. You’ll rarely need it directly.
+Applies `func` to each predictor and replaces it in place. Optimizers use this hook when swapping in compiled predictors; you rarely need it directly.
 
 ### Setting and getting the LM
 
 **`Module.set_lm(lm)`**  
-Walks every predictor in the tree and assigns `lm`. Useful when you’ve built a program with one LM and want to re-evaluate it on another without changing settings globally.
+Walks every predictor in the tree and assigns `lm`. Useful when you've built a program with one LM and want to re-evaluate it on another without changing settings globally.
 
 **`Module.get_lm()` → `LM`**  
 Returns the LM if every predictor agrees on one. Raises `ValueError` on a mix. A sanity check before fine-tuning or saving, when you want to confirm the whole program is on one model.
 
 ### State and copies
 
-The save/load surface. The full lifecycle — JSON vs PKL, full-program vs state-only, `save_program=True` — lives in [Saving and loading](saving-and-loading.md); the methods here are what that page is about.
+The save/load surface. The full lifecycle (JSON vs PKL, state-only vs `save_program=True`) lives in [Saving and loading](saving-and-loading.md).
 
-**`Module.dump_state(json_mode=True)` / `Module.load_state(state, allow_unsafe_lm_state=False)`**  
+**`Module.dump_state(json_mode=True)` / `Module.load_state(state, *, allow_unsafe_lm_state=False)`**  
 Round-trips the optimizer-visible state: per-predictor demos, traces, signature instructions, LM config. Not the Python class itself.
 
 **`Module.save(path, save_program=False, modules_to_serialize=None)` / `Module.load(path, allow_pickle=False, allow_unsafe_lm_state=False)`**  
@@ -103,7 +103,7 @@ The user-facing pair. `save_program=True` cloudpickles the whole module to a dir
 Tries `copy.deepcopy`, falls back to attribute-by-attribute copy on `TypeError`. Optimizers use this to fork candidate programs.
 
 **`Module.reset_copy()`**  
-`deepcopy()` then `reset()` on every parameter. Use it for a fresh program — same structure, no optimizer state.
+`deepcopy()` then `reset()` on every parameter. Use it for a fresh program with the same structure and no optimizer state.
 
 ### Batch execution
 
@@ -130,12 +130,13 @@ Builds a Prediction from multiple LM completions. `BestOfN`, `MultiChainComparis
 A `Completions` object when the prediction came from `n > 1` samples; `pred.completions[i]` returns the i-th completion as its own `Prediction`. `None` for single-sample calls.
 
 **`Prediction.get_lm_usage()` / `Prediction.set_lm_usage(tokens_dict)`**  
-Token-usage accounting. Populated when the prediction ran under `dspy.settings(track_usage=True)`.
+Token-usage accounting. Populated when the prediction ran under `dspy.configure(track_usage=True)` or `with dspy.context(track_usage=True):`.
 
-**Comparison to `dspy.Example`.** Same storage layer; different intent. `Example` is for training data — it carries `_demos` and `_input_keys`, and `.with_inputs` returns a filtered copy. `Prediction` is for module outputs — no input/output split, plus completions and usage. Use `Example` for what goes in, `Prediction` for what comes out.
+**Comparison to `dspy.Example`.** Same storage layer; different intent. `Example` is for training data: it carries `_demos` and `_input_keys`, and `.with_inputs` returns a filtered copy. `Prediction` is for module outputs: no input/output split, plus completions and usage. Use `Example` for what goes in, `Prediction` for what comes out.
 
 ## Cross-links
 
-- Each built-in module subclass has its own DD page: see the predictor zoo, ReAct, and the optimizer-specific pages.
-- [Saving and loading](saving-and-loading.md) covers the persistence story in detail.
-- [Settings and context()](settings-and-context.md) covers how LM / adapter / callback overrides propagate into a module’s sub-modules.
+- [Built-in module variants](built-in-module-variants.md), [ReAct](react.md), [RLM](rlm.md), and [Flex](flex.md): DSPy's built-in inference strategies.
+- [Optimizers: choosing one](choosing-an-optimizer.md): how optimizers traverse and compile module trees.
+- [Saving and loading](saving-and-loading.md): the persistence lifecycle in detail.
+- [Settings and context()](settings-and-context.md): how LM, adapter, and callback overrides propagate into a module's sub-modules.

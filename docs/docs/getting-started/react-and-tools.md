@@ -62,9 +62,9 @@ ReAct returns the output fields declared by `HaikuBot`, along with `history` and
 
 ReAct is a test-time (or inference time) loop strategy. We hand the model a set of tools and a task. The `dspy.ReAct` module instructs the model to reason then act using its tools. Each model turn can request multiple tools, which DSPy executes sequentially. A successful `submit` ends the loop with typed output fields.
 
-The model decides how many loops to run, but we can cap the number with the `max_iters` parameter, like so:
+The model decides how many loops to run, but we can cap the number with the `max_iters` parameter:
 
-```
+```py
 haiku_bot = dspy.ReAct(HaikuBot, tools=[wikipedia_search, get_wikipedia_page], max_iters=4)
 ```
 

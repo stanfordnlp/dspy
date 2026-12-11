@@ -59,13 +59,13 @@ The conversion is explicit because driving an async tool from an existing event 
 
 ### Adapters choose text or native formatting
 
-The tool itself is provider-neutral. An adapter decides whether to render its schema into text or send it through a provider's native function-calling API. For example:
+The tool itself is provider-neutral. An adapter decides whether to render its schema into text or send it through a provider's native function-calling API. DSPy's default adapter (`XMLAdapter(use_native_function_calling=True)`) enables native function calling automatically when the LM supports it. To force text-based tool calling or select another adapter explicitly, pass `use_native_function_calling` via `dspy.context`:
 
 ```python
-adapter = dspy.ChatAdapter(use_native_function_calling=True)
+adapter = dspy.XMLAdapter(use_native_function_calling=True)
 
 with dspy.context(adapter=adapter):
-    result = agent(question="What changed in DSPy 3.3?")
+    result = agent(question="What changed in DSPy 3.5?")
 ```
 
 When native calling is active and the LM supports it, the adapter converts each tool with `Tool.as_function_tool()` into an lm15 `FunctionTool` and sends it in the LM request. Otherwise, it keeps tool selection in DSPy's normal adapter-formatted fields. The same `Tool` works in either mode.
@@ -127,9 +127,9 @@ Stores one or more requested calls in a provider-neutral form.
 
 ## Cross-links
 
-- [ReAct](react.md) — how DSPy's agent loop chooses, executes, records, and replays tools.
-- [Adapters: how signatures become prompts](adapters.md) — where tool schemas and `ToolCalls` become provider requests and responses.
-- [RLM: exploring large contexts with code](rlm.md) — how RLM makes supplied tools callable inside its sandbox.
-- [Built-in module variants](built-in-module-variants.md) — other modules that consume tools.
+- [ReAct](react.md): how DSPy's agent loop chooses, executes, records, and replays tools.
+- [Adapters: how signatures become prompts](adapters.md): where tool schemas and `ToolCalls` become provider requests and responses.
+- [RLM: exploring large contexts with code](rlm.md): how RLM makes supplied tools callable inside its sandbox.
+- [Built-in module variants](built-in-module-variants.md): other modules that consume tools.
 - [`dspy.Tool` API reference](../api/primitives/Tool.md)
 - [`dspy.ToolCalls` API reference](../api/primitives/ToolCalls.md)

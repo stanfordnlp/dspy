@@ -2,31 +2,27 @@
 
 ## Why optimizers need metrics
 
-Before DSPy can improve our program automatically, we need to tell it what “better” means. That starts with a metric and a baseline evaluation. In this section we’ll see why optimization beats hand-tuning, design a quantifiable metric for our haiku task, and run a baseline score so we have something to beat.
+Before DSPy can improve our program automatically, we need to tell it what "better" means. That starts with a metric and a baseline evaluation. A metric is part of the specification, not just a single number to maximize: read real outputs and group failures into kinds before writing one (see [Principles of AI programming](../why-dspy/principles.md)).
 
-So far we’ve written DSPy programs by hand. Our signatures and instructions are only as good as what we type, with no examples to learn from. The quality of our haikus depends on the base knowledge a given model has about locations and writing haikus.
+*Optimizers* change the implementation (instructions, demonstrations, code, or weights) while leaving your requirements intact. [DSPy ships several](../diving-deeper/choosing-an-optimizer.md): some select few-shot demonstrations, others rewrite signature instructions, and a few optimize module code or fine-tune model weights. All of them run your program on examples and keep the version that scores best against your metric.
 
-*Optimizers* close that gap. An optimizer is an algorithm that improves your program automatically, and [DSPy ships several](../diving-deeper/choosing-an-optimizer.md). Some select small input/output pairs (few-shot examples) to include in the prompt as demonstrations. Others rewrite the natural-language instructions in your signatures. A few go further and fine-tune the underlying model. What they share is a loop: run your program many times, keep the version that scores best.
+To decide what "better" means, an optimizer needs a *metric*: a Python function that scores a single prediction.
 
-To decide what “better” means, an optimizer needs a *metric*: a Python function that scores a single prediction.
+Outside DSPy, evaluation code often spends effort on structural checks (valid JSON, required fields, parsing). Typed signatures and adapters already handle structure, so DSPy metrics focus on task quality: did the haiku evoke the place, did the answer reach the right conclusion, did the agent do what we asked?
 
-Outside DSPy, evaluation code often spends real effort on structural checks — did the model return valid JSON, are the right fields filled, does the output parse. Signatures already handle structure for us, so our metrics focus on the goal of the task: did the haiku evoke the place, did the answer reach the right conclusion, did the agent do what we asked. Rubrics, judges, and dataset comparisons all aim at that.
+Most metrics combine one or more of these patterns:
 
-There are many ways to define your metric, but most use one or more of these patterns:
+- **Labeled data comparisons:** Compare the prediction against a gold output labeled by an expert. For example, a dataset of five-haiku arrays paired with one ideal pick lets you evaluate and optimize the ensemble judge.
+- **Rule-based checks:** Evaluate verifiable properties in code, such as counting lines and syllables in a haiku or checking that it does not echo inputs verbatim.
+- **[LLM judges](../diving-deeper/metrics-and-evaluation.md):** Evaluate with another, usually larger, model. You can ask a frontier model how well a smaller model's haiku evokes a place and season; the optimizer then bakes those judgments into the smaller model's instructions once, instead of calling the judge on every inference.
 
-- **Labeled data comparisons:** Compare the prediction against a “gold” output, usually labeled by a human expert. For example, a dataset of five-haiku arrays each paired with one ideal pick would let us evaluate and optimize the ensemble judge.  
-- **Rule-based checks:** Evaluate with code that checks verifiable properties. For our haiku program, this might involve counting lines and syllables in a haiku.  
-- **[LLM judges](../diving-deeper/metrics-and-evaluation.md):** Evaluate with another, usually larger, model. We might ask a frontier model how well a smaller model’s haiku evokes a place and season, similar to our ensemble’s judge. But here the optimizer bakes those judgments into the smaller model’s instructions once, instead of calling the judge with every inference.
-
-You can get creative and clever with these patterns. For example, we could measure our program’s ability to evoke a specific place by generating sets of haikus from varied location inputs, presenting an LLM judge with the array, and asking it to pick the verse matching a given location.
-
-Today, however, we’re going to keep it simple. We’re going to use a *quantifiable metric* that checks a haiku’s syllable count, line count, tense, first-person usage, and whether it echoes our input terms verbatim.
+In this section we start with a simple rule-based metric to measure a baseline, then expand it in the next section for GEPA optimization.
 
 ## Preparing examples from the haiku dataset
 
-We’ve created a dataset of example inputs by randomly grouping locations, seasons, and mood strings. [Click here to download the JSONL file](https://gist.github.com/dbreunig/b64412e6103d41889f3a87615008408d), containing 800 rows.
+We've created a dataset of example inputs by randomly grouping locations, seasons, and mood strings. [Click here to download the JSONL file](https://gist.github.com/dbreunig/b64412e6103d41889f3a87615008408d), containing 800 rows.
 
-To prepare them for an evaluation or optimization, we need to convert each record into a `dspy.Example` object, like so:
+To prepare them for evaluation or optimization, convert each record into a `dspy.Example` object and split into `train`, `val`, and a held-out `test` set:
 
 ```py
 import json
@@ -41,7 +37,7 @@ with open("haiku_examples.jsonl") as f:
                 season=row["season"],
                 mood=row["mood"],
             ).with_inputs("location", "season", "mood")
-        ) 
+        )
 
 n = len(examples)
 train_end = int(n * 0.75)
@@ -49,28 +45,24 @@ val_end = int(n * 0.875)
 train, val, test = examples[:train_end], examples[train_end:val_end], examples[val_end:]
 ```
 
-`.with_inputs` is how you tell DSPy which fields of an `Example` should be passed to the program at call time. In this dataset every field is an input, because our metric will score the haiku against its own rules rather than against a labeled answer. A question-answering dataset is the more typical shape: each row carries `(question, answer)`, you’d call `.with\_inputs(“question”)`, and DSPy would pass only the question to the program while holding `answer` back for the metric.
+`.with_inputs` tells DSPy which fields of an `Example` to pass to the program at call time. Here every field is an input because our metric grades the haiku by rule rather than against a reference answer. In a typical question-answering dataset, each row carries `(question, answer)`, you call `.with_inputs("question")`, and DSPy passes only `question` to the program while holding `answer` back for the metric. Keep `test` untouched until after you finish choosing your program and optimizer settings on `val`.
 
 ## Building our evaluation metric
 
-A metric function for `dspy.Evaluate` accepts the original `example` and the program’s `prediction`, and returns a single float. By convention, scores fall in between 0.0 and 1.0 (higher is better).
+A metric function for `dspy.Evaluate` accepts the original `example` and the program's `prediction`, and returns a boolean or float (typically between `0.0` and `1.0`, higher is better).
 
-For our evaluation metrics, let’s keep it super simple and only check if our season or mood inputs are being used verbatim in the haiku:
+Start with one clear rule: check whether the haiku echoes the input season verbatim instead of evoking it through imagery:
 
 ```py
 def haiku_score(example, prediction) -> float:
-    """
-    Penalize verbatim use of the input season string.
-    A haiku should evoke the season through imagery, not name it
-    directly.
-    """
+    """Penalize verbatim use of the input season string."""
     text = prediction.haiku.lower()
     if example.season.strip().lower() in text:
         return 0.0
     return 1.0
 ```
 
-Then we call `Evaluate`:
+Run `dspy.Evaluate` on the validation split to get a baseline:
 
 ```py
 evaluate = dspy.Evaluate(devset=val, metric=haiku_score)
@@ -78,7 +70,9 @@ baseline_score = evaluate(haiku_bot)
 print(baseline_score)
 ```
 
-Our `dspy.ReAct` haiku writer, powered by `gpt-5.4-nano`, scores only 30% on this metric. And that makes sense. Our rule isn’t a hard and fast rule of haikus, so our model won’t adhere to it driven only by its weights. And our signatures gave no clues this was our objective.
+`evaluate(haiku_bot)` returns an `EvaluationResult` whose `.score` is the percentage score (`0.0` to `100.0`) and whose `.results` holds every `(example, prediction, score)` triple so you can inspect individual failures.
+
+Because avoiding the season word is our custom requirement rather than a universal haiku rule, an unoptimized model often fails it. Next, we use GEPA to optimize the program against a richer specification.
 
 See [Metrics and evaluation](../diving-deeper/metrics-and-evaluation.md) for composite scoring, LLM judges, and test-set hygiene.
 
