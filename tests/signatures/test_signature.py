@@ -1,4 +1,5 @@
 import pickle
+from collections import UserDict
 from types import UnionType
 from typing import Any, Literal, Optional, Union
 
@@ -8,6 +9,7 @@ import pytest
 
 import dspy
 from dspy import InputField, OutputField, Signature, infer_prefix
+from dspy.signatures.utils import get_dspy_field_type
 from dspy.utils.dummies import DummyLM
 
 
@@ -25,6 +27,29 @@ def test_field_types_and_custom_attributes():
     assert TestSignature.input_fields["input2"].annotation == int
     assert TestSignature.output_fields["output1"].annotation == list[str]
     assert TestSignature.output_fields["output2"].annotation == str
+
+
+def test_dspy_field_type_requires_input_or_output_metadata():
+    assert get_dspy_field_type(InputField()) == "input"
+    assert get_dspy_field_type(OutputField()) == "output"
+
+    class Role(str):
+        pass
+
+    class CallableMetadata(UserDict):
+        def __call__(self, schema):
+            pass
+
+    class EqualToInput:
+        def __eq__(self, other):
+            return other == "input"
+
+    assert get_dspy_field_type(pydantic.Field(json_schema_extra={"__dspy_field_type": Role("input")})) == "input"
+    assert get_dspy_field_type(pydantic.Field(json_schema_extra=CallableMetadata(__dspy_field_type="input"))) == "input"
+
+    for extra in (None, {"__dspy_field_type": "other"}, {"__dspy_field_type": EqualToInput()}, lambda schema: None):
+        with pytest.raises(ValueError, match="does not have a __dspy_field_type"):
+            get_dspy_field_type(pydantic.Field(json_schema_extra=extra))
 
 
 def test_no_input_output():
