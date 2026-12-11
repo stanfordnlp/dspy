@@ -7,6 +7,10 @@ llms:
     sections:
       Get Started:
         - index.md: DSPy overview and quick start guide
+      Why DSPy:
+        - why-dspy/for-agents.md: Start here if you are a coding agent building with DSPy
+        - why-dspy/index.md: What DSPy is for and the problem it solves
+        - why-dspy/principles.md: Principles for writing durable AI programs in DSPy
       Getting Started:
         - getting-started/**.md
       Diving Deeper:
