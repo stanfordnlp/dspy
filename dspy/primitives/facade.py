@@ -48,6 +48,8 @@ from pydantic.json_schema import GenerateJsonSchema
 
 import dspy
 from dspy._vendor.lm15 import serde
+from dspy.adapters.decision import resolve_adapter
+from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import _get_adapter, parse_value
 from dspy.clients.base_lm import BaseLM
@@ -247,6 +249,11 @@ class SandboxLM(BaseLM):
             host = _host_owned(build_request(self._lm, ".", {}).config)
         except Exception:
             host = _host_owned(dspy.lm15.Config())
+        # A decision request's questions are its task, which sandboxed code sets through a predictor's signature
+        # and decision settings (see DecisionAdapter), not a setting of the host LM.
+        if isinstance(owned["extensions"], dict) and "questions" in owned["extensions"]:
+            extensions = {key: value for key, value in owned["extensions"].items() if key != "questions"}
+            owned["extensions"] = extensions or host["extensions"]
         rejected = sorted(name for name, value in owned.items() if value != host[name])
         if rejected:
             raise TypeError(f"Sandboxed code may not change request setting(s) {rejected}; they come from the host LM.")
@@ -283,6 +290,10 @@ class SandboxLM(BaseLM):
     @property
     def supports_response_schema(self) -> bool:
         return getattr(self._lm, "supports_response_schema", False)
+
+    @property
+    def supports_decision_requests(self) -> bool:
+        return getattr(self._lm, "supports_decision_requests", False)
 
     @property
     def supported_params(self) -> set[str]:
@@ -665,6 +676,8 @@ class SandboxSession:
         if getattr(adapter, "extraction_model", None) is not None:
             adapter = copy.copy(adapter)
             adapter.extraction_model = SandboxLM(adapter.extraction_model, self._reserve, [], refuse_host_files=True)
+        if call.get("decisions") is not None:  # a predictor's decision outputs, translated for the host's LM
+            adapter = resolve_adapter(lm, adapter, signature, call["decisions"])
         outputs = adapter(lm, lm_kwargs=options, signature=signature, demos=demos, inputs=inputs)
         return self._values.encode(outputs)
 
@@ -948,18 +961,22 @@ def _known_field_types(signature: str, names: dict[str, Any]) -> str:
     allowed = _FIELD_TYPE_NAMES.union(names)
     # A Literal's values are values, not types: only the typing one, not a class the sandbox calls Literal.
     literal = names.get("Literal", typing.Literal) is typing.Literal
+    # So are a decision type's options, written as Python literals: `Choice[("spam", "Unsolicited"), ...]`.
+    decisions = frozenset(name for name, value in names.items() if value in (Noul, Score, Choice))
     sides = []
     for side in signature.split("->"):
         source = f"def f({side}): pass"
         fields = []
         for arg in ast.parse(source).body[0].args.args:  # the fields, as make_signature parses them
-            known = arg.annotation is not None and _is_field_type(arg.annotation, allowed, literal)
+            known = arg.annotation is not None and _is_field_type(arg.annotation, allowed, literal, decisions=decisions)
             fields.append(f"{arg.arg}: {ast.get_source_segment(source, arg.annotation)}" if known else arg.arg)
         sides.append(", ".join(fields))
     return " -> ".join(sides)
 
 
-def _is_field_type(node: ast.expr, allowed: frozenset[str], literal: bool, values: bool = False) -> bool:
+def _is_field_type(
+    node: ast.expr, allowed: frozenset[str], literal: bool, values: bool = False, decisions: frozenset[str] = frozenset()
+) -> bool:
     if isinstance(node, ast.Name):
         return node.id in allowed
     if isinstance(node, ast.Constant):
@@ -967,12 +984,22 @@ def _is_field_type(node: ast.expr, allowed: frozenset[str], literal: bool, value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):  # Literal[-1]
         return values and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float))
     if isinstance(node, ast.Tuple):
-        return all(_is_field_type(item, allowed, literal, values) for item in node.elts)
+        return all(_is_field_type(item, allowed, literal, values, decisions) for item in node.elts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _is_field_type(node.left, allowed, literal) and _is_field_type(node.right, allowed, literal)
+        return _is_field_type(node.left, allowed, literal, decisions=decisions) and _is_field_type(
+            node.right, allowed, literal, decisions=decisions
+        )
     if isinstance(node, ast.Subscript):
+        if isinstance(node.value, ast.Name) and node.value.id in decisions:
+            try:
+                ast.literal_eval(node.slice)
+            except ValueError:
+                return False
+            return True
         of_literal = literal and isinstance(node.value, ast.Name) and node.value.id == "Literal"
-        return _is_field_type(node.value, allowed, literal) and _is_field_type(node.slice, allowed, literal, of_literal)
+        return _is_field_type(node.value, allowed, literal, decisions=decisions) and _is_field_type(
+            node.slice, allowed, literal, of_literal, decisions
+        )
     return False
 
 

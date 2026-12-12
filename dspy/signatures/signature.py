@@ -769,6 +769,12 @@ def _parse_type_node(node, names=None) -> Any:
         if isinstance(slice_node, ast.Index):  # For older Python versions
             slice_node = slice_node.value
 
+        from dspy.adapters.types.decision import Choice, Noul, Score
+
+        if base_type in (Noul, Score, Choice):
+            # Decision options are values, like `Choice[("spam", {"rule": "..."}), ...]`, not types.
+            return base_type[ast.literal_eval(slice_node)]
+
         if isinstance(slice_node, ast.Tuple):
             arg_types = tuple(_parse_type_node(elt, names) for elt in slice_node.elts)
         else:
