@@ -11,7 +11,7 @@ except ImportError:
     extract_symbols = None
 
 from dspy.predict.parameter import Parameter
-from dspy.primitives.module import _FunctionModule
+from dspy.primitives.module import _module_source
 from dspy.teleprompt.utils import get_signature, new_getfile
 
 
@@ -148,11 +148,9 @@ def get_dspy_source_code(module):
     header = []
     base_code = ""
 
-    if isinstance(module, _FunctionModule):
-        base_code = inspect.getsource(module.__wrapped__)
-    elif type(module).__name__ not in ("Predict", "ChainOfThought"):
+    if type(module).__name__ not in ("Predict", "ChainOfThought"):
         try:
-            base_code = inspect.getsource(type(module))
+            base_code = _module_source(module)
         except TypeError:
             obj = type(module)
             cell_code = "".join(inspect.linecache.getlines(new_getfile(obj)))

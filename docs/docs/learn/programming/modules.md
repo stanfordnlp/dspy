@@ -202,14 +202,16 @@ We also have some function-style modules:
 
 ## How do I compose multiple modules into a bigger program?
 
-Use `@dspy.module` to combine modules in a Python function. Name the steps in the decorator and put those names after `*` in the function:
+Use `@dspy.module` to combine modules in a Python function. Declare each step once, as a default after `*`:
 
 ```python
-@dspy.module(
+@dspy.module
+def headline(
+    article,
+    *,
     summarize=dspy.Predict("article -> summary"),
     title=dspy.Predict("summary -> headline"),
-)
-def headline(article, *, summarize, title):
+):
     summary = summarize(article=article).summary
     return title(summary=summary)
 
@@ -217,7 +219,9 @@ result = headline(article="The city opened its first public library today.")
 print(result.headline)
 ```
 
-You supply `article`. DSPy supplies `summarize` and `title` from the current program, so an optimized copy uses its own predictors. `headline` is already a `dspy.Module` instance. You can pass it to an optimizer or call `headline.save("headline.json")`.
+You supply `article`. DSPy supplies `summarize` and `title` from the current program, so an optimized copy uses its own predictors. Only `dspy.Module` defaults become steps. Other defaults remain ordinary inputs.
+
+`headline` is already a `dspy.Module` instance. You can pass it to an optimizer or call `headline.save("headline.json")`.
 
 For custom initialization or async execution, subclass `dspy.Module` and define `forward` or `aforward`.
 

@@ -2,6 +2,7 @@ import inspect
 import json
 import tempfile
 import threading
+from functools import wraps
 from pathlib import Path
 
 import pytest
@@ -29,8 +30,10 @@ def test_module_initialization():
 
 
 def test_function_module_uses_optimized_predictors_and_round_trips(tmp_path):
-    @dspy.module(ask=dspy.Predict("question -> answer"))
-    def qa(question, *, ask, suffix="?"):
+    predictor = dspy.Predict("question -> answer")
+
+    @dspy.module
+    def qa(question, *, ask=predictor, suffix="?"):
         return ask(question=question + suffix)
 
     trainset = [dspy.Example(question="Capital?", answer="Paris").with_inputs("question")]
@@ -39,6 +42,8 @@ def test_function_module_uses_optimized_predictors_and_round_trips(tmp_path):
     compiled.save(tmp_path / "qa.json")
     restored = qa.deepcopy()
     restored.load(tmp_path / "qa.json")
+    # Saving the compiled copy must not serialize the original function's predictor.
+    predictor.lock = threading.Lock()
     compiled.save(tmp_path / "program", save_program=True)
     loaded = dspy.load(tmp_path / "program", allow_pickle=True)
     assert not qa.predictors()[0].demos
@@ -51,12 +56,15 @@ def test_function_module_uses_optimized_predictors_and_round_trips(tmp_path):
 def test_function_module_composition():
     from dspy.propose.utils import get_dspy_source_code
 
-    @dspy.module(ask=dspy.Predict("question -> query"))
-    def make_query(question, *, ask):
+    query = dspy.Predict("question -> query")
+    reader = dspy.ChainOfThought("query -> answer")
+
+    @dspy.module
+    def make_query(question, *, ask=query):
         return ask(question=question.strip())
 
-    @dspy.module(search=make_query, read=dspy.ChainOfThought("query -> answer"))
-    def hop(question, *, search, read):
+    @dspy.module
+    def hop(question, *, search=make_query, read=reader):
         return read(query=search(question=question).query)
 
     source = get_dspy_source_code(hop)
@@ -74,8 +82,8 @@ def test_function_module_copy_isolates_steps_with_uncopyable_state():
     step.lock = threading.Lock()
     step.predict1.demos = [{"question": "Why?", "query": "reason"}]
 
-    @dspy.module(score=step)
-    def program(question, *, score):
+    @dspy.module
+    def program(question, *, score=step):
         return score(question=question)
 
     copied = program.reset_copy()
@@ -84,11 +92,24 @@ def test_function_module_copy_isolates_steps_with_uncopyable_state():
     assert step.predict1.demos
 
 
+def test_function_module_without_source_file():
+    def answer(question):
+        return question
+
+    answer.__code__ = answer.__code__.replace(co_filename="missing_program.py")
+    program = dspy.module(answer)
+    refined = dspy.Refine(program, N=2, reward_fn=lambda args, pred: 1, threshold=1)
+    assert "def answer(question)" in refined.module_code
+
+
 def test_function_module_rejects_invalid_parameters():
+    predictor = dspy.Predict("x -> y")
     with pytest.raises(TypeError, match="ask"):
-        dspy.module(ask=dspy.Predict("x -> y"))(lambda x: x)
+        dspy.module(lambda x, ask=predictor: ask(x=x))
     with pytest.raises(TypeError, match="instance"):
-        dspy.module()(lambda instance: instance)
+        dspy.module(lambda instance: instance)
+    with pytest.raises(TypeError, match="directly"):
+        dspy.module(wraps(lambda x: x)(lambda *args: args))
 
 
 def test_named_predictors():
