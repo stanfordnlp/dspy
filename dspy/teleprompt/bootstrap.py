@@ -85,6 +85,9 @@ class BootstrapFewShot(Teleprompter):
         self.error_lock = threading.Lock()
 
     def compile(self, student, *, teacher=None, trainset):
+        if not trainset:
+            raise ValueError("Trainset cannot be empty.")
+
         self.trainset = trainset
 
         self._prepare_student_and_teacher(student, teacher)

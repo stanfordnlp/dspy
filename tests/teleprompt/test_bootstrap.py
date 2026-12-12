@@ -27,6 +27,14 @@ def test_bootstrap_initialization():
     assert bootstrap.metric == simple_metric, "Metric not correctly initialized"
 
 
+def test_bootstrap_raises_on_empty_trainset():
+    # An empty trainset used to leak an UnboundLocalError from the summary log line in _bootstrap
+    bootstrap = BootstrapFewShot(metric=simple_metric)
+
+    with pytest.raises(ValueError, match="Trainset cannot be empty"):
+        bootstrap.compile(dspy.Predict("input -> output"), trainset=[])
+
+
 def lookup():
     return "ready"
 
