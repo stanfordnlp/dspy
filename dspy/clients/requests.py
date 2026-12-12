@@ -83,7 +83,9 @@ def close_object_schemas(schema: Any, *, root: dict | None = None) -> Any:
     if isinstance(ref, str) and len(closed) > 1:
         resolved = _resolve_ref(root, ref)
         if isinstance(resolved, dict):
-            closed = {**close_object_schemas(resolved, root=root), **{k: v for k, v in closed.items() if k != "$ref"}}
+            # Siblings such as "description" keep their place and win, as in the OpenAI SDK.
+            siblings = {k: v for k, v in closed.items() if k != "$ref"}
+            closed = {**siblings, **close_object_schemas(resolved, root=root), **siblings}
     return closed
 
 

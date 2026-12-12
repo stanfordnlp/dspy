@@ -82,6 +82,7 @@ def test_strict_schema_unravels_a_ref_with_siblings_and_a_lone_allof():
               "$defs": {"A": {"type": "string"}}}
     out = close_object_schemas(schema)
     assert out["properties"]["a"] == {"type": "string", "description": "d"}
+    assert list(out["properties"]["a"]) == ["description", "type"]  # the model reads the description first
     assert out["properties"]["b"] == {"$ref": "#/$defs/A"}  # a bare ref stays a ref
     assert out["required"] == ["a", "b"]
 
