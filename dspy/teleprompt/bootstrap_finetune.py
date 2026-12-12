@@ -87,8 +87,13 @@ class BootstrapFinetune(FinetuneTeleprompter):
             training_key = (pred.lm, data_pred_ind)
 
             if training_key not in key_to_data:
+                target_preds = (
+                    [t.predictors()[pred_ind] for t in teachers if pred_ind < len(t.predictors())]
+                    if data_pred_ind is not None
+                    else None
+                )
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind
+                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind, target_preds=target_preds
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -164,7 +169,13 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None):
+    def _prepare_finetune_data(
+        self,
+        trace_data: list[dict[str, Any]],
+        lm: LM,
+        pred_ind: int | None = None,
+        target_preds: list[Any] | None = None,
+    ):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
@@ -175,8 +186,14 @@ class BootstrapFinetune(FinetuneTeleprompter):
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
         for item in trace_data:
-            for trace_pred_ind, _ in enumerate(item["trace"]):
-                if pred_ind is None or trace_pred_ind == pred_ind:
+            for trace_pred_ind, (trace_pred, _, _) in enumerate(item["trace"]):
+                if pred_ind is None:
+                    matches = True
+                elif target_preds is not None:
+                    matches = any(trace_pred is tp for tp in target_preds)
+                else:
+                    matches = trace_pred_ind == pred_ind
+                if matches:
                     call_data = build_call_data_from_trace(
                         trace=item["trace"],
                         pred_ind=trace_pred_ind,
