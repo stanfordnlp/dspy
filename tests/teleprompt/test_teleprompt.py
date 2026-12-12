@@ -1,3 +1,6 @@
+import pytest
+
+import dspy
 from dspy.teleprompt.teleprompt import Teleprompter
 
 
@@ -15,3 +18,16 @@ def test_get_params():
     teleprompter = DummyTeleprompter(param1=1, param2="test")
     params = teleprompter.get_params()
     assert params == {"param1": 1, "param2": "test"}
+
+
+def test_compile_checks_only_the_student():
+    optimizer = DummyTeleprompter(1, "test")
+    fixed = dspy.Predict("q -> a")
+    fixed.freeze()
+    with pytest.raises(ValueError, match="frozen student"):
+        optimizer.compile(student=fixed, trainset=[])
+    program = dspy.Module()
+    assert optimizer.compile(program, teacher=fixed, trainset=[]) is program
+    program.fixed = fixed
+    with pytest.raises(ValueError, match="frozen submodules"):
+        optimizer.compile(program, trainset=[])

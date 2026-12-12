@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 def enumerate_flex_submodules(root) -> dict[str, Any]:
     """Map parameter path -> module for every code-optimizable (``dspy.Flex``) submodule."""
-    return {name: sub for name, sub in root.named_parameters() if isinstance(sub, Flex)}
+    return {name: sub for name, sub in root._trainable_parameters() if isinstance(sub, Flex)}
 
 
 def flex_task_context(student_module) -> tuple[dict[str, str], dict[str, str]]:
