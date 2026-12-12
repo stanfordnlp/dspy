@@ -118,6 +118,13 @@ class Embeddings:
         return results
 
     def _normalize(self, embeddings: np.ndarray):
+        embeddings = np.asarray(embeddings)
+        if embeddings.dtype == np.float16:
+            # Accumulate in float32 so squaring cannot overflow or underflow in float16.
+            squared_norms = np.einsum("ij,ij->i", embeddings, embeddings, dtype=np.float32)
+            norms = np.maximum(np.sqrt(squared_norms), 1e-10)[:, None]
+            return np.divide(embeddings, norms, out=np.empty_like(embeddings))
+
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         return embeddings / np.maximum(norms, 1e-10)
 
