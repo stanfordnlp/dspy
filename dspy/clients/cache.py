@@ -9,8 +9,9 @@ from hashlib import sha256
 from typing import Any
 
 import cloudpickle
-import orjson
 import pydantic
+
+from dspy.utils.json_utils import dumps
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,7 @@ class Cache:
 
         ignored_args_for_cache_key = ignored_args_for_cache_key or []
         params = {k: _transform_value(v) for k, v in request.items() if k not in ignored_args_for_cache_key}
-        return sha256(orjson.dumps(params, option=orjson.OPT_SORT_KEYS)).hexdigest()
+        return sha256(dumps(params, sort_keys=True).encode()).hexdigest()
 
     def get(self, request: dict[str, Any], ignored_args_for_cache_key: list[str] | None = None) -> Any:
         if not self.enable_memory_cache and not self.enable_disk_cache:

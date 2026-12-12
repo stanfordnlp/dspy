@@ -139,6 +139,20 @@ def test_cache_key_generation(cache):
     assert isinstance(key_with_model_class, str)
 
 
+def test_cache_key_is_stable_across_releases(cache):
+    # Changing how requests are serialized invalidates every existing disk cache entry. The expected
+    # hash is what DSPy produced when it serialized cache keys with orjson.
+    request = {
+        "model": "openai/gpt-4o-mini",
+        "temperature": 0.7,
+        "messages": [{"role": "user", "content": "Café ✓"}],
+        "stop": ["\n"],
+        "n": None,
+        "extra": {"b": 1, "a": True},
+    }
+    assert cache.cache_key(request) == "e1c089ed2f6b4c11779162c1710a93a5d175b75dbedb9a0df6c754a7e21e0706"
+
+
 def test_put_and_get(cache):
     """Test putting and getting from cache."""
     # Test putting and getting from memory cache

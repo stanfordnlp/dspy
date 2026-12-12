@@ -79,6 +79,17 @@ async def test_streaming_response_yields_expected_response_chunks(openai_test_se
 
 
 @pytest.mark.anyio
+async def test_streaming_response_serializes_dates_and_non_ascii_text():
+    import datetime
+
+    async def stream():
+        yield dspy.Prediction(when=datetime.date(2024, 1, 2), text="Café ✓")
+
+    output_chunks = [chunk async for chunk in streaming_response(stream())]
+    assert output_chunks == ['data: {"prediction":{"when":"2024-01-02","text":"Café ✓"}}\n\n', "data: [DONE]\n\n"]
+
+
+@pytest.mark.anyio
 async def test_default_status_streaming():
     class MyProgram(dspy.Module):
         def __init__(self):

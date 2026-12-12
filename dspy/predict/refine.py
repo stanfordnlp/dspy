@@ -2,12 +2,11 @@ import inspect
 import textwrap
 from typing import Callable
 
-import orjson
-
 import dspy
 from dspy.adapters.utils import _get_adapter, get_field_description_string
 from dspy.predict.predict import Prediction
 from dspy.signatures import InputField, OutputField, Signature
+from dspy.utils.json_utils import dumps
 
 from .predict import Module
 
@@ -161,7 +160,7 @@ class Refine(Module):
                 advise_kwargs = dict(**modules, **trajectory, **reward, module_names=module_names)
                 # only dumps if it's a list or dict
                 advise_kwargs = {
-                    k: v if isinstance(v, str) else orjson.dumps(recursive_mask(v), option=orjson.OPT_INDENT_2).decode()
+                    k: v if isinstance(v, str) else dumps(recursive_mask(v), indent=2)
                     for k, v in advise_kwargs.items()
                 }
                 advice = dspy.Predict(OfferFeedback)(**advise_kwargs).advice
@@ -200,9 +199,9 @@ def inspect_modules(program):
 def recursive_mask(o):
     # If the object is already serializable, return it.
     try:
-        orjson.dumps(o)
+        dumps(o)
         return o
-    except TypeError:
+    except (TypeError, ValueError):
         pass
 
     if isinstance(o, dspy.Reasoning):
