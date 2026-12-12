@@ -106,6 +106,8 @@ class MIPROv2(Teleprompter):
         if not self.prompt_model or not self.task_model:
             raise ValueError("Either provide both prompt_model and task_model or set a default LM through dspy.configure(lm=...)")
 
+    _supports_freezing = True
+
     def compile(
         self,
         student: Any,
@@ -278,7 +280,7 @@ class MIPROv2(Teleprompter):
         self.rng = random.Random(seed)
 
     def _set_num_trials_from_num_candidates(self, program, zeroshot_opt, num_candidates):
-        num_vars = len(program.predictors())
+        num_vars = len(program._predictor_targets())
         if not zeroshot_opt:
             num_vars *= 2  # Account for few-shot examples + instruction variables
         # Trials = MAX(c*M*log(N), c=2, 3/2*N)
@@ -361,7 +363,7 @@ class MIPROv2(Teleprompter):
         program_aware_proposer: bool,
         num_instruct_candidates: int,
     ) -> tuple[str, str]:
-        num_predictors = len(program.predictors())
+        num_predictors = len(program._predictor_targets())
 
         # Estimate prompt model calls
         estimated_prompt_model_calls = (
@@ -495,7 +497,7 @@ class MIPROv2(Teleprompter):
             trial_logs={},
         )
 
-        for i, pred in enumerate(program.predictors()):
+        for i, pred in enumerate(program._predictor_targets()):
             logger.info(f"Proposed Instructions for Predictor {i}:\n")
             instruction_candidates[i][0] = get_signature(pred).instructions
             for j, instruction in enumerate(instruction_candidates[i]):
@@ -658,9 +660,9 @@ class MIPROv2(Teleprompter):
         sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True)
         study = optuna.create_study(direction="maximize", sampler=sampler)
 
-        default_params = {f"{i}_predictor_instruction": 0 for i in range(len(program.predictors()))}
+        default_params = {f"{i}_predictor_instruction": 0 for i in range(len(program._predictor_targets()))}
         if demo_candidates:
-            default_params.update({f"{i}_predictor_demos": 0 for i in range(len(program.predictors()))})
+            default_params.update({f"{i}_predictor_demos": 0 for i in range(len(program._predictor_targets()))})
 
         # Add default run as a baseline in optuna (TODO: figure out how to weight this by # of samples evaluated on)
         trial = optuna.trial.create_trial(
@@ -761,7 +763,7 @@ class MIPROv2(Teleprompter):
         chosen_params = []
         raw_chosen_params = {}
 
-        for i, predictor in enumerate(candidate_program.predictors()):
+        for i, predictor in enumerate(candidate_program._predictor_targets()):
             # Select instruction
             instruction_idx = trial.suggest_categorical(
                 f"{i}_predictor_instruction", range(len(instruction_candidates[i]))

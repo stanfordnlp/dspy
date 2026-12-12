@@ -69,7 +69,7 @@ def parse_list_of_instructions(instruction_string):
 
 def get_program_instruction_set_string(program):
     instruction_list = []
-    for _, pred in enumerate(program.predictors()):
+    for _, pred in enumerate(program._predictor_targets()):
         pred_instructions = get_signature(pred).instructions
         instruction_list.append(f'"{pred_instructions}"')
     # Joining the list into a single string that looks like a list
@@ -92,7 +92,7 @@ def create_predictor_level_history_string(base_program, predictor_i, trial_logs,
 
     # Aggregate scores for each instruction
     for history_item in instruction_history:
-        predictor = history_item["program"].predictors()[predictor_i]
+        predictor = history_item["program"]._predictor_targets()[predictor_i]
         instruction = get_signature(predictor).instructions
         score = history_item["score"]
 

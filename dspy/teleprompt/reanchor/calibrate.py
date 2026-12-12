@@ -58,7 +58,7 @@ def decision_outputs(predict: Predict) -> dict[str, type]:
 
 def predictors(program) -> list[tuple[str, Predict]]:
     """Every Predict with a decision output, by the name `named_parameters` gives it. A bare Predict is `self`."""
-    return [(name, p) for name, p in program.named_parameters() if isinstance(p, Predict) and decision_outputs(p)]
+    return [(name, p) for name, p in program._trainable_parameters() if isinstance(p, Predict) and decision_outputs(p)]
 
 
 def caches(predict: Predict) -> bool:

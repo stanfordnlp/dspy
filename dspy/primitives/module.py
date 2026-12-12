@@ -163,6 +163,9 @@ class Module(BaseModule, metaclass=ProgramMeta):
 
         return [(name, p) for name, p in self._trainable_parameters() if isinstance(p, Predict)]
 
+    def _predictor_targets(self):
+        return [p for _, p in self._trainable_predictors()]
+
     def named_predictors(self):
         """Return all named Predict modules in this module.
 

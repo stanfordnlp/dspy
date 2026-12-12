@@ -10,8 +10,6 @@ logger = logging.getLogger(__name__)
 
 
 class InferRules(BootstrapFewShot):
-    _supports_freezing = False
-
     def __init__(self, num_candidates=10, num_rules=10, num_threads=None, teacher_settings=None, **kwargs):
         super().__init__(teacher_settings=teacher_settings, **kwargs)
 
@@ -29,23 +27,13 @@ class InferRules(BootstrapFewShot):
 
         super().compile(student, teacher=teacher, trainset=trainset)
 
-        original_program = self.student.deepcopy()
-        all_predictors = [p for p in original_program.predictors() if hasattr(p, "signature")]
-        instructions_list = [p.signature.instructions for p in all_predictors]
-
         best_score = -math.inf
         best_program = None
 
         for candidate_idx in range(self.num_candidates):
-            candidate_program = original_program.deepcopy()
-            candidate_predictors = [p for p in candidate_program.predictors() if hasattr(p, "signature")]
-
-            for i, predictor in enumerate(candidate_predictors):
-                predictor.signature.instructions = instructions_list[i]
-
-            for i, predictor in enumerate(candidate_predictors):
+            candidate_program = self.student.deepcopy()
+            for predictor in candidate_program._predictor_targets():
                 rules = self.induce_natural_language_rules(predictor, trainset)
-                predictor.signature.instructions = instructions_list[i]
                 self.update_program_instructions(predictor, rules)
 
             score = self.evaluate_program(candidate_program, valset)
@@ -82,7 +70,7 @@ class InferRules(BootstrapFewShot):
                     ) from e
 
     def update_program_instructions(self, predictor, natural_language_rules):
-        predictor.signature.instructions = (
+        predictor.signature = predictor.signature.with_instructions(
             f"{predictor.signature.instructions}\n\n"
             f"Please adhere to the following rules when making your prediction:\n{natural_language_rules}"
         )
