@@ -292,18 +292,29 @@ def test_metric_threshold_none_uses_metric_value_as_success(metric_value, expect
     assert len(compiled_student.predictor.demos) == expected_demos
 
 
+def test_optuna_optimizer_warns_about_4_0_removal():
+    from dspy.teleprompt import BootstrapFewShotWithOptuna
+
+    with pytest.warns(DeprecationWarning, match=r"deprecated in DSPy 3\.6.*removed in DSPy 4\.0") as caught:
+        optimizer = BootstrapFewShotWithOptuna(metric=simple_metric)
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert optimizer.metric is simple_metric
+
+
 @pytest.mark.extra
 @pytest.mark.parametrize("override, expected_demos", [({}, 2), ({"max_demos": 1}, 1)], ids=["documented", "explicit"])
 def test_optuna_compile_uses_constructor_demo_limit_when_omitted(override, expected_demos):
     pytest.importorskip("optuna")
     from dspy.teleprompt import BootstrapFewShotWithOptuna
 
-    optimizer = BootstrapFewShotWithOptuna(
-        metric=simple_metric,
-        max_bootstrapped_demos=2,
-        max_labeled_demos=0,
-        num_candidate_programs=1,
-    )
+    with pytest.warns(DeprecationWarning, match=r"removed in DSPy 4\.0"):
+        optimizer = BootstrapFewShotWithOptuna(
+            metric=simple_metric,
+            max_bootstrapped_demos=2,
+            max_labeled_demos=0,
+            num_candidate_programs=1,
+        )
     trainset = [example.with_inputs("input") for example in examples]
     trainset.append(Example(input="What color is grass?", output="green").with_inputs("input"))
     responses = [{"output": value} for value in ("blue", "Ring-ding-ding-ding-dingeringeding!", "green")]
