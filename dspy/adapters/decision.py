@@ -3,16 +3,15 @@
 import copy
 import json
 import threading
-import warnings
 from contextlib import contextmanager
 from functools import lru_cache
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
-from dspy.adapters.decision_state import DecisionState
+from dspy.adapters.routing import resolve_adapter  # noqa: F401
 from dspy.adapters.types.base_type import parts_from_text
 from dspy.adapters.types.bounding_box import BoundingBox
-from dspy.adapters.types.decision import Choice, Noul, Probability, Score
+from dspy.adapters.types.decision import Noul, Probability, Score
 from dspy.dsp.utils.settings import settings
 from dspy.lm15 import Config, DataPart, Message, Request, TextPart, bounding_box, choice, score, yes_no
 from dspy.utils.exceptions import AdapterParseError
@@ -20,7 +19,7 @@ from dspy.utils.exceptions import AdapterParseError
 
 @contextmanager
 def record_evidence():
-    """Collect decision evidence in this execution context and its DSPy workers.
+    """Collect decision and extraction evidence in this execution context and its DSPy workers.
 
     Yields a list that receives one ``(predictor, output name, evidence)`` entry per decoded
     output. ``predictor`` is the innermost calling module. Nested collectors are independent.
@@ -49,24 +48,6 @@ def evidence_type(kind):
             "confidence": (Probability, Field(description="Confidence in the decision, from 0 to 1.")),
         }
     return create_model(f"{name}Evidence", __config__=ConfigDict(extra="forbid"), **fields)
-
-
-def resolve_adapter(lm, adapter, signature, fields, declared_signature=None):
-    """Resolve backend translation before a chat adapter starts capability planning."""
-    system_one = getattr(lm, "supports_decision_requests", False) is True
-    state = DecisionState(signature, fields, system_one=system_one, declared_signature=declared_signature)
-    for name, field in signature.output_fields.items():
-        if name not in state.types and any(
-            kind.extract_custom_type_from_annotation(field.rebuild_annotation()) for kind in (Noul, Choice, Score)
-        ):
-            warnings.warn(
-                f"Decision evidence decoding is not implemented for nested output {name!r}. "
-                "The LM generates values and confidence directly; thresholds, cuts, and weights are not applied. "
-                "Use top-level decision output fields instead.",
-                UserWarning,
-                stacklevel=2,
-            )
-    return DecisionAdapter(adapter, state, system_one) if system_one or state.types else adapter
 
 
 class DecisionAdapter:

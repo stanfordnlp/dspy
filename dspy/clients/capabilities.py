@@ -164,6 +164,11 @@ def _capabilities(lm, options=None):
         )
     selection = select_backend(lm, options)
     route = selection.resolution
+    if route is not None:
+        from dspy.clients.backend_selection import _definitions, dialect_spec_for
+
+        if dialect_spec_for(route.provider, _definitions(getattr(lm, "_providers", ()))) is not None:
+            return Capabilities()
     if not selection.native and not (route is not None and route.declared):
         return _litellm_capabilities(lm, selection)
     # A declared provider is described by its declaration on either route:

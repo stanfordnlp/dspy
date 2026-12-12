@@ -82,6 +82,7 @@ class BaseLM:
     """
 
     supports_decision_requests = False
+    supports_extraction_requests = False
     _check_engines = staticmethod(validate_engines)
 
     def __init__(

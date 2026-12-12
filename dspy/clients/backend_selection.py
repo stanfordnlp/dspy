@@ -12,6 +12,69 @@ from dspy._vendor.lm15.registry import lookup
 from dspy.clients.engines.lm15_engine import LM15Engine, timeouts_for
 from dspy.lm15 import RouterConfig, UnknownModelError, UnsupportedFeatureError, _definitions
 
+
+@dataclass(frozen=True)
+class NativeDialectSpec:
+    """Routing contract for a native-only lm15 dialect with no LiteLLM fallback."""
+
+    family: str
+    allowed_extensions: frozenset[str] = frozenset()
+    provider_data_keys: tuple[str, ...] = ()
+
+
+# Native-only dialects whose LM15 route uses typed-field extensions and has no
+# LiteLLM or chat fallback. Adding another native extraction dialect is one row here.
+NATIVE_ONLY_DIALECTS: dict[str, NativeDialectSpec] = {
+    "openrouter-extractions": NativeDialectSpec(
+        family="extractions",
+        allowed_extensions=frozenset({"fields", "reference_date", "provider", "session_id", "trace"}),
+        provider_data_keys=("openrouter-extractions", "extractions"),
+    ),
+}
+EXTRACTION_EXTENSIONS: frozenset[str] = frozenset().union(
+    *(spec.allowed_extensions for spec in NATIVE_ONLY_DIALECTS.values() if spec.family == "extractions")
+)
+_EXTRACTION_DATA_KEYS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        key
+        for spec in NATIVE_ONLY_DIALECTS.values()
+        if spec.family == "extractions"
+        for key in spec.provider_data_keys
+    )
+)
+
+
+def provider_definition(provider_id: str, providers=()):
+    """Look up a provider definition from declared providers first, then built-in lm15."""
+    return next((d for d in providers if d.id == provider_id), None) or lookup(provider_id)
+
+
+def dialect_spec_for(provider_id: str, providers=()) -> NativeDialectSpec | None:
+    """Return the native-only dialect descriptor for ``provider_id``, or ``None``."""
+    definition = provider_definition(provider_id, providers)
+    if definition is not None:
+        return NATIVE_ONLY_DIALECTS.get(definition.dialect)
+    return NATIVE_ONLY_DIALECTS.get(provider_id.replace("_", "-"))
+
+
+def is_extraction_provider(provider_id: str, providers=()) -> bool:
+    """Whether ``provider_id`` resolves to a native extraction dialect."""
+    spec = dialect_spec_for(provider_id, providers)
+    return spec is not None and spec.family == "extractions"
+
+
+def extraction_envelope(response) -> tuple[dict, str] | None:
+    """Return ``(payload, key)`` for a native extraction response's ``provider_data``."""
+    provider_data = getattr(response, "provider_data", None)
+    if not isinstance(provider_data, dict):
+        return None
+    for key in _EXTRACTION_DATA_KEYS:
+        payload = provider_data.get(key)
+        if isinstance(payload, dict):
+            return payload, key
+    return None
+
+
 CLIENT_KEYS = {"api_key", "api_base", "base_url", "headers", "extra_headers", "timeout", "api_version",
                "azure_ad_token_provider", "organization", "project", "extra_query", "custom_llm_provider"}
 # timeout: since lm15 1.0.0rc2 the native engine takes it as RouterConfig
@@ -51,6 +114,13 @@ def select_backend(lm, options=None, request=None):
     spec = lm.engine
     if not isinstance(spec, str):
         raise TypeError("Custom engines supply their own capability contract")
+    model_prefix = lm.model.split("/", 1)[0].split(":", 1)[0].replace("_", "-")
+    prefix_spec = NATIVE_ONLY_DIALECTS.get(model_prefix)
+    if prefix_spec is not None and (spec == "litellm" or lm.model_type not in {"auto", "chat"}):
+        raise UnsupportedFeatureError(
+            f"Native provider {model_prefix!r} has no LiteLLM or {lm.model_type!r} fallback; "
+            "use engine='auto' or 'lm15' and model_type='auto'."
+        )
     clients = {key: val for key, val in lm.kwargs.items() if key in CLIENT_KEYS}
     clients.update({key: val for key, val in (options or {}).items() if key in CLIENT_KEYS})
     native = spec != "litellm" and lm.model_type != "text"
@@ -70,9 +140,7 @@ def select_backend(lm, options=None, request=None):
     if model_type == "auto":
         # Family selection is independent of backend selection: compatibility
         # must not send a Responses route to Chat Completions on fallback.
-        definition = None
-        if resolution is not None:
-            definition = next((d for d in providers if d.id == resolution.provider), None) or lookup(resolution.provider)
+        definition = provider_definition(resolution.provider, providers) if resolution is not None else None
         model_type = "responses" if definition is not None and definition.dialect == "openai-responses" else "chat"
     if native and request is not None:
         from dspy.clients.requests import passthrough_keys
@@ -81,6 +149,9 @@ def select_backend(lm, options=None, request=None):
         if resolution.provider == "typesafe":
             # System One natively accepts structured instructions and criteria.
             extra -= {"questions"}
+        resolved_spec = dialect_spec_for(resolution.provider, providers) if resolution is not None else None
+        if resolved_spec is not None:
+            extra -= resolved_spec.allowed_extensions
         if resolution.provider == "openrouter":
             # Preserve the native cross-model fallback policy.
             extra -= {"models", "route"}
@@ -122,6 +193,14 @@ def select_backend(lm, options=None, request=None):
             native = False
     if spec == "litellm" and lm.model_type != "auto" and resolution is not None and not resolution.declared:
         resolution = None  # as before: the compatibility engine reads the model string itself
+    native_only = prefix_spec is not None or (
+        resolution is not None and dialect_spec_for(resolution.provider, providers) is not None
+    )
+    if native_only and not native:
+        raise UnsupportedFeatureError(
+            "This provider requires the native lm15 engine and native client settings; "
+            "it has no LiteLLM or chat fallback."
+        )
     if spec == "lm15" and not native:
         unsupported = sorted(key for key, value in clients.items() if key not in NATIVE_CLIENT_KEYS and value is not None)
         raise UnsupportedFeatureError(

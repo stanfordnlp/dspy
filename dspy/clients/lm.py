@@ -141,6 +141,16 @@ def _load_engine(record, name: str, *, allow_custom_lm_class: bool):
     return engine
 
 
+def _normalize_reference_date_kwarg(kwargs: dict[str, Any]) -> dict[str, Any]:
+    if "reference_date" in kwargs:
+        import datetime as _dt
+
+        ref_date = kwargs["reference_date"]
+        if isinstance(ref_date, _dt.date) and not isinstance(ref_date, _dt.datetime):
+            return {**kwargs, "reference_date": ref_date.isoformat()}
+    return kwargs
+
+
 class LM(BaseLM):
     """
     A language model supporting chat or text completion requests for use with DSPy modules.
@@ -227,6 +237,7 @@ class LM(BaseLM):
             if not isinstance(prompt_cache, CacheConfig):
                 raise TypeError("prompt_cache must be a dspy.lm15.CacheConfig or None")
             kwargs["prompt_cache"] = prompt_cache
+        kwargs = _normalize_reference_date_kwarg(kwargs)
         # The declared providers this LM routes with, bound now and kept for
         # its life (copies share them): selection, capabilities, pricing and
         # both engines read one tuple, so a later registration cannot split them.
@@ -311,6 +322,23 @@ class LM(BaseLM):
             return False
 
     @property
+    def supports_extraction_requests(self) -> bool:
+        """Whether the engine accepts typed-field Extraction requests instead of chat prompts."""
+        from dspy.clients.backend_selection import _definitions, is_extraction_provider
+        from dspy.clients.capabilities import resolve
+        from dspy.lm15 import UnknownModelError, UnsupportedFeatureError
+
+        if not isinstance(self.engine, str):
+            return getattr(self._capability_engine, "supports_extraction_requests", False) is True
+        if self.engine == "litellm":
+            return False
+        try:
+            route = resolve(self)
+        except (UnknownModelError, UnsupportedFeatureError):
+            return False
+        return is_extraction_provider(route.provider, _definitions(self._providers))
+
+    @property
     def supported_params(self) -> set[str]:
         from dspy.clients.capabilities import capabilities
 
@@ -391,7 +419,7 @@ class LM(BaseLM):
     def copy(self, **kwargs):
         if kwargs.get("prompt_cache") is not None and not isinstance(kwargs["prompt_cache"], CacheConfig):
             raise TypeError("prompt_cache must be a dspy.lm15.CacheConfig or None")
-        return super().copy(**kwargs)
+        return super().copy(**_normalize_reference_date_kwarg(kwargs))
 
     def __getstate__(self):
         state = dict(self.__dict__)
