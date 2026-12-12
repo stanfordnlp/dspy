@@ -38,7 +38,6 @@ API_MAPPING = {
         dspy.Predict,
         dspy.ChainOfThought,
         dspy.ReAct,
-        dspy.ReActV2,
         dspy.MultiChainComparison,
         dspy.Parallel,
         dspy.BestOfN,
