@@ -21,7 +21,7 @@ def _default(obj: Any, sort_keys: bool) -> Any:
     if isinstance(obj, uuid.UUID):
         return str(obj)
     if isinstance(obj, enum.Enum):
-        return obj.value
+        return _sorted(obj.value) if sort_keys else obj.value
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         # Like orjson: skip private fields and keep declaration order, even when sorting keys.
         data = {field.name: getattr(obj, field.name) for field in dataclasses.fields(obj) if not field.name.startswith("_")}
