@@ -2,6 +2,7 @@ from dspy.evaluate.evaluate import Evaluate
 from dspy.teleprompt.teleprompt import Teleprompter
 
 from .bootstrap import BootstrapFewShot
+from .vanilla import without_demos
 
 
 def _import_optuna():
@@ -18,6 +19,8 @@ def _import_optuna():
 
 
 class BootstrapFewShotWithOptuna(Teleprompter):
+    _supports_freezing = True
+
     def __init__(
         self,
         metric,
@@ -46,11 +49,10 @@ class BootstrapFewShotWithOptuna(Teleprompter):
         print("Will attempt to train", self.num_candidate_sets, "candidate sets.")
 
     def objective(self, trial):
-        program2 = self.student.reset_copy()
-        for (name, compiled_predictor), (_, program2_predictor) in zip(
-            self.compiled_teleprompter.named_predictors(), program2.named_predictors(), strict=False,
-        ):
-            all_demos = compiled_predictor.demos
+        program2 = without_demos(self.student)
+        compiled = dict(self.compiled_teleprompter._trainable_predictors())
+        for name, program2_predictor in program2._trainable_predictors():
+            all_demos = compiled[name].demos
             demo_index = trial.suggest_int(f"demo_index_for_{name}", 0, len(all_demos) - 1)
             selected_demo = dict(all_demos[demo_index])
             program2_predictor.demos = [selected_demo]
@@ -69,8 +71,8 @@ class BootstrapFewShotWithOptuna(Teleprompter):
         optuna = _import_optuna()
         self.trainset = trainset
         self.valset = valset or trainset
-        self.student = student.reset_copy()
-        self.teacher = teacher.deepcopy() if teacher is not None else student.reset_copy()
+        self.student = without_demos(student)
+        self.teacher = teacher.deepcopy() if teacher is not None else without_demos(student)
         max_demos = self.max_num_samples if max_demos is None else max_demos
         teleprompter_optimize = BootstrapFewShot(
             metric=self.metric,

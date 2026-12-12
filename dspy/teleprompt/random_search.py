@@ -5,7 +5,7 @@ from dspy.evaluate.evaluate import Evaluate
 from dspy.teleprompt.teleprompt import Teleprompter
 
 from .bootstrap import BootstrapFewShot
-from .vanilla import LabeledFewShot
+from .vanilla import LabeledFewShot, without_demos
 
 # TODO: Don't forget dealing with the raw demos.
 # TODO: Deal with the (pretty common) case of having a metric for filtering and a separate metric for eval.
@@ -54,6 +54,8 @@ class BootstrapFewShotWithRandomSearch(Teleprompter):
         print(f"Going to sample between {self.min_num_samples} and {self.max_num_samples} traces per predictor.")
         print(f"Will attempt to bootstrap {self.num_candidate_sets} candidate sets.")
 
+    _supports_freezing = True
+
     def compile(self, student, *, teacher=None, trainset, valset=None, restrict=None, labeled_sample=True):
         self.trainset = trainset
         self.valset = valset or trainset  # TODO: FIXME: Note this choice.
@@ -80,7 +82,7 @@ class BootstrapFewShotWithRandomSearch(Teleprompter):
 
             if seed == -3:
                 # zero-shot
-                program = student.reset_copy()
+                program = without_demos(student)
 
             elif seed == -2:
                 # labels only
