@@ -84,6 +84,62 @@ def test_save_and_load_with_json(tmp_path):
     assert new_model.predict.demos[1] == model.predict.demos[1].toDict()
 
 
+def test_checkpoint_includes_compiled_children(tmp_path):
+    class Program(dspy.Module):
+        def __init__(self):
+            self.check = dspy.ChainOfThought("q -> a")
+            self.check.retrieve = dspy.Retrieve()
+            self.solve = dspy.Predict("q -> a")
+
+    program = Program()
+    program.check._compiled = True
+    program.check.retrieve.k = 7
+    program.check.predict.demos = [{"q": "2 + 2", "a": "4"}]
+    path = tmp_path / "program.json"
+    program.save(path)
+
+    restored = Program()
+    restored.load(path)
+    assert restored.check.retrieve.k == 7
+    assert restored.check.predict.demos == program.check.predict.demos
+    assert program.named_predictors() == [("solve", program.solve)]
+
+    # Older checkpoints omitted the checker. Only a precompiled destination can supply it.
+    legacy = {"solve": program.solve.dump_state()}
+    with pytest.raises(KeyError, match=r"check\.predict"):
+        Program().load_state(legacy)
+    program.solve.demos = [{"q": "1 + 1", "a": "2"}]
+    program.load_state(legacy)
+    assert program.solve.demos == []
+    assert program.check.predict.demos == restored.check.predict.demos
+    with pytest.raises(KeyError, match=r"check\.retrieve"):
+        program.load_state({**legacy, "check.predict": program.check.predict.dump_state()})
+
+
+def test_checkpoint_shared_predictor_with_uncopyable_attribute():
+    program = dspy.Module()
+    program.check = dspy.ChainOfThought("q -> a")
+    program.check._compiled = True
+    program.solve = program.check.predict
+    program.lock = threading.Lock()
+    state = program.dump_state()
+    program.solve.demos = [{"q": "1 + 1", "a": "2"}]
+    program.load_state(state)
+    assert program.solve.demos == []
+    assert program.solve is program.check.predict
+
+
+def test_checkpoint_respects_custom_parameter_names():
+    class Program(dspy.Module):
+        def named_parameters(self):
+            yield "custom", self.predict
+
+    program = Program()
+    program.predict = dspy.Predict("q -> a")
+    program.load_state({"custom": program.predict.dump_state()})
+    assert list(program.dump_state()) == ["custom"]
+
+
 @pytest.mark.extra
 def test_save_and_load_with_pkl(tmp_path):
     import datetime

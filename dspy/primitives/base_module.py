@@ -22,10 +22,10 @@ class BaseModule:
         pass
 
     def named_parameters(self):
-        """
-        Unlike PyTorch, handles (non-recursive) lists of parameters too.
-        """
+        """Return parameters available to optimizers, skipping precompiled submodules."""
+        return self._named_parameters(skip_compiled=True)
 
+    def _named_parameters(self, *, skip_compiled):
         import dspy
         from dspy.predict.parameter import Parameter
 
@@ -39,23 +39,18 @@ class BaseModule:
                     named_parameters.append((param_name, param_value))
 
             elif isinstance(param_value, dspy.Module):
-                # When a sub-module is pre-compiled, keep it frozen.
-                if not getattr(param_value, "_compiled", False):
-                    for sub_name, param in param_value.named_parameters():
-                        add_parameter(f"{param_name}.{sub_name}", param)
+                if skip_compiled and getattr(param_value, "_compiled", False):
+                    return
+                children = param_value.named_parameters() if skip_compiled else param_value._state_parameters()
+                for sub_name, param in children:
+                    add_parameter(f"{param_name}.{sub_name}", param)
 
         if isinstance(self, Parameter):
             add_parameter("self", self)
 
         for name, value in self.__dict__.items():
-            if isinstance(value, Parameter):
+            if isinstance(value, (Parameter, dspy.Module)):
                 add_parameter(name, value)
-
-            elif isinstance(value, dspy.Module):
-                # When a sub-module is pre-compiled, keep it frozen.
-                if not getattr(value, "_compiled", False):
-                    for sub_name, param in value.named_parameters():
-                        add_parameter(f"{name}.{sub_name}", param)
 
             elif isinstance(value, (list, tuple)):
                 for idx, item in enumerate(value):
@@ -154,21 +149,40 @@ class BaseModule:
 
         return new_instance
 
+    def _state_parameters(self):
+        # Custom modules own their parameter names and selection.
+        if type(self).named_parameters is not BaseModule.named_parameters:
+            return self.named_parameters()
+        return self._named_parameters(skip_compiled=False)
+
     def dump_state(self, json_mode=True):
-        return {name: param.dump_state(json_mode=json_mode) for name, param in self.named_parameters()}
+        return {name: param.dump_state(json_mode=json_mode) for name, param in self._state_parameters()}
 
     def load_state(self, state, *, allow_unsafe_lm_state=False):
         from dspy import Module
 
-        def _apply(module):
-            for name, param in module.named_parameters():
+        trial = self.deepcopy()
+        parameters = dict(self._state_parameters())
+        trial_parameters = dict(trial._state_parameters())
+        if parameters.keys() - state.keys():
+            # Older checkpoints omitted precompiled children. Require the exact legacy layout.
+            legacy = dict(self.named_parameters())
+            if legacy.keys() == state.keys() - {"metadata"}:
+                parameters = legacy
+                trial_parameters = dict(trial.named_parameters())
+
+        def _apply(targets):
+            for name in parameters:
+                param = targets[name]
                 if isinstance(param, Module):
                     param.load_state(state[name], allow_unsafe_lm_state=allow_unsafe_lm_state)
                 else:
                     param.load_state(state[name])
 
-        _apply(self.deepcopy())  # trial run raises before self is touched
-        _apply(self)
+        # Validate the same paths even when deepcopy's fallback splits shared parameters.
+        _apply(trial_parameters)
+        _apply(parameters)
+
     def save(self, path, save_program=False, modules_to_serialize=None):
         """Save the module.
 
