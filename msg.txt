@@ -1,0 +1,8 @@
+test(evaluate): drive the saved CSV through an ASCII locale
+
+The locale-dependent case only fails on a host whose locale cannot encode the
+prediction, so CI on a UTF-8 runner would never notice the missing encoding.
+The new case runs the same Evaluate call in a subprocess with PYTHONUTF8=0,
+PYTHONCOERCECLOCALE=0 and LC_ALL=C, which gives the child an ASCII (or, on
+Windows, an ANSI code page) default encoding, and asserts the CSV still reads
+back as UTF-8. It fails on origin/main and passes with the fix.
