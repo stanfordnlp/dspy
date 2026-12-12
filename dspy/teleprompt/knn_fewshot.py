@@ -1,3 +1,4 @@
+import inspect
 import types
 from typing import Any
 
@@ -46,7 +47,7 @@ class KNNFewShot(Teleprompter):
             compiled_qa = knn_few_shot.compile(qa)
 
             # Use the compiled module
-            result = compiled_qa("What is the capital of Belgium?")
+            result = compiled_qa(question="What is the capital of Belgium?")
             ```
         """
         self.KNN = KNN(k, trainset, vectorizer=vectorizer)
@@ -55,7 +56,9 @@ class KNNFewShot(Teleprompter):
     def compile(self, student, *, teacher=None):
         student_copy = student.reset_copy()
 
-        def forward_pass(_, **kwargs):
+        def forward_pass(_, *args, **kwargs):
+            if args:
+                kwargs = _bind_to_named_inputs(student.forward, args, kwargs)
             knn_trainset = self.KNN(**kwargs)
             few_shot_bootstrap = BootstrapFewShot(**self.few_shot_bootstrap_args)
             compiled_program = few_shot_bootstrap.compile(
@@ -67,3 +70,26 @@ class KNNFewShot(Teleprompter):
 
         student_copy.forward = types.MethodType(forward_pass, student_copy)
         return student_copy
+
+
+def _bind_to_named_inputs(forward, args, kwargs):
+    """Map positional arguments to the names of the student's `forward` parameters.
+
+    KNN retrieval needs every input as a named field, so positional arguments are
+    converted to keyword arguments using the student's own `forward` signature.
+    """
+    signature = inspect.signature(forward)
+    bound = signature.bind(*args, **kwargs)
+    named_inputs = {}
+    for name, value in bound.arguments.items():
+        kind = signature.parameters[name].kind
+        if kind is inspect.Parameter.VAR_KEYWORD:
+            named_inputs.update(value)
+        elif kind is inspect.Parameter.VAR_POSITIONAL:
+            raise TypeError(
+                "KNNFewShot needs named inputs, but the student's forward takes `*args`. "
+                "Call the compiled program with keyword arguments instead."
+            )
+        else:
+            named_inputs[name] = value
+    return named_inputs
