@@ -179,12 +179,17 @@ def test_baseline_resolves_custom_types_inside_containers(factory, nested):
         assert dspy.Flex(signature, interpreter_factory=factory)(text="Ada and Bob").people == expected
 
 
+# Aliases, as this module's annotations are strings, which ruff would unquote inside them.
+Verdict = Choice[("Deceptive", "Fabricated"), ("Truthful", {"means": "Genuine"})]
+Rating = Score["bad", "fair", "great"]
+
+
 class Review(dspy.Signature):
     """Judge the review."""
 
     review: str = dspy.InputField()
-    verdict: Choice[(Deceptive, Fabricated), (Truthful, {means: Genuine})] = dspy.OutputField(desc="Is it real?")
-    rating: Score[bad, fair, great] = dspy.OutputField(desc="Rate it.")
+    verdict: Verdict = dspy.OutputField(desc="Is it real?")
+    rating: Rating = dspy.OutputField(desc="Rate it.")
 
 
 @pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
