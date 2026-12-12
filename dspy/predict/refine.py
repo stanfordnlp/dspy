@@ -7,6 +7,7 @@ import orjson
 import dspy
 from dspy.adapters.utils import _get_adapter, get_field_description_string
 from dspy.predict.predict import Prediction
+from dspy.primitives.module import _module_source
 from dspy.signatures import InputField, OutputField, Signature
 
 from .predict import Module
@@ -89,7 +90,7 @@ class Refine(Module):
         self.threshold = threshold
         self.N = N
         self.fail_count = fail_count or N  # default to N if fail_count is not provided
-        self.module_code = inspect.getsource(module.__class__)
+        self.module_code = _module_source(module)
         try:
             self.reward_fn_code = inspect.getsource(reward_fn)
         except TypeError:
