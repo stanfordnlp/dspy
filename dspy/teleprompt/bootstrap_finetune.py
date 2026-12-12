@@ -87,9 +87,13 @@ class BootstrapFinetune(FinetuneTeleprompter):
             training_key = (pred.lm, data_pred_ind)
 
             if training_key not in key_to_data:
-                target_pred = teacher.predictors()[pred_ind] if data_pred_ind is not None else None
+                target_preds = (
+                    [t.predictors()[pred_ind] for t in teachers if pred_ind < len(t.predictors())]
+                    if data_pred_ind is not None
+                    else None
+                )
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind, target_pred=target_pred
+                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind, target_preds=target_preds
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -170,7 +174,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         trace_data: list[dict[str, Any]],
         lm: LM,
         pred_ind: int | None = None,
-        target_pred: Any = None,
+        target_preds: list[Any] | None = None,
     ):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
@@ -185,8 +189,8 @@ class BootstrapFinetune(FinetuneTeleprompter):
             for trace_pred_ind, (trace_pred, _, _) in enumerate(item["trace"]):
                 if pred_ind is None:
                     matches = True
-                elif target_pred is not None:
-                    matches = trace_pred is target_pred or trace_pred.signature == target_pred.signature
+                elif target_preds is not None:
+                    matches = any(trace_pred is tp for tp in target_preds)
                 else:
                     matches = trace_pred_ind == pred_ind
                 if matches:
