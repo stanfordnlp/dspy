@@ -122,3 +122,119 @@ def test_prepare_finetune_data_includes_all_predictors_without_filter():
         {"inputs": {"input": "predictor-0"}, "outputs": {"output": "zero"}},
         {"inputs": {"input": "predictor-1"}, "outputs": {"output": "one"}},
     ]
+
+
+class RoutedProgram(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.preprocess = Predict("text -> result")
+        self.answer = Predict("text -> result")
+
+    def forward(self, text):
+        if text == "full":
+            self.preprocess(text="first-preprocess")
+            self.preprocess(text="second-preprocess")
+        self.answer(text=f"{text}-answer")
+
+
+def make_routed_program_trace():
+    # The `full` route calls preprocess twice before answer; the `short` route
+    # calls only answer. A call's position in the trace therefore doesn't match
+    # the predictor's index in the program.
+    program = RoutedProgram()
+    return program, [
+        {
+            "trace": [
+                (program.preprocess, {"text": "first-preprocess"}, {"result": "preprocess result"}),
+                (program.preprocess, {"text": "second-preprocess"}, {"result": "preprocess result"}),
+                (program.answer, {"text": "full-answer"}, {"result": "answer result"}),
+            ]
+        },
+        {
+            "trace": [
+                (program.answer, {"text": "short-answer"}, {"result": "answer result"}),
+            ]
+        },
+    ]
+
+
+def test_prepare_finetune_data_routes_by_predictor_identity_not_call_position():
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    program, raw_trace_data = make_routed_program_trace()
+
+    # Each trace is tagged with the index of the teacher that produced it.
+    trace_data = [(0, item) for item in raw_trace_data]
+
+    preprocess_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=0, teachers=[program]
+    )
+    answer_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, teachers=[program]
+    )
+
+    assert [d["inputs"]["text"] for d in preprocess_data] == ["first-preprocess", "second-preprocess"]
+    assert [d["inputs"]["text"] for d in answer_data] == ["full-answer", "short-answer"]
+
+
+def test_prepare_finetune_data_matches_each_trace_against_its_own_teacher():
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    teacher_a, traces_a = make_routed_program_trace()
+    teacher_b, traces_b = make_routed_program_trace()
+
+    trace_data = [(0, item) for item in traces_a] + [(1, item) for item in traces_b]
+
+    # The second teacher's predictors are distinct objects; the lookup must use
+    # each trace's own teacher, not just the first one.
+    answer_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, teachers=[teacher_a, teacher_b]
+    )
+
+    assert sorted(d["inputs"]["text"] for d in answer_data) == sorted(
+        ["full-answer", "short-answer", "full-answer", "short-answer"]
+    )
+
+
+def test_prepare_finetune_data_skips_lookup_without_filter():
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    program, raw_trace_data = make_routed_program_trace()
+    trace_data = [(0, item) for item in raw_trace_data]
+
+    # With no predictor filter, calls from predictors that aren't in the program
+    # (copied predictors inside wrapper modules) must still be included.
+    foreign = Predict("text -> result")
+    trace_data.append((
+        0,
+        {"trace": [(foreign, {"text": "copied"}, {"result": "copied result"})]},
+    ))
+
+    data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=None, teachers=[program]
+    )
+
+    assert sorted(d["inputs"]["text"] for d in data) == sorted(
+        [
+            "first-preprocess",
+            "second-preprocess",
+            "full-answer",
+            "short-answer",
+            "copied",
+        ]
+    )
+
+
+def test_prepare_finetune_data_skips_wrapper_copied_predictors_when_filtered():
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    program, raw_trace_data = make_routed_program_trace()
+
+    # A wrapper module (BestOfN, Refine, ...) runs copied predictors that only exist
+    # inside the trace. Under a predictor filter the identity lookup must skip them
+    # instead of raising ValueError, and keep the calls that do belong to the target.
+    foreign = Predict("text -> result")
+    trace_data = [(0, item) for item in raw_trace_data]
+    trace_data.append((0, {"trace": [(foreign, {"text": "copied"}, {"result": "copied result"})]}))
+
+    answer_data, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, teachers=[program]
+    )
+
+    assert [d["inputs"]["text"] for d in answer_data] == ["full-answer", "short-answer"]
