@@ -18,6 +18,7 @@ from dspy.primitives.prediction import Prediction
 from dspy.signatures.signature import Signature, ensure_signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.constants import IS_TYPE_UNDEFINED
+from dspy.utils.exceptions import AdapterParseError
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +142,11 @@ class Predict(Module, Parameter):
         if args:
             raise ValueError(self._get_positional_args_error_message())
 
-        return super().__call__(**kwargs)
+        try:
+            return super().__call__(**kwargs)
+        except AdapterParseError as error:
+            error._predictor_id = id(self)
+            raise
 
     async def acall(self, *args, **kwargs):
         if args:

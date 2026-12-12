@@ -74,11 +74,10 @@ def bootstrap_trace_data(
                 present = list(parsed_result.keys()) if parsed_result else None
                 expected = list(failed_signature.output_fields.keys())
 
-                found_pred = None
-                for pred in program_to_use.predictors():
-                    if pred.signature == failed_signature:
-                        found_pred = pred
-                        break
+                if e._predictor_id is None:
+                    found_pred = next((p for p in program_to_use.predictors() if p.signature == failed_signature), None)
+                else:
+                    found_pred = next((p for _, p in program_to_use._state_parameters() if id(p) == e._predictor_id), None)
                 if found_pred is None:
                     raise ValueError(f"Failed to find the predictor for the failed signature: {failed_signature}")
 

@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 import dspy
 from dspy import Example
 from dspy.predict import Predict
@@ -77,6 +79,38 @@ def test_compile_with_predict_instances():
         mock_finetune.assert_called_once()
 
 
+@pytest.mark.parametrize("multitask", [True, False])
+def test_only_repeated_calls_to_editable_predictor_train(multitask):
+    class Program(dspy.Module):
+        def __init__(self):
+            self.fixed = Predict("input -> output")
+            self.edit = Predict("input -> output")
+
+        def forward(self, input):
+            self.fixed(input="fixed")
+            self.edit(input="first")
+            return self.edit(input="second")
+
+    student = Program()
+    student.fixed.freeze()
+    lm = DummyLM([{"output": "blue"}] * 3)
+    student.set_lm(lm)
+    optimizer = BootstrapFinetune(adapter=TraceIdentityAdapter(), multitask=multitask, exclude_demos=True)
+    with pytest.raises(ValueError, match="shared"):
+        optimizer.compile(student, trainset=trainset)
+    original = student.fixed.lm = DummyLM([])
+    teacher = Program()
+    teacher.set_lm(DummyLM([{"output": "blue"}] * 3))
+    teacher.freeze()
+    trained = DummyLM([])
+    key = (lm, None if multitask else 0)
+    with patch.object(optimizer, "finetune_lms", return_value={key: trained}) as train:
+        result = optimizer.compile(student, teacher=teacher, trainset=trainset)
+    rows = train.call_args.args[0][key]["train_data"]
+    assert sorted(row["inputs"]["input"] for row in rows) == ["first", "second"]
+    assert result.fixed.lm is original and result.edit.lm is trained
+
+
 def test_error_handling_missing_lm():
     """Test error handling when predictor doesn't have an LM assigned."""
 
@@ -100,10 +134,11 @@ def test_error_handling_missing_lm():
 def test_prepare_finetune_data_filters_to_requested_predictor():
     bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
 
+    traces = make_two_predictor_trace()
     data, _ = bootstrap._prepare_finetune_data(
-        trace_data=make_two_predictor_trace(),
+        trace_data=traces,
         lm=DummyLM([]),
-        pred_ind=1,
+        owner_ids={id(traces[0]["trace"][1][0])},
     )
 
     assert data == [{"inputs": {"input": "predictor-1"}, "outputs": {"output": "one"}}]
@@ -115,7 +150,6 @@ def test_prepare_finetune_data_includes_all_predictors_without_filter():
     data, _ = bootstrap._prepare_finetune_data(
         trace_data=make_two_predictor_trace(),
         lm=DummyLM([]),
-        pred_ind=None,
     )
 
     assert sorted(data, key=lambda item: item["inputs"]["input"]) == [

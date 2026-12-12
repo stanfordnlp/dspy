@@ -17,6 +17,23 @@ logger = logging.getLogger(__name__)
 
 
 class FinetuneTeleprompter(Teleprompter):
+    _supports_freezing = True
+
+    @staticmethod
+    def _training_owners(student, teachers):
+        targets = dict(student._trainable_predictors())
+        lms = {id(p.lm) for p in targets.values() if p.lm is not None}
+        owners = {}
+        for program in [student, *teachers]:
+            editable = {id(p) for _, p in program._trainable_parameters()}
+            for _, p in program.named_sub_modules(type_=Module):
+                if id(p) not in editable and id(getattr(p, "lm", None)) in lms:
+                    raise ValueError("Cannot train an LM shared with a frozen module.")
+            for name, p in program.named_predictors():
+                if name in targets:
+                    owners[id(p)] = targets[name]
+        return owners
+
     def __init__(
         self,
         train_kwargs: dict[str, Any] | dict[LM, dict[str, Any]] | None = None,
@@ -70,13 +87,15 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
+        owners = self._training_owners(student, teachers)
+        targets = student._predictor_targets()
         num_threads = self.num_threads or dspy.settings.num_threads
         for t in teachers:
             trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
 
         logger.info("Preparing the train data...")
         key_to_data = {}
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, pred in enumerate(targets):
             data_pred_ind = None if self.multitask else pred_ind
             if pred.lm is None:
                 raise ValueError(
@@ -88,7 +107,11 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
             if training_key not in key_to_data:
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind
+                    trace_data=trace_data,
+                    lm=pred.lm,
+                    owner_ids={
+                        key for key, target in owners.items() if target.lm is pred.lm and (self.multitask or target is pred)
+                    },
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -116,7 +139,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         key_to_lm = self.finetune_lms(key_to_data)
 
         logger.info("Updating the student program with the fine-tuned LMs...")
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, pred in enumerate(targets):
             data_pred_ind = None if self.multitask else pred_ind
             training_key = (pred.lm, data_pred_ind)
             finetuned_lm = key_to_lm[training_key]
@@ -129,7 +152,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
             pred.demos = [] if self.exclude_demos else pred.demos
 
         logger.info("BootstrapFinetune has finished compiling the student program")
-        student._compiled = True
+        student._mark_compiled()
         return student
 
     @staticmethod
@@ -164,7 +187,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None):
+    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, owner_ids: set[int] | None = None):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
@@ -175,8 +198,8 @@ class BootstrapFinetune(FinetuneTeleprompter):
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
         for item in trace_data:
-            for trace_pred_ind, _ in enumerate(item["trace"]):
-                if pred_ind is None or trace_pred_ind == pred_ind:
+            for trace_pred_ind, (predictor, _, _) in enumerate(item["trace"]):
+                if owner_ids is None or id(predictor) in owner_ids:
                     call_data = build_call_data_from_trace(
                         trace=item["trace"],
                         pred_ind=trace_pred_ind,
@@ -277,18 +300,6 @@ def copy_program_with_lms(program: Module) -> Module:
     for ind, pred in enumerate(program.predictors()):
         pred.lm = pred_lms[ind]
     return program
-
-
-def prepare_student(student: Module) -> Module:
-    if getattr(student, "_compiled", False):
-        raise ValueError("The student program should not be compiled.")
-
-    # TODO: Should we use reset_copy here? How would it affect the student
-    # program's predictor LMs, if they are set?
-
-    # TODO: Should there be a deepcopy here?
-    # student = student.deepcopy()
-    return student
 
 
 def prepare_teacher(student: Module, teacher: Module | None = None) -> Module:
