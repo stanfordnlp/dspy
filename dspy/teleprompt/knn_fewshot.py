@@ -6,6 +6,7 @@ from dspy.predict.knn import KNN
 from dspy.primitives import Example
 from dspy.teleprompt import BootstrapFewShot
 from dspy.teleprompt.teleprompt import Teleprompter
+from dspy.teleprompt.vanilla import without_demos
 
 
 class KNNFewShot(Teleprompter):
@@ -52,8 +53,10 @@ class KNNFewShot(Teleprompter):
         self.KNN = KNN(k, trainset, vectorizer=vectorizer)
         self.few_shot_bootstrap_args = few_shot_bootstrap_args
 
+    _supports_freezing = True
+
     def compile(self, student, *, teacher=None):
-        student_copy = student.reset_copy()
+        student_copy = without_demos(student)
 
         def forward_pass(_, **kwargs):
             knn_trainset = self.KNN(**kwargs)
