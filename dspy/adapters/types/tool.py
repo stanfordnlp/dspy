@@ -507,6 +507,7 @@ class ToolCalls(Type):
             data["tool_call_results"] = TypeAdapter(type(self.tool_call_results)).dump_python(
                 self.tool_call_results,
                 mode="json",
+                fallback=str,
             )
         return data
 
@@ -560,6 +561,14 @@ class ToolCallResults(pydantic.BaseModel):
         name: str
         value: Any
         is_error: bool = False
+
+        @pydantic.field_serializer("value", mode="wrap", when_used="json")
+        def _serialize_value(self, value: Any, handler: pydantic.SerializerFunctionWrapHandler) -> Any:
+            try:
+                return handler(value)
+            except UnicodeDecodeError:
+                # Retry this value with URL-safe base64 while keeping nested JSON serializers active.
+                return pydantic_core.to_jsonable_python(value, bytes_mode="base64", fallback=str)
 
     tool_call_results: list[ToolCallResult]
 
