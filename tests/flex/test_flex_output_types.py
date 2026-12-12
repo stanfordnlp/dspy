@@ -27,6 +27,7 @@ import pydantic
 import pytest
 
 import dspy
+from dspy.experimental import Choice, Score
 from dspy.predict.flex import Flex
 from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.bootstrap_trace import FailedPrediction
@@ -34,6 +35,7 @@ from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
 from dspy.utils.dummies import DummyLM
 from tests.flex import _offstack_types  # imported as a module: `Contact` is never a name here
 from tests.mock_interpreter import MockInterpreter
+from tests.predict.test_decision_parameters import FakeClient
 
 deno_required = pytest.mark.skipif(shutil.which("deno") is None, reason="Deno is not installed")
 
@@ -175,6 +177,35 @@ def test_baseline_resolves_custom_types_inside_containers(factory, nested):
     })
     with dspy.context(lm=DummyLM([{"people": json.dumps(payload)}])):
         assert dspy.Flex(signature, interpreter_factory=factory)(text="Ada and Bob").people == expected
+
+
+# Aliases, as this module's annotations are strings, which ruff would unquote inside them.
+Verdict = Choice[("Deceptive", "Fabricated"), ("Truthful", {"means": "Genuine -> real"})]
+Rating = Score["bad", "fair", "great"]
+
+
+class Review(dspy.Signature):
+    """Judge the review."""
+
+    review: str = dspy.InputField()
+    verdict: Verdict = dspy.OutputField(desc="Is it real?")
+    rating: Rating = dspy.OutputField(desc="Rate it.")
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_decision_outputs_reach_a_decision_lm_from_the_sandbox(factory):
+    # A TypeSafe LM answers decision requests only, so the baseline must keep the decision types, and the host,
+    # which holds the LM, must send the predictor's call as a decision request.
+    lm = FakeClient(choice="Truthful")
+    program = dspy.Flex(Review, interpreter_factory=factory)
+    program.set_lm(lm)
+    result = program(review="Clean room, friendly staff.")
+    assert result.verdict.value == "Truthful"
+    assert result.verdict.probabilities == {"Deceptive": 0.2, "Truthful": 0.8}
+    assert result.rating.value == pytest.approx(1.5)
+    questions = lm.calls[-1][1]
+    assert questions["verdict"]["criteria"] == {"Deceptive": "Fabricated", "Truthful": {"means": "Genuine -> real"}}
+    assert questions["rating"]["criteria"] == ["bad", "fair", "great"]
 
 
 @pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])

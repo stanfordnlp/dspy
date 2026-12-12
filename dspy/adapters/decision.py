@@ -66,6 +66,9 @@ def resolve_adapter(lm, adapter, signature, fields, declared_signature=None):
                 UserWarning,
                 stacklevel=2,
             )
+    if callable(with_decisions := getattr(adapter, "with_decisions", None)):
+        # The adapter translates decisions where its LM runs, like a sandboxed predictor's host.
+        return with_decisions(fields)
     return DecisionAdapter(adapter, state, system_one) if system_one or state.types else adapter
 
 
