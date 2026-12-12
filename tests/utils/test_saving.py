@@ -22,7 +22,8 @@ def test_save_predict(tmp_path):
     assert predict.signature == loaded_predict.signature
 
 
-def test_load_3_5_react_v2_program_as_react(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_load_3_5_react_v2_program_as_react(tmp_path, monkeypatch):
     # The 3.5 subclass had no extra state; recreate its import path while saving.
     with monkeypatch.context() as saved_version:
         legacy_module = types.ModuleType("dspy.predict.react_v2")
@@ -37,6 +38,17 @@ def test_load_3_5_react_v2_program_as_react(tmp_path, monkeypatch):
     loaded = dspy.load(tmp_path, allow_pickle=True)
     assert type(loaded) is dspy.ReAct
     assert loaded.react.signature.instructions == "Submit the integer answer."
+
+    for use_async in (False, True):
+        reply = {
+            "next_thought": "Done.",
+            "tool_calls": dspy.ToolCalls.from_dict_list([{"name": "submit", "args": {"answer": 42}}]),
+        }
+        with dspy.context(lm=DummyLM([reply]), adapter=dspy.ChatAdapter()):
+            result = await loaded.acall(question="6 times 7?") if use_async else loaded(question="6 times 7?")
+        assert result.answer == 42
+        assert result.termination_reason == "submit"
+        assert result.history.messages[0]["question"] == "6 times 7?"
 
 
 def test_save_custom_model(tmp_path):
