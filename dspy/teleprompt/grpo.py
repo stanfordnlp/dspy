@@ -87,7 +87,6 @@ class GRPO(FinetuneTeleprompter):
         subsample_training_dataset: list[Example],
         num_teachers: int,
         num_samples_per_input: int,
-        pred_signature_hash_to_ind: dict[int, int],
     ):
         # At this point, trace_data: list[example_idx -> list[teacher_idx -> [num_samples_per_input * Dict(example, prediction, trace, example_ind, score)]]]
         # Shape of trace is: [dspy_module_invocation_idx -> Tuple[Predictor, PredictorInputs, Prediction]]
@@ -101,12 +100,6 @@ class GRPO(FinetuneTeleprompter):
             assert "trace" in trace_data[0][0][0], "Trace data does not contain the 'trace' key"
             assert len(trace_data[0][0][0]["trace"]) > 0, "Trace data is empty"
             assert len(trace_data[0][0][0]["trace"][0]) == 3, f"Trace tuple length {len(trace_data[0][0][0]['trace'][0])} does not match the expected length 3"
-
-        for example_data in trace_data:
-            for teacher_data in example_data:
-                for sample in teacher_data:
-                    for t in sample["trace"]:
-                        assert hash(t[0].signature) in pred_signature_hash_to_ind
 
     def report_validation_metrics(self, student, trainset, valset, logger, step_idx=-1):
         if step_idx == -1 or step_idx == self.num_train_steps - 1 or (step_idx + 1) % self.num_steps_for_val == 0:
@@ -277,7 +270,8 @@ class GRPO(FinetuneTeleprompter):
                 "are not supported yet. Please set multitask=True."
             )
 
-        student_lms = {id(pred.lm) for pred in student.predictors()}
+        targets = student._predictor_targets()
+        student_lms = {id(pred.lm) for pred in targets}
         assert len(student_lms) == 1, (
             f"Student program has multiple LMs: {student_lms}. "
             "GRPO only supports student programs with a single LM."
@@ -290,13 +284,13 @@ class GRPO(FinetuneTeleprompter):
 
         logger.info("Preparing the student program...")
         all_predictors_have_lms(student)
-        pred_signature_hash_to_ind = {hash(pred.signature): ind for ind, pred in enumerate(student.predictors())}
-        num_student_predictors = len(student.predictors())
+        num_student_predictors = len(targets)
 
         logging.info("Preparing the teacher program(s)... We will ensure that the provided programs have the same program structure as the student program.")
         if (isinstance(teacher, list) and len(teacher) == 0) or teacher is None:
             teacher = student
         teachers = teacher if isinstance(teacher, list) else [teacher]
+        owners = self._training_owners(student, teachers)
         for t in teachers:
             assert_structural_equivalency(student, t)
             all_predictors_have_lms(t)
@@ -319,7 +313,7 @@ class GRPO(FinetuneTeleprompter):
             disable_lm_cache(program=t, lm_cache_dict=lm_cache_dict)
 
         # Update train_kwargs
-        for pred in student.predictors():
+        for pred in targets:
             train_kwargs = self.train_kwargs[pred.lm]
             train_kwargs = {} if train_kwargs is None else train_kwargs
             train_kwargs["num_generations"] = self.num_rollouts_per_grpo_step
@@ -330,7 +324,7 @@ class GRPO(FinetuneTeleprompter):
         # multitask and predictor LMs
         logger.info("Preparing the GRPO training job(s)...")
         grpo_training_jobs = {}
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, pred in enumerate(targets):
             data_key = None if self.multitask else pred_ind
             job_key = (pred.lm, data_key)
             if job_key not in grpo_training_jobs:
@@ -398,7 +392,6 @@ class GRPO(FinetuneTeleprompter):
                 subsample_training_dataset=subsample_training_dataset,
                 num_teachers=len(teachers),
                 num_samples_per_input=num_samples_per_input,
-                pred_signature_hash_to_ind=pred_signature_hash_to_ind,
             )
 
             logger.info("Preparing the training data batch from bootstrapped examples for GRPO...")
@@ -419,7 +412,9 @@ class GRPO(FinetuneTeleprompter):
                             # sample['prediction'] is module_level prediction
                             assert sample["example_ind"] == example_ind, f"Example index {sample['example_ind']} does not match the expected index {example_ind}"
 
-                            trace_instances_for_current_pred = [(*t, sample["score"]) for t in sample["trace"] if hash(t[0].signature) == hash(student.predictors()[pred_id].signature)]
+                            trace_instances_for_current_pred = [
+                                (*t, sample["score"]) for t in sample["trace"] if owners.get(id(t[0])) is targets[pred_id]
+                            ]
 
                             predictor_example_invocations.append(trace_instances_for_current_pred)
 
@@ -458,9 +453,6 @@ class GRPO(FinetuneTeleprompter):
                             score = trace_instance[3]
                             # for module_invocation_idx, trace_instance in enumerate(trace_instances_for_current_pred):
                             # Each trace is a tuple of (Predictor, PredictorInputs, Prediction)
-                            trace_pred_id = pred_signature_hash_to_ind.get(hash(trace_instance[0].signature))
-                            assert trace_pred_id == pred_id
-
                             predictor = trace_instance[0]
                             pred_lm = predictor.lm
                             adapter = self.adapter[pred_lm] if self.adapter[pred_lm] is not None else _get_adapter()
@@ -609,13 +601,13 @@ class GRPO(FinetuneTeleprompter):
             recover_lm_cache(program=t, lm_cache_dict=lm_cache_dict)
 
         logger.info("GRPO compiler has finished compiling the student program")
-        student._compiled = True
+        student._mark_compiled()
         return student
 
 
 def disable_lm_cache(program: Module, lm_cache_dict: dict):
     """Disable the LM cache for all predictors in the program."""
-    for pred in program.predictors():
+    for pred in program._predictor_targets():
         if not pred.lm:
             raise ValueError(f"Cannot disable cache: predictor {pred} does not have an LM set.")
         if pred.lm not in lm_cache_dict:  # Check to avoid overwriting the cache
@@ -625,7 +617,7 @@ def disable_lm_cache(program: Module, lm_cache_dict: dict):
 
 def recover_lm_cache(program: Module, lm_cache_dict: dict):
     """Recover the LM caches for all predictors in the program to their original state."""
-    for pred in program.predictors():
+    for pred in program._predictor_targets():
         if pred.lm in lm_cache_dict:
             pred.lm.cache = lm_cache_dict[pred.lm]
         else:

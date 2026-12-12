@@ -133,6 +133,11 @@ class Module(BaseModule, metaclass=ProgramMeta):
 
     _frozen = None  # Legacy programs used _compiled to protect nested modules.
 
+    def _mark_compiled(self):
+        self._compiled = True
+        if self._frozen is None:
+            self._frozen = False
+
     def freeze(self) -> None:
         """Protect this module and its descendants from optimization until unfreeze().
 

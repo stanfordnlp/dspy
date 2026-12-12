@@ -82,7 +82,7 @@ class ReAnchor(Teleprompter):
         if self.log_dir:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             (self.log_dir / "report.json").write_text(json.dumps(self.report, indent=2, default=str), encoding="utf-8")
-        program._compiled = True
+        program._mark_compiled()
         return program
 
     def _score(self, program, examples: list, progress: bool = False) -> float:
