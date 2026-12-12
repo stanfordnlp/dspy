@@ -6,7 +6,6 @@ from typing import Any, Union
 from urllib.parse import urlparse
 
 import pydantic
-import requests
 
 from dspy._vendor.lm15.types import audio
 from dspy.adapters.types.base_type import Type
@@ -102,6 +101,8 @@ class Audio(Type):
         parsed_url = urlparse(url)
         if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
             raise ValueError(f"Audio.from_url requires an HTTP(S) URL, received: {url}")
+        import requests
+
         response = requests.get(url, verify=verify, timeout=timeout)
         response.raise_for_status()
         mime_type = response.headers.get("Content-Type", "audio/wav")

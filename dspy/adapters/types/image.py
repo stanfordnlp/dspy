@@ -7,7 +7,6 @@ from typing import Any, Union
 from urllib.parse import urlparse
 
 import pydantic
-import requests
 
 from dspy._vendor.lm15.types import image
 from dspy.adapters.types.base_type import Type, split_data_uri
@@ -223,6 +222,8 @@ def _encode_image_from_url(image_url: str, verify: bool = True, timeout: float |
         timeout: Seconds to wait for the server before raising ``requests.exceptions.Timeout``.
             ``None`` disables the timeout and can hang indefinitely on an unresponsive host.
     """
+    import requests
+
     response = requests.get(image_url, verify=verify, timeout=timeout)
     response.raise_for_status()
     content_type = response.headers.get("Content-Type", "")
