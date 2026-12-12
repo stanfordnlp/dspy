@@ -88,6 +88,15 @@ class CodeInterpreter(Protocol):
         registered tools must be callable as globals, and state must persist across
         execute() calls. An interpreter that runs code in the host's memory keeps using the
         host's ``dspy`` module as is.
+
+    Libraries:
+        An interpreter may say what executed code can import besides dspy and the standard
+        library as ``libraries``: the specs ``dspy.primitives.libraries`` names them by
+        (``"shopkit.pricing"``, ``"shopkit.cart:Cart"``), and wheel files (``pathlib.Path``) for
+        one that installs them. ``PythonInterpreter`` and ``LocalInterpreter`` take them as an
+        argument and make them importable. A ``dspy.Flex`` reads them off the interpreter it
+        runs in, to document them for its optimizer and record them with its code. One without
+        ``libraries`` names none.
     """
 
     @property

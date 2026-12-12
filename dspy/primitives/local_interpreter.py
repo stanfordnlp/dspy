@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import importlib.util
 import inspect
 import json
 import keyword
@@ -13,13 +14,14 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Any, NoReturn
 
 from dspy.primitives.code_interpreter import CodeExecutionError, CodeInterpreterError, FinalOutput
+from dspy.primitives.libraries import module_of, named, specs_of
 from dspy.utils.callback import BaseCallback, with_callbacks
 
 
@@ -60,6 +62,11 @@ class LocalInterpreter:
             Python cannot forcibly stop a running host callable, so a timed-out
             callable may finish in a detached daemon thread; its result is discarded.
         callbacks: Optional instance-level callback handlers.
+        libraries: What executed code may import besides dspy and the standard library, such as your own project's
+            code: modules, or single classes and functions, or their names (``"shopkit.pricing"``,
+            ``"shopkit.cart:Cart"``), as for ``PythonInterpreter``. The worker runs Python in isolated mode, which
+            sees only installed packages, so the folders they are imported from here are added to its path. A
+            ``dspy.Flex`` that runs here documents them for its optimizer and records them with its code.
     """
 
     execution_instructions = (
@@ -75,6 +82,7 @@ class LocalInterpreter:
         *,
         execution_timeout: float | None = None,
         callbacks: list[BaseCallback] | None = None,
+        libraries: Sequence[Any] = (),
     ) -> None:
         if execution_timeout is not None and execution_timeout <= 0:
             raise ValueError("execution_timeout must be positive or None")
@@ -85,6 +93,8 @@ class LocalInterpreter:
         self.output_fields = fields
         self.execution_timeout = execution_timeout
         self.callbacks = list(callbacks or [])
+        specs, _ = named(libraries, wheels=False)
+        self.libraries: tuple[str, ...] = tuple(specs)  # what executed code may import, as named in libraries.py
         self._process: subprocess.Popen[str] | None = None
         self._responses: queue.Queue[str | BaseException | None] = queue.Queue()
         self._lock = threading.Lock()
@@ -118,6 +128,20 @@ class LocalInterpreter:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"output fields must be JSON-compatible: {exc}") from exc
 
+    def _library_folders(self) -> list[str]:
+        """The folders the libraries' modules are imported from here, which the worker, in isolated mode, would not
+        look in."""
+        directories = []
+        for name in dict.fromkeys(module_of(spec) for spec in specs_of(self)):
+            spec = importlib.util.find_spec(name.split(".")[0])
+            if spec is None:
+                continue
+            if spec.submodule_search_locations:
+                directories.append(str(Path(next(iter(spec.submodule_search_locations))).parent))
+            elif spec.origin and spec.origin not in ("built-in", "frozen"):
+                directories.append(str(Path(spec.origin).parent))
+        return list(dict.fromkeys(directories))
+
     @with_callbacks
     def start(self) -> None:
         """Start the worker, or return immediately if it is already running."""
@@ -127,7 +151,7 @@ class LocalInterpreter:
             return
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("local_interpreter_worker.py"))],
+                [sys.executable, "-I", str(Path(__file__).with_name("local_interpreter_worker.py")), *self._library_folders()],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

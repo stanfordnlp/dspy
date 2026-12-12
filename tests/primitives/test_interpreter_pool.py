@@ -212,3 +212,34 @@ def test_a_program_with_a_pool_can_be_copied_and_saved(tmp_path):
             assert (restored._factory, restored._size) == (dspy.LocalInterpreter, 1)
         finally:
             restored.close()
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(dspy.LocalInterpreter, id="local"),
+        pytest.param(dspy.PythonInterpreter, marks=pytest.mark.deno, id="deno"),  # run by CI's Deno job
+    ],
+)
+def test_a_pool_starts_its_interpreters_with_their_libraries(factory, tmp_path, monkeypatch):
+    (tmp_path / "flexpooled.py").write_text("def double(value):\n    return value * 2\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = textwrap.dedent(
+        """
+        from flexpooled import double
+
+
+        class M(dspy.Module):
+            def forward(self, value):
+                return dspy.Prediction(result=double(value))
+        """
+    )
+    with dspy.InterpreterPool(lambda: factory(libraries=["flexpooled"]), size=1) as pool:
+        _wait_for(lambda: pool._ready.qsize() == 1)  # started with the library, before any module uses it
+        flex = dspy.Flex("value: int -> result: int", interpreter_factory=pool)
+        flex._bind_code(source)
+
+        assert flex(value=2).result == 4
+        assert flex.pin() is not None and flex.dump_state()["libraries"] == ["flexpooled"]  # read off a pooled one
+        _wait_for(lambda: pool._ready.qsize() == 1)
+        assert flex(value=3).result == 6
