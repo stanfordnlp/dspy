@@ -295,6 +295,23 @@ class _FinalExecutionWithError:
     repl_entry: REPLEntry
 
 
+def _is_reserved_rlm_name(name: str) -> bool:
+    return name in {"llm_query", "llm_query_batched", "SUBMIT", "print"} or is_reserved_sandbox_name(name)
+
+
+def validate_rlm_tool_names(names: typing.Collection[str], input_names: set[str]) -> None:
+    """Check the REPL namespace shared by RLM and Flex's generated RLM baseline."""
+    for name in names:
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"Invalid tool name '{name}': must be a valid Python identifier and not a keyword")
+        if _is_reserved_rlm_name(name):
+            raise ValueError(f"Tool name '{name}' conflicts with built-in sandbox function")
+
+    tool_inputs = sorted(input_names.intersection(names))
+    if tool_inputs:
+        raise ValueError(f"Input fields conflict with user tools: {tool_inputs}")
+
+
 class RLM(Module):
     """Recursive Language Model module.
 
@@ -393,8 +410,6 @@ class RLM(Module):
     # Tool Creation and Validation
     # =========================================================================
 
-    # Names owned by RLM rather than the user-provided signature or tools.
-    _RESERVED_SANDBOX_NAMES = frozenset({"llm_query", "llm_query_batched", "SUBMIT", "print"})
     # Keys RLM writes onto each conversation-history event; an outer input or output with one of these names would
     # overwrite (or be overwritten by) the step metadata that replay reads.
     _HISTORY_EVENT_KEYS = frozenset({REPL_ENTRY_KEY, "variables_info", "iteration"})
@@ -435,32 +450,19 @@ class RLM(Module):
 
     def _validate_namespace(self, tools: dict[str, Tool]) -> None:
         """Validate names owned by the RLM call, result, sandbox APIs, and the sandbox dspy facade."""
-
-        def is_reserved(name: str) -> bool:
-            return name in self._RESERVED_SANDBOX_NAMES or is_reserved_sandbox_name(name)
-
-        for name in tools:
-            if not name.isidentifier() or keyword.iskeyword(name):
-                raise ValueError(f"Invalid tool name '{name}': must be a valid Python identifier and not a keyword")
-            if is_reserved(name):
-                raise ValueError(f"Tool name '{name}' conflicts with built-in sandbox function")
-
         input_names = set(self.signature.input_fields)
+        validate_rlm_tool_names(tools.keys(), input_names)
         for name in self._RUNTIME_OPTION_NAMES:
             if name in input_names:
                 raise ValueError(f"'{name}' is reserved for RLM runtime configuration, not a signature input.")
 
-        reserved_sandbox_inputs = sorted(name for name in input_names if is_reserved(name))
+        reserved_sandbox_inputs = sorted(name for name in input_names if _is_reserved_rlm_name(name))
         if reserved_sandbox_inputs:
             raise ValueError(f"Input fields conflict with built-in sandbox functions: {reserved_sandbox_inputs}")
 
         reserved_inputs = sorted(input_names & self._RESERVED_INPUT_NAMES)
         if reserved_inputs:
             raise ValueError(f"Input fields conflict with reserved names: {reserved_inputs}")
-
-        tool_inputs = sorted(input_names & tools.keys())
-        if tool_inputs:
-            raise ValueError(f"Input fields conflict with user tools: {tool_inputs}")
 
         reserved_outputs = sorted(set(self.signature.output_fields) & self._RESERVED_RESULT_NAMES)
         if reserved_outputs:
