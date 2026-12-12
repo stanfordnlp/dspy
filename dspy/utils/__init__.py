@@ -1,4 +1,5 @@
 import os
+import tempfile
 
 import requests
 
@@ -25,15 +26,26 @@ def download(url):
 
     if needs_download:
         print(f"Downloading '{filename}'...")
-        tmp_filename = f"{filename}.tmp"
+        tmp_dir = os.path.dirname(os.path.abspath(filename)) or "."
+        tmp_filename = None
         try:
-            with requests.get(url, stream=True) as r, open(tmp_filename, "wb") as f:
+            with (
+                requests.get(url, stream=True) as r,
+                tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=tmp_dir,
+                    prefix=f".{filename}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f,
+            ):
+                tmp_filename = f.name
                 r.raise_for_status()
                 for chunk in r.iter_content(chunk_size=8192):
                     f.write(chunk)
             os.replace(tmp_filename, filename)
         finally:
-            if os.path.exists(tmp_filename):
+            if tmp_filename and os.path.exists(tmp_filename):
                 os.remove(tmp_filename)
 
 

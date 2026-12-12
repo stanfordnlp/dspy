@@ -48,3 +48,36 @@ def test_download_does_not_refetch_unchanged_file(tmp_path, monkeypatch, use_gzi
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_download_does_not_clobber_existing_tmp_file(tmp_path, monkeypatch):
+    payload = b'{"ok": true}\n'
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.chdir(tmp_path)
+        existing_tmp = tmp_path / "data.jsonl.tmp"
+        existing_tmp.write_bytes(b"keep-me")
+        download(f"http://127.0.0.1:{server.server_port}/data.jsonl")
+        assert (tmp_path / "data.jsonl").read_bytes() == payload
+        assert existing_tmp.read_bytes() == b"keep-me"
+    finally:
+        server.shutdown()
+        server.server_close()
