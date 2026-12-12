@@ -5,10 +5,24 @@ import math
 import types
 import typing
 from dataclasses import dataclass, field
-from typing import Any, get_args, get_origin
+from typing import Any, Callable, get_args, get_origin
 
-from dspy.primitives.facade import is_reserved_sandbox_name
+from dspy.adapters.types.tool import Tool
+from dspy.clients.base_lm import BaseLM
+from dspy.clients.requests import build_request
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
+
+
+def _lm_tool(name: str, lm: BaseLM, reserve: Callable[[int], None] | None) -> Tool:
+    def query(prompt: str) -> str:
+        if reserve is not None:
+            reserve(1)
+        text = lm(build_request(lm, prompt)).text
+        if text is None:
+            raise TypeError(f"LM tool {name!r} returned no text")
+        return text
+
+    return Tool(query, name=name, desc=f"{name}(prompt: str) -> str: Ask {lm.model} for a text response.")
 
 
 @dataclass
@@ -17,24 +31,23 @@ class FlexContext:
 
     signature_cls: type
     tools: list[Any] = field(default_factory=list)
+    lms: dict[str, BaseLM] = field(default_factory=dict)
 
-    def context_names(self) -> dict[str, Any]:
-        """Names to inject into the exec globals for the generated code."""
+    def tools_by_name(self) -> dict[str, Any]:
+        """User-provided tools, before named LMs are exposed as tools."""
         out: dict[str, Any] = {}
         for tool in self.tools:
             name = getattr(tool, "name", None) or getattr(tool, "__name__", None)
-            if not name or not name.isidentifier():
-                raise ValueError(
-                    f"Tool {tool!r} needs a name that is a valid Python identifier — it is "
-                    f"referenced by name in the generated code — but got {name!r}. Use a `def` "
-                    f"function or `dspy.Tool(func, name='my_tool')`."
-                )
-            if is_reserved_sandbox_name(name):
-                raise ValueError(
-                    f"Tool name {name!r} is reserved: 'dspy' and names starting with '_dspy' belong to the "
-                    "sandbox. Rename it, e.g. `dspy.Tool(func, name='my_tool')`."
-                )
+            if name in out or name in self.lms:
+                raise ValueError(f"Duplicate tool name '{name}'")
             out[name] = tool
+        return out
+
+    def context_names(self, reserve: Callable[[int], None] | None = None) -> dict[str, Any]:
+        """Names to inject into the exec globals for the generated code."""
+        out = self.tools_by_name()
+        for name, lm in self.lms.items():
+            out[name] = _lm_tool(name, lm, reserve)
         return out
 
     def render_signature_spec(self) -> str:
@@ -119,10 +132,9 @@ class FlexContext:
 
     def render_context_blurb(self, sandboxed: bool = False) -> str:
         parts: list[str] = []
-        if self.tools:
+        if tools := self.context_names():
             tool_lines: list[str] = []
-            for tool in self.tools:
-                tname = getattr(tool, "name", None) or getattr(tool, "__name__", "?")
+            for tname, tool in tools.items():
                 tdesc = getattr(tool, "desc", None) or getattr(tool, "__doc__", "") or ""
                 tdesc = tdesc.strip().splitlines()[0] if tdesc else ""
                 tool_lines.append(f"  - {tname}: {tdesc}")
