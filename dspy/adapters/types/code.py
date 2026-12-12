@@ -108,8 +108,14 @@ def _filter_code(code: str) -> str:
     # ```python
     # {code_block}
     # ```
-    regex_pattern = r"```(?:[^\n]*)\n(.*?)```"
-    match = re.search(regex_pattern, code, re.DOTALL)
+    # The closing fence must start at the beginning of a line, so that
+    # triple-backtick literals inside the code (e.g. inside a string) do
+    # not end the block early. See https://github.com/stanfordnlp/dspy/issues/11027.
+    match = re.search(r"```(?:[^\n]*)\n(.*?)^```", code, re.DOTALL | re.MULTILINE)
+    if match is None:
+        # Fall back to the original non-greedy match for blocks whose closing
+        # fence shares a line with the code, e.g. "```python\nprint(1)```".
+        match = re.search(r"```(?:[^\n]*)\n(.*?)```", code, re.DOTALL)
     if match:
         return match.group(1).strip()
     # Case 2: ```<code>``` (no language, single-line)
