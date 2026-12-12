@@ -142,10 +142,15 @@ def _litellm_capabilities(lm, selection):
     provider = provider or (model.split("/", 1)[0] if model != lm.model else lm._provider_name)
     with litellm_errors(model=lm.model, provider=provider):
         params = litellm.get_supported_openai_params(model=model, custom_llm_provider=provider)
+        supports_schema = (
+            False
+            if provider == "deepseek" or model.startswith(("deepseek/", "openrouter/deepseek/"))
+            else bool(litellm.supports_response_schema(model=model, custom_llm_provider=provider))
+        )
         return Capabilities(
             bool(litellm.supports_function_calling(model=model, **kwargs)),
             bool(litellm.supports_reasoning(model, **kwargs)),
-            bool(litellm.supports_response_schema(model=model, custom_llm_provider=provider)),
+            supports_schema,
             frozenset(params or ()),
         )
 
