@@ -123,16 +123,14 @@ The [`with dspy.context()`](../diving-deeper/settings-and-context.md) statement 
 
 ## Decompose to isolate, reuse, govern, and optimize
 
-Our haiku task is a small example, but building `HaikuEnsemble` demonstrates how easily we can decompose our programs when necessary. There’s no esoteric chaining API; modules are just Python and the DSPy primitives `Signature`, `Module`, and `LM`.
+Our haiku task is a small example, but `HaikuEnsemble` shows how plain Python control flow composes DSPy primitives (`Signature`, `Module`, and `LM`) without a chaining DSL. Decompose a program when the split expresses what your system requires (context isolation, reuse, hard rules in code, model routing, or independent auditing), not just to work around a single model's quirks (see [Principles of AI programming](../why-dspy/principles.md)):
 
-Reasons to decompose appear as our AI programs grow in complexity and we learn their failure modes. For example, we can use custom modules to:
-
-- **Isolate context:** A wandering investigation step can entertain many candidate subjects, but the final haiku writing call should only see the chosen one. Splitting them keeps each module focused on its own job.  
-- **Reusable parts across programs:** A well-tuned Wikipedia-research submodule isn’t haiku-specific; it could assist any program that needs trusted grounding. Decomposing lets us reuse it across programs.  
-- **Route easy work to cheaper models:** Lots of small model calls can gather grounding details quickly and cheaply, while a single call to a stronger model handles the final, nuanced composition.  
-- **Design custom control flow:** We could run the final haiku through a syllable-count check with an NLP library, and call the writer again if the meter is off.  
-- **Govern independently inspect steps:** Each submodule is its own object, and each call lands in `inspect_history` separately. When the agent does something surprising, we can call one submodule on its own to see exactly what it returned. For haiku writing this is less of a concern, but for high-risk tasks this ability to audit is critical.  
-- **More easily evaluate and optimize:** Scoring a single haiku in isolation is hard; “good” cuts across too many dimensions to grade cleanly. Picking the best of three is much easier. Decomposing isolates subtasks we can actually score, which enables evaluation and optimization.
+- **Isolate context:** A research step can consider many candidate subjects, while the final haiku step sees only the chosen one. Splitting them keeps each module focused on its own job.
+- **Reuse parts across programs:** A Wikipedia-research submodule is not haiku-specific; any program that needs grounding can reuse it.
+- **Route work to cheaper models:** Small model calls can gather details cheaply while a stronger model handles the final judgment.
+- **Put hard rules in code:** Run the final haiku through a syllable-count check in Python and call the writer again if the meter is off.
+- **Inspect steps independently:** Each submodule is its own object, and each call lands in `inspect_history` separately. When the program does something surprising, call one submodule on its own to see what it returned.
+- **Evaluate and optimize subtasks:** Scoring a single haiku in isolation cuts across many dimensions; picking the best of several is easier to score and optimize.
 
 See [Modules: composing your own](../diving-deeper/modules.md) for control-flow patterns (branching, retry loops, parallel calls) and composition beyond this example.
 

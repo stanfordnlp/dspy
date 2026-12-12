@@ -2,9 +2,9 @@
 
 ## Intent
 
-An adapter is the layer between a `Signature` and the LM. It formats the signature’s instructions, fields, and demos into chat messages, sends the call, and parses the LM’s response back into typed Python values. Different adapters use different prompt shapes — chat markers, JSON, XML, or a two-stage extract — so the same Signature can run against models with widely different formatting strengths.
+An adapter is the layer between a `Signature` and the LM. It formats the signature's instructions, fields, and demos into chat messages, sends the call, and parses the LM's response back into typed Python values. Because adapters own formatting and parsing, your signatures stay free of output-format instructions and model-specific promptese (see [Principles of AI programming](../why-dspy/principles.md)). Different adapters use different wire formats (XML tags, JSON, or chat markers), so the same Signature runs across models with different formatting strengths.
 
-Read this when you want to know what the prompt looks like on the wire, why a typed field parses one way and not another, where the `[[ ## field_name ## ]]` markers come from, or which adapter to switch to when ChatAdapter is misbehaving.
+Read this when you want to know what the prompt looks like on the wire, why a typed field parses one way and not another, where `[[ ## field_name ## ]]` markers come from, or which adapter to choose.
 
 ## Design decisions
 
@@ -26,19 +26,19 @@ Adapters use `dspy/adapters/utils.py::parse_value` for text. XML containers use 
 
 ### 5. Custom types own their own serialization
 
-`Image`, `Audio`, `Code`, `Reasoning`, `Tool`, `ToolCalls`, and any user subclass of `dspy.Type` plug in their own `format()` and optional `parse_lm_response()`. The adapter doesn’t special-case images or audio. When the field’s annotation is a `dspy.Type` subclass, the adapter calls `type.format()` to render it as a string or as `dspy.lm15` content parts (`ImagePart`, `AudioPart`, `DocumentPart`, ...) and `type.parse_lm_response(response)` to read it back from the lm15 `Response`. Adding a new modality means writing a new subclass — no adapter changes, and no provider wire format: each engine writes the parts in its own dialect.
+`Image`, `Audio`, `Code`, `Reasoning`, `Tool`, `ToolCalls`, and any user subclass of `dspy.Type` plug in their own `format()` and optional `parse_lm_response()`. The adapter doesn't special-case images or audio. When a field's annotation is a `dspy.Type` subclass, the adapter calls `type.format()` to render it as a string or `dspy.lm15` content parts (`ImagePart`, `AudioPart`, `DocumentPart`, ...) and `type.parse_lm_response(response)` to read it back from the lm15 `Response`. Adding a new modality means writing a new `dspy.Type` subclass with no adapter changes, because each engine serializes the canonical parts in its own dialect.
 
 ### 6. Native LM features are surfaced through types
 
-Function calling, structured outputs, and reasoning ride on `adapt_to_native_lm_feature()` and `parse_lm_response()` hooks on the type. A `dspy.Reasoning` output field, for example, tells the adapter “set `reasoning_effort` in `lm_kwargs` and read the reasoning from the response’s `ThinkingPart`s instead of regex-parsing it.” Model-specific feature integration lives at the type layer, where it’s reusable across adapters.
+Function calling, structured outputs, and reasoning ride on `adapt_to_native_lm_feature()` and `parse_lm_response()` hooks on the type. A `dspy.Reasoning` output field tells the adapter to enable native reasoning on supported LMs and read the reasoning from the response's `ThinkingPart`s instead of parsing it from text. Model-specific feature integration lives at the type layer, where it is reusable across adapters.
 
-### 7. ChatAdapter falls back to JSONAdapter on parse error
+### 7. `XMLAdapter` and `ChatAdapter` fall back to `JSONAdapter` on parse error
 
-Toggleable; on by default. The first time the LM produces malformed `[[ ## ## ]]` output, ChatAdapter catches the parse error and re-runs the request through JSONAdapter. This is more lenient than the right behavior for new code — you’d prefer to see the error — but it’s the default because it makes ChatAdapter usable against a wider range of models out of the box. Set `use_json_adapter_fallback=False` in tests.
+Toggleable and on by default (`XMLAdapter` subclasses `ChatAdapter`). When the LM produces malformed output, the adapter catches `AdapterParseError` and re-runs the request through `JSONAdapter`. Set `use_json_adapter_fallback=False` in tests or when you need a strict call budget (since `num_retries=0` disables LM retries, not adapter fallback).
 
 ### 8. JSONAdapter prefers structured output mode
 
-It checks `lm.supported_params` and falls through tiers: OpenAI-style `response_format: json_schema` first, then `json_object` mode, then plain text JSON. The first tier is the most reliable because the model is constrained at decoding time, not only instructed.
+It checks `lm.supports_response_schema` and falls through tiers: native `json_schema` structured outputs first, then `json_object` mode, then plain text JSON. The first tier constrains decoding rather than relying on instructions alone.
 
 ### 9. TwoStepAdapter splits generation from extraction
 
@@ -50,84 +50,84 @@ TwoStepAdapter remains available until removal. Stage one: the main LM gets the 
 
 ### 10. Field marker format is hard-coded
 
-`[[ ## name ## ]]` is the pattern, chosen for low collision and clean regex. The brackets-plus-hashes shape is unlikely to appear in real text or code, and the symmetry makes the parser simple. There’s no config knob to change it. JSONAdapter and XMLAdapter use their own formats; if you want a different chat-style format, subclass `Adapter`.
+`ChatAdapter` uses `[[ ## name ## ]]` markers, chosen for low collision and clean regex parsing. There is no config knob to change the markers. `XMLAdapter` and `JSONAdapter` use their own formats; to define a different wire format, subclass `Adapter`.
 
 ### 11. Finetuning data export is per-adapter
 
-`format_finetune_data` is implemented on ChatAdapter (OpenAI message format); JSONAdapter raises `NotImplementedError`; TwoStepAdapter doesn’t support it either. If you’re using `BootstrapFinetune`, stay on ChatAdapter or implement `format_finetune_data` on the adapter of your choice.
+`format_finetune_data` is implemented on `ChatAdapter` (OpenAI message format) and inherited by `XMLAdapter`; `JSONAdapter` raises `NotImplementedError`, and `TwoStepAdapter` does not support it either. If you use `BootstrapFinetune`, use `XMLAdapter`, `ChatAdapter`, or implement `format_finetune_data` on your custom adapter.
 
 ## API walkthrough
 
-Grouped by what you’re trying to do.
+Grouped by what you're trying to do.
 
 ### The adapters
 
-**`dspy.ChatAdapter(callbacks=None, use_native_function_calling=False, native_response_types=None, use_json_adapter_fallback=True)`**  
-An explicit alternative to be deprecated in a future release; prefer `XMLAdapter`. Builds a chat-style prompt with field markers, parses the response with a regex over the same markers, and (by default) falls back to JSONAdapter if the regex misses. Set `use_json_adapter_fallback=False` when you want a hard error in tests.
-
-**`dspy.JSONAdapter(callbacks=None, use_native_function_calling=True)`**  
-Outputs structured JSON. Internally extends ChatAdapter — formatting is similar, but the output instruction asks for JSON and parsing uses `json_repair`. The constructor’s `use_native_function_calling=True` default flips when tool calling is wired in.
-
-**`dspy.XMLAdapter(callbacks=None, use_native_function_calling=False, ...)`**  
-The implicit default passes `use_native_function_calling=True`; explicit construction leaves it disabled unless requested. Uses `<field_name>...</field_name>` tags, with nested fields for objects and `<item>` for lists. Supports streaming and leading reasoning blocks. Use `<field/>` for null, `<field></field>` for an empty string. Untyped (`Any`) values still require user validation.
+**`dspy.XMLAdapter(callbacks=None, use_native_function_calling=False, native_response_types=None, use_json_adapter_fallback=True, parallel_tool_calls=None)`**  
+The implicit default passes `use_native_function_calling=True`; explicit construction leaves it disabled unless requested. Subclasses `ChatAdapter` and uses `<field_name>...</field_name>` tags, with nested fields for objects and `<item>` for lists. Supports streaming and leading reasoning blocks. Use `<field/>` for null and `<field></field>` for an empty string. Untyped (`Any`) values still require user validation.
 
 Container-closing tag sequences are reserved inside strings. Undeclared object fields are rejected unless the schema allows extras.
 
-**`dspy.TwoStepAdapter(extraction_model: BaseLM, **kwargs)`**  
-Deprecated in DSPy 3.5; removal in DSPy 3.6. Prefer `dspy.JSONAdapter()` for models supporting structured outputs, or `dspy.XMLAdapter()` otherwise (see section 9). Two LM calls per inference, with a separate extraction LM using ChatAdapter. Doesn’t support finetuning.
+**`dspy.JSONAdapter(callbacks=None, use_native_function_calling=True, parallel_tool_calls=None)`**  
+Outputs structured JSON. Internally extends `ChatAdapter`, asking for JSON output and parsing with `json_repair`, while requesting native `json_schema` structured outputs when supported. Enables native function calling by default.
 
-**`dspy.BAMLAdapter`**  
-JSON-backed, but renders the output schema in BAML-style commented Pydantic form. Worth trying when JSONAdapter’s raw JSON schema is too verbose for complex nested types.
+**`dspy.ChatAdapter(callbacks=None, use_native_function_calling=False, native_response_types=None, use_json_adapter_fallback=True, parallel_tool_calls=None)`**  
+An explicit alternative to `XMLAdapter`. Builds a chat-style prompt with `[[ ## field ## ]]` markers, parses responses with regex, and falls back to `JSONAdapter` on parse errors unless `use_json_adapter_fallback=False`.
+
+**`dspy.TwoStepAdapter(extraction_model: BaseLM, **kwargs)`**  
+Deprecated in DSPy 3.5; scheduled for removal in DSPy 3.6. Prefer `dspy.JSONAdapter()` or `dspy.XMLAdapter()` (see section 9). Runs two LM calls per inference with a separate extraction LM using `ChatAdapter`. Does not support fine-tuning.
+
+**`dspy.adapters.baml_adapter.BAMLAdapter`**  
+Import via `from dspy.adapters.baml_adapter import BAMLAdapter` (not exported on top-level `dspy`). Extends `JSONAdapter` and renders the output schema in BAML-style commented Pydantic form. Worth trying when `JSONAdapter`'s raw JSON schema is too verbose for complex nested types (does not support recursive Pydantic models).
 
 **`dspy.Adapter`**  
-The base class. Subclass it when you want a new prompt shape — implement `format()`, `parse()`, and (optionally) `format_finetune_data()`.
+The base class. Subclass it to define a new prompt shape by implementing `format()`, `parse()`, and optionally `format_finetune_data()`.
 
 ### Adapter lifecycle
 
-You’ll only override these methods when writing a custom adapter, but reading them helps when debugging a malformed prompt or a parse failure.
+You only override these methods when writing a custom adapter, though reading them helps when debugging a malformed prompt or parse failure.
 
 **`Adapter.__call__(lm, lm_kwargs, signature, demos, inputs)` / `Adapter.acall(...)`**  
-Public entry. The flow inside is preprocess → format → LM call → postprocess. `lm_kwargs` (temperature, max_tokens, response_format, etc.) is where adapters reach during preprocess to request structured output or function calling. The rendered `Prompt` and these options become one lm15 `Request` (`dspy.clients.requests.build_request`). Each candidate is a separate `lm(request)` / `await lm.acall(request)` call, with its own rollout identity, callbacks, history and usage accounting.
+Public entry. The flow inside is preprocess → format → LM call → postprocess. `lm_kwargs` (temperature, max_tokens, response_format, etc.) is where adapters reach during preprocess to request structured output or function calling. The rendered `Prompt` and these options become one lm15 `Request` (`dspy.clients.requests.build_request`). Each candidate is a separate `lm(request)` / `await lm.acall(request)` call, with its own rollout identity, callbacks, history, and usage accounting.
 
 **`Adapter.format(signature, demos, inputs)` → `dspy.adapters.Prompt`**  
 Turns the signature, demos, and inputs into a `Prompt(system=..., messages=(...))` of lm15 `Message`s. The pieces it composes from:
 
-- `format_system_message(signature)` — the system message: field descriptions + format template + instructions.
-- `format_field_description(signature)` — the per-field list with types and constraints.
-- `format_field_structure(signature)` — the explanation of the marker format.
-- `format_task_description(signature)` — `signature.instructions`.
-- `format_demos(signature, demos)` — each demo becomes a user/assistant pair of lm15 messages.
-- `format_user_message_content(signature, inputs)` — the current call’s inputs, as text; custom-type markers in it become content parts.
-- `format_assistant_message_content(signature, outputs)` — used inside demos.
-- `format_conversation_history(signature, history)` — when a field has type `dspy.History`, expand it into turn messages (including native tool-call and tool-result messages) instead of stuffing it into one field’s value.
+- `format_system_message(signature)`: the system message (field descriptions, format template, and instructions).
+- `format_field_description(signature)`: the per-field list with types and constraints.
+- `format_field_structure(signature)`: the explanation of the output format.
+- `format_task_description(signature)`: `signature.instructions`.
+- `format_demos(signature, demos)`: each demo becomes a user/assistant pair of lm15 messages.
+- `format_user_message_content(signature, inputs)`: the current call's inputs as text; custom-type markers expand into content parts.
+- `format_assistant_message_content(signature, outputs)`: used inside demos.
+- `format_conversation_history(signature, history)`: expands a `dspy.History` field into turn messages (including native tool-call and tool-result messages) instead of flattening it into one field value.
 
 **`Adapter.parse(signature, completion)` → `dict`**  
-Extracts typed field values from the LM’s response. ChatAdapter regex-matches the marker pattern, splits by field, and delegates each value to `parse_value`. JSONAdapter parses the JSON object and pulls values by key. XMLAdapter walks tags.
+Extracts typed field values from the LM's response. `XMLAdapter` walks tags, `JSONAdapter` parses the JSON object and pulls values by key, and `ChatAdapter` regex-matches markers and delegates values to `parse_value`.
 
 **`Adapter.format_finetune_data(signature, demos, inputs, outputs)`**  
-Serializes a demo into the LM provider’s finetune format. ChatAdapter writes OpenAI message format. Other adapters raise `NotImplementedError`.
+Serializes a demo into the LM provider's fine-tuning format. Implemented on `ChatAdapter` (and inherited by `XMLAdapter`) in OpenAI message format; `JSONAdapter` raises `NotImplementedError`.
 
 ### Type coercion
 
-The single function every adapter calls when turning an LM-produced string into a typed value.
+The single function adapters call when turning an LM-produced string into a typed value.
 
 **`parse_value(value, annotation)` in `dspy/adapters/utils.py`**  
-Strategy: if the annotation is `str`, pass through. If it’s an `Enum` or `Literal`, match against allowed values. Otherwise: try `json_repair.loads`, fall back to `ast.literal_eval`, fall back to the raw string; then validate with `TypeAdapter(annotation)`. If validation fails and the annotation is a `dspy.Type` subclass, retry with the raw value so the type’s own parser can take a shot.
+Strategy: if the annotation is `str`, pass through. If it's an `Enum` or `Literal`, match against allowed values. Otherwise: try `json_repair.loads`, fall back to `ast.literal_eval`, fall back to the raw string; then validate with `TypeAdapter(annotation)`. If validation fails and the annotation is a `dspy.Type` subclass, retry with the raw value so the type's own parser can run.
 
-Other helpers in the same file you’ll see in tracebacks:
+Other helpers in the same file you'll see in tracebacks:
 
-- `format_field_value(field_info, value, assume_text=True)` — the inverse of parse: serializes a typed value for the prompt.
-- `serialize_for_json(value)` — Pydantic-aware JSON serialization, used by JSONAdapter.
-- `translate_field_type(field_info)` — generates the constraint string the prompt shows (“greater than: 0”).
-- `get_field_description_string(fields)` — the field-list rendering.
-- `find_enum_member(enum_cls, raw)` — resolves an enum by name or value.
+- `format_field_value(field_info, value, assume_text=True)`: the inverse of parse, serializing a typed value for the prompt.
+- `serialize_for_json(value)`: Pydantic-aware JSON serialization, used by `JSONAdapter` and `XMLAdapter`.
+- `translate_field_type(field_info)`: generates the constraint string shown in the prompt ("greater than: 0").
+- `get_field_description_string(fields)`: the field-list rendering.
+- `find_enum_member(enum_cls, raw)`: resolves an enum by name or value.
 
 ### Custom type wrappers
 
-Types adapters know how to render and parse beyond Python’s standard ones. Each implements `format()`; some implement `parse_lm_response()` and `adapt_to_native_lm_feature()` for native LM hooks.
+Types adapters know how to render and parse beyond Python's standard ones. Each implements `format()`; some implement `parse_lm_response()` and `adapt_to_native_lm_feature()` for native LM hooks.
 
 **`dspy.adapters.types.Type`**  
-The base class. Subclass it (it’s a `pydantic.BaseModel`) and implement `format()` to plug in a new type, returning a string or a list of `dspy.lm15` content parts. Adapters wrap the parts with `<<CUSTOM-TYPE-START-IDENTIFIER>>...<<END-IDENTIFIER>>` while rendering the field text, then expand the markers back into parts of the user message.
+The base class. Subclass it (it's a `pydantic.BaseModel`) and implement `format()` to plug in a new type, returning a string or a list of `dspy.lm15` content parts. Adapters wrap the parts with `<<CUSTOM-TYPE-START-IDENTIFIER>>...<<END-IDENTIFIER>>` while rendering the field text, then expand the markers back into parts of the user message.
 
 **`dspy.Image(source)`**
 
@@ -142,16 +142,16 @@ A data URI, in-memory bytes, or array data; raw base64 must be passed as `Audio(
 Either in-memory bytes, a data URI, or a file ID (some providers preupload files and reference them by ID). Use `File.from_path(path)` to read a local file.
 
 **`dspy.Code(code, language="python")`**  
-Code with a class-level `language` parameter. `dspy.Code["java"]` produces a Code subclass typed for Java. `format()` returns the raw string — no wrapper, no fencing.
+Code with a class-level `language` parameter. `dspy.Code["java"]` produces a Code subclass typed for Java. `format()` returns the raw string with no wrapper or fencing.
 
 **`dspy.History(messages)`**  
-Conversation turns. When the adapter sees this type on a field, it expands the messages into real user/assistant messages instead of stuffing them into one field’s value. Use this when you want the LM to see prior turns as messages.
+Conversation turns. When the adapter sees this type on a field, it expands the messages into real user/assistant messages instead of stuffing them into one field's value. Use this when you want the LM to see prior turns as messages.
 
 **`dspy.Reasoning(content)`**  
-String-like wrapper. When the LM supports a reasoning mode (o1, o3-mini, GPT-5 thinking variants), `Reasoning.adapt_to_native_lm_feature()` sets `reasoning_effort` in `lm_kwargs` and removes the field from the signature; `parse_lm_response()` pulls the reasoning out of the native response field. When the LM doesn’t support native reasoning, it falls back to a regular text field and behaves like the `reasoning` field `ChainOfThought` adds.
+String-like wrapper. When `lm.supports_reasoning` is true and native reasoning has not been explicitly disabled, `Reasoning.adapt_to_native_lm_feature()` enables native reasoning (defaulting to `reasoning_effort="low"` when no explicit reasoning or thinking option is set) and removes the field from the prompt signature; `parse_lm_response()` reads `ThinkingPart`s from the response (returning `None` if the provider returns no summary). When the LM does not support native reasoning, it falls back to a text field.
 
 **`dspy.Tool(func, name=None, desc=None, args=None, arg_types=None, arg_desc=None)`**  
-Wraps a Python callable. Auto-introspects the function signature if you don’t pass `args`/`arg_types`/`arg_desc`. Used by `ReAct` and anywhere modules accept tools. The full tool story lives in the Tools / ReAct / MCP DD page.
+Wraps a Python callable and auto-introspects the function signature when `args`/`arg_types`/`arg_desc` are omitted. Used by `ReAct`, `RLM`, and `Flex`. See [Tools and MCP](tools.md) and [ReAct](react.md).
 
 **`dspy.adapters.types.tool.ToolCalls.from_dict_list(...)`**  
 The list of tool calls the LM produced, parsed from native function-calling responses.
@@ -184,13 +184,13 @@ Safe in-memory inputs such as data URIs, bytes, PIL images, audio arrays, and st
 
 ### Configuring which adapter to use
 
-- **`dspy.configure(adapter=dspy.JSONAdapter())`** — process-wide default.
-- **`with dspy.context(adapter=dspy.XMLAdapter()): ...`** — scoped override.
-- **No automatic LM-based adapter selection.** Without an override, DSPy uses `XMLAdapter(use_native_function_calling=True)`. Native tool use depends on LM support, not a change of adapter. Some teleprompts (e.g., `BootstrapFinetune`) accept an `adapter` dict keyed by LM, so different LMs in a finetuning loop can use different adapters.
+- **`dspy.configure(adapter=dspy.JSONAdapter())`:** process-wide default.
+- **`with dspy.context(adapter=dspy.XMLAdapter()): ...`:** scoped override.
+- **No automatic LM-based adapter selection.** Without an override, DSPy uses `XMLAdapter(use_native_function_calling=True)`. Native tool use depends on LM support, not a change of adapter. Some teleprompts (such as `BootstrapFinetune`) accept an `adapter` dict keyed by LM, so different LMs in a fine-tuning loop can use different adapters.
 
 ## Cross-links
 
-- [Signatures in depth](signatures-in-depth.md) — what the adapter consumes.
-- [Settings and context()](settings-and-context.md) — how `configure` and `context` propagate the adapter choice.
-- [Tools and MCP](tools.md) — `Tool` and `ToolCalls` are adapter-formatted but module-driven.
-- [ReAct](react.md) — how the structured-history agent loop presents history and tool calls to adapters.
+- [Signatures in depth](signatures-in-depth.md): what the adapter consumes.
+- [Settings and context()](settings-and-context.md): how `configure` and `context` propagate the adapter choice.
+- [Tools and MCP](tools.md): `Tool` and `ToolCalls` are adapter-formatted but module-driven.
+- [ReAct](react.md): how the structured-history agent loop presents history and tool calls to adapters.

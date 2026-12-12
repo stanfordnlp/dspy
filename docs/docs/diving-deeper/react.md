@@ -85,7 +85,7 @@ With native function calling disabled, history remains structured inside DSPy, b
 Native calling is an adapter setting:
 
 ```python
-adapter = dspy.ChatAdapter(
+adapter = dspy.XMLAdapter(
     use_native_function_calling=True,
     parallel_tool_calls=True,
 )
@@ -94,7 +94,7 @@ with dspy.context(adapter=adapter):
     result = agent(question="Compare two releases.")
 ```
 
-Provider support varies. `JSONAdapter` enables native function calling by default; `ChatAdapter` requires the explicit setting shown above.
+Provider support varies. DSPy's implicit default adapter (`XMLAdapter(use_native_function_calling=True)`) and `JSONAdapter` enable native function calling by default; explicitly constructed `XMLAdapter()` and `ChatAdapter()` leave it disabled unless you pass `use_native_function_calling=True`.
 
 ### How tools are called
 
@@ -175,8 +175,8 @@ Deprecated compatibility subclass of `ReAct` in 3.5, warning on construction; re
 
 ## Cross-links
 
-- [Tools and MCP](tools.md) — defining, wrapping, validating, and importing the tools these agents call.
-- [Adapters: how signatures become prompts](adapters.md) — the formatting boundary for `History`, `ToolCalls`, and native function calling.
-- [Modules: composing your own](modules.md) — tracing, state, and composition for DSPy modules.
+- [Tools and MCP](tools.md): defining, wrapping, validating, and importing the tools these agents call.
+- [Adapters: how signatures become prompts](adapters.md): the formatting boundary for `History`, `ToolCalls`, and native function calling.
+- [Modules: composing your own](modules.md): tracing, state, and composition for DSPy modules.
 - [`dspy.ReAct` API reference](../api/modules/ReAct.md)
 - [`dspy.ReActV2` API reference](../api/modules/ReActV2.md)

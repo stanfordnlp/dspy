@@ -22,7 +22,7 @@ import json
 import yfinance as yf
 
 # Configure DSPy
-lm = dspy.LM(model='openai/gpt-4o-mini')
+lm = dspy.LM(model='openai/gpt-5.4-nano')
 dspy.configure(lm=lm, allow_tool_async_sync_conversion=True)
 
 # Convert LangChain Yahoo Finance tool to DSPy
@@ -158,7 +158,7 @@ Many Langchain tools use async operations for better performance. For details on
 
 ## Key Benefits
 
-- **Tool Integration**: Seamlessly combine LangChain tools with DSPy ReAct
+- **Tool Integration**: Combine LangChain tools with DSPy ReAct
 - **Real-time Data**: Access current market data and news
 - **Extensible**: Easy to add more financial analysis tools
 - **Intelligent Reasoning**: ReAct framework provides step-by-step analysis

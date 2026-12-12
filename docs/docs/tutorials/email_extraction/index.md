@@ -10,12 +10,12 @@ By the end of this tutorial, you'll have a DSPy-powered email processing system 
 - **Extract key entities** (dates, amounts, product names, contact info)
 - **Determine urgency levels** and required actions
 - **Structure extracted data** into consistent formats
-- **Handle multiple email formats** robustly
+- **Handle multiple email formats** consistently
 
 ## Prerequisites
 
 - Basic understanding of DSPy modules and signatures
-- Python 3.9+ installed
+- Python 3.10+ installed
 - OpenAI API key (or access to another supported LLM)
 
 ## Installation and Setup
@@ -220,9 +220,9 @@ def run_email_processing_demo():
     """Demonstration of the email processing system."""
     
     # Configure DSPy
-    lm = dspy.LM(model='openai/gpt-4o-mini')
-    dspy.configure(lm=lm)
     os.environ["OPENAI_API_KEY"] = "<YOUR OPENAI KEY>"
+    lm = dspy.LM(model='openai/gpt-5.4-nano')
+    dspy.configure(lm=lm)
     
     # Create our email processor
     processor = EmailProcessor()

@@ -1,41 +1,41 @@
 # Tools, Development, and Deployment
 
-This section covers essential DSPy features and best practices for professional AI development. Learn how to implement key functionalities like streaming, caching, deployment, and monitoring in your DSPy applications. These tutorials focus on the practical aspects of building production-ready systems.
+These tutorials cover the runtime features needed to build, debug, and serve DSPy programs in production.
 
 ## Integration and Tooling
 
 ### [Custom LM Engines](../custom_lm_engines/index.md)
-Connect a custom backend through the lm15 request/response contract. The worked example runs the Pi CLI and its tools from a DSPy program.
+Declare a custom HTTP provider or implement a `complete(Request) -> Response` engine for non-HTTP backends.
 
 ### [Use MCP in DSPy](../mcp/index.md)
-Learn to integrate Model Context Protocol (MCP) with DSPy applications. This tutorial shows how to leverage MCP for enhanced context management and more sophisticated AI interactions.
+Connect a Model Context Protocol (MCP) server to a `dspy.ReAct` agent with `dspy.Tool.from_mcp_tool`.
 
 ### [Output Refinement](../output_refinement/best-of-n-and-refine.md)
-Master techniques for improving output quality through refinement strategies. Learn how to implement best-of-N sampling and iterative refinement to get higher-quality results from your DSPy programs.
+Run inference-time output checks and retries with `dspy.BestOfN` and `dspy.Refine`.
 
 ## Data Management and Persistence
 
 ### [Saving and Loading](../saving/index.md)
-Understand how to persist and restore DSPy programs and their optimized states. Learn best practices for model versioning, checkpoint management, and program serialization.
+Save and restore optimized program state as JSON, or save whole programs to a directory.
 
 ### [Cache](../cache/index.md)
-Implement efficient caching strategies to improve performance and reduce API costs. Learn how to configure and use DSPy's caching mechanisms effectively in different scenarios.
+Configure DSPy's in-memory and on-disk caches, provider-side prompt caching, and custom cache keys.
 
 ## Production Deployment
 
 ### [Deployment](../deployment/index.md)
-Learn to deploy DSPy applications in production environments. This tutorial covers multiple deployment strategies such as FastAPI and MLflow.
+Serve DSPy programs with FastAPI or package and serve them with MLflow.
 
 ### [Streaming](../streaming/index.md)
-Implement real-time streaming capabilities in your DSPy applications. Learn how to handle streaming responses for better user experience in interactive applications.
+Stream output field tokens and intermediate status messages with `dspy.streamify`.
 
 ### [Async](../async/index.md)
-Build asynchronous DSPy applications for improved performance and scalability. Learn async/await patterns and concurrent execution strategies for high-throughput systems.
+Run built-in modules, tools, and custom `aforward` modules asynchronously.
 
 ## Monitoring and Optimization
 
 ### [Debugging & Observability](../observability/index.md)
-Master debugging and monitoring techniques for DSPy applications. Learn to use comprehensive logging, tracing, and error handling for production systems.
+Inspect prompts with `dspy.inspect_history`, capture traces in MLflow, and write custom callbacks.
 
 ### [Tracking DSPy Optimizers](../optimizer_tracking/index.md)
-Learn to track and analyze optimizer performance and behavior. Understand how to monitor optimization processes and enhance the reproducibility of the optimization.
+Log optimizer hyperparameters, intermediate candidates, metrics, and traces with MLflow autologging.

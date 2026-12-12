@@ -26,7 +26,7 @@ result = haiku_bot(location="a quiet library", mood="mysterious")
 print(result.haiku)
 ```
 
-This call renders and sends similar instructions to the LM, with two exceptions. The docstring and any field descriptions are used when building the system instructions, like so:
+This call sends similar instructions to the LM, now including the docstring and field descriptions in the system message:
 
 ```
 Your input fields are:
@@ -34,33 +34,23 @@ Your input fields are:
 2. `mood` (str):
 Your output fields are:
 1. `haiku` (str):
-All interactions will be structured in the following way, with the appropriate values filled in.
-
-[[ ## location ## ]]
-{location}
-
-[[ ## mood ## ]]
-{mood}
-
-[[ ## haiku ## ]]
+Output format (replace placeholders):
+<haiku>
 {haiku}
-
-[[ ## completed ## ]]
+</haiku>
 In adhering to this structure, your objective is: 
-    Write a classical haiku given the provided inputs.
+        Write a classical haiku given the provided inputs.
 ```
 
-Signature docstrings and field descriptions are optional, but they are handy levers when field names don’t provide sufficient context for a task. However, resist the urge to restate what the signature already says or write prescriptive tutorials. Expansive rules, watch-outs, and guidance are what optimizers are for (more on that later). 
+Write the docstring as you would for a perfect model: state the task clearly without promptese (no ALL-CAPS rules, personas, or output-format warnings). Adapters handle formatting and parsing, and optimizers handle model-specific phrasing (see [Principles of AI programming](../why-dspy/principles.md)).
 
-Though it’s worth noting: field descriptions are not touched by the optimizers, so mind your naming. A poorly chosen field name can’t be adjusted by optimizers.
+Optimizers rewrite the docstring, not field names or field descriptions. Choose clear names and descriptions up front.
 
 ## Tightening signature fields with richer types
 
-Sometimes a plain `str` is too loose. When a value should come from a small fixed set, we’d rather pin it down so the LM (and the caller) can’t drift outside it. This is the unit-test framing from Section 3 made stricter: not just *some string*, but *one of these specific strings*.
+Sometimes a plain `str` is too loose. When a value should come from a small fixed set, pin it down in code so neither the caller nor the LM can drift outside it.
 
-We can use `typing`, from Python’s standard lib, to add richer types.
-
-Typing `season` as `Literal["spring", "summer", "autumn", "winter"]` does exactly that. DSPy now accepts only those four values, both at call time and when parsing the LM’s response.
+Python's `typing` module provides these constraints. Typing `season` as `Literal["spring", "summer", "autumn", "winter"]` restricts the field to those four values at call time and when parsing the LM's response:
 
 ```py
 from typing import Literal
@@ -91,13 +81,13 @@ Crimson leaves swirl by the pier—
 Night whispers secrets.
 ```
 
-But if we pass `season="fall"`, we get a warning explaining the mismatch:
+If we pass `season="fall"`, DSPy logs a warning explaining the mismatch:
 
 ```
 WARNING dspy.predict.predict: Type mismatch for field 'season': expected Literal['spring', 'summer', 'autumn', 'winter'] based on given Signature, but the provided value is incompatible: fall.
 ```
 
-See [Signatures in depth](../diving-deeper/signatures-in-depth.md) for the rest of the surface — output validators, multi-output composition, and richer Pydantic patterns.
+See [Signatures in depth](../diving-deeper/signatures-in-depth.md) for Pydantic constraints, dynamic signature edits, and richer type patterns.
 
 ---
 

@@ -18,7 +18,7 @@ import os
 
 os.environ["OPENAI_API_KEY"] = "{your_openai_api_key}"
 
-lm = dspy.LM("openai/gpt-4o-mini")
+lm = dspy.LM("openai/gpt-5.4-nano")
 colbert = dspy.ColBERTv2(url="http://20.102.90.50:2017/wiki17_abstracts")
 dspy.configure(lm=lm)
 
@@ -55,27 +55,22 @@ dspy.inspect_history(n=5)
 ```
 
 ```
-[2024-12-01T10:23:29.144257]
+[2026-12-11T10:23:29.144257]
 
 System message:
 
 Your input fields are:
-1. `question` (str)
+1. `question` (str):
+2. `history` (History):
+3. `tools` (list[Tool]):
+4. `turn_budget` (str): Your current turn and how many turns remain before you must submit.
 
 ...
 
 Response:
 
-Response:
-
-[[ ## reasoning ## ]]
-The search for information regarding Shohei Ohtani's team in June 2025 did not yield any specific results. The retrieved data consistently mentioned that he plays for the Hokkaido Nippon-Ham Fighters, but there was no indication of any changes or updates regarding his team for the specified date. Given the lack of information, it is reasonable to conclude that he may still be with the Hokkaido Nippon-Ham Fighters unless there are future developments that are not captured in the current data.
-
-[[ ## answer ## ]]
-Shohei Ohtani is expected to play for the Hokkaido Nippon-Ham Fighters in June 2025, based on the available information.
-
-[[ ## completed ## ]]
-
+Tool calls:
+- submit(answer="Shohei Ohtani is expected to play for the Hokkaido Nippon-Ham Fighters in June 2025, based on the available information.")
 ```
 The log reveals that the agent could not retrieve helpful information from the search tool. However, what exactly did the retriever return? While useful, `inspect_history` has some limitations:
 
@@ -87,7 +82,7 @@ The log reveals that the agent could not retrieve helpful information from the s
 
 ## Tracing
 
-[MLflow](https://mlflow.org/docs/latest/llms/tracing/index.html) is an end-to-end machine learning platform that is integrated seamlessly with DSPy to support best practices in LLMOps. Using MLflow's automatic tracing capability with DSPy is straightforward; **No sign up for services or an API key is required**. You just need to install MLflow and call `mlflow.dspy.autolog()` in your notebook or script.
+[MLflow](https://mlflow.org/docs/latest/llms/tracing/index.html) is an end-to-end machine learning platform that integrates directly with DSPy to support LLMOps workflows. Using MLflow's automatic tracing capability with DSPy is straightforward; **No sign up for services or an API key is required**. You just need to install MLflow and call `mlflow.dspy.autolog()` in your notebook or script.
 
 ```bash
 pip install -U mlflow>=2.18.0
@@ -105,7 +100,7 @@ If you don't specify a different port via `--port` flag, you MLflow server will 
 Now let's change our code snippet to enable MLflow tracing. We need to:
 
 - Tell MLflow where the server is hosted.
-- Apply `mlflow.autolog()` so that DSPy tracing is automatically captured.
+- Call `mlflow.dspy.autolog()` so that DSPy tracing is automatically captured.
 
 The full code is as below, now let's run it again!
 
@@ -120,8 +115,9 @@ os.environ["OPENAI_API_KEY"] = "{your_openai_api_key}"
 mlflow.set_tracking_uri("http://127.0.0.1:5000")
 # Create a unique name for your experiment.
 mlflow.set_experiment("DSPy")
+mlflow.dspy.autolog()
 
-lm = dspy.LM("openai/gpt-4o-mini")
+lm = dspy.LM("openai/gpt-5.4-nano")
 colbert = dspy.ColBERTv2(url="http://20.102.90.50:2017/wiki17_abstracts")
 dspy.configure(lm=lm)
 
@@ -171,7 +167,7 @@ def web_search(query: str) -> list[str]:
 agent = dspy.ReAct("question -> answer", tools=[web_search])
 
 prediction = agent(question="Which baseball team does Shohei Ohtani play for?")
-print(agent.answer)
+print(prediction.answer)
 ```
 
 ```
@@ -184,7 +180,7 @@ Below is a GIF demonstrating how to navigate through the MLflow UI:
 
 
 For a complete guide on how to use MLflow tracing, please refer to
-the [MLflow Tracing Guide](https://mlflow.org/docs/3.0.0rc0/tracing).
+the [MLflow Tracing Guide](https://mlflow.org/docs/latest/tracing).
 
 
 
@@ -208,40 +204,39 @@ Sometimes, you may want to implement a custom logging solution. For instance, yo
 |`on_evaluate_start` / `on_evaluate_end` | Triggered when a `dspy.Evaluate` instance is invoked. |
 |`on_compile_start` / `on_compile_end` | Triggered when a DSPy optimizer's `compile()` method is invoked. |
 
-Here's an example of custom callback that logs the intermediate steps of a ReAct agent:
+Here's an example of a custom callback that logs each tool call made by a `dspy.ReAct` agent:
 
 ```python
 import dspy
 from dspy.utils.callback import BaseCallback
 
-# 1. Define a custom callback class that extends BaseCallback class
+# 1. Define a custom callback class that extends BaseCallback
 class AgentLoggingCallback(BaseCallback):
 
-    # 2. Implement on_module_end handler to run a custom logging code.
-    def on_module_end(self, call_id, outputs, exception):
-        step = "Reasoning" if self._is_reasoning_output(outputs) else "Acting"
-        print(f"== {step} Step ===")
-        for k, v in outputs.items():
-            print(f"  {k}: {v}")
-        print("\n")
+    # 2. Implement tool lifecycle handlers to log each tool call and result
+    def on_tool_start(self, call_id, instance, inputs):
+        print(f"== Tool Call: {instance.name} ==")
+        print(f"  inputs: {inputs}")
 
-    def _is_reasoning_output(self, outputs):
-        return any(k.startswith("Thought") for k in outputs.keys())
+    def on_tool_end(self, call_id, outputs, exception):
+        print("== Tool Output ==")
+        print(f"  outputs: {outputs}\n")
 
-# 3. Set the callback to DSPy setting so it will be applied to program execution
+# 3. Register the callback in DSPy settings
 dspy.configure(callbacks=[AgentLoggingCallback()])
 ```
 
 
 ```
-== Reasoning Step ===
-  Thought_1: I need to find the current team that Shohei Ohtani plays for in Major League Baseball.
-  Action_1: Search[Shohei Ohtani current team 2023]
+== Tool Call: retrieve ==
+  inputs: {'kwargs': {'query': 'Shohei Ohtani current baseball team'}}
+== Tool Output ==
+  outputs: ['Shohei Ohtani plays for the Los Angeles Dodgers.']
 
-== Acting Step ===
-  passages: ["Shohei Ohtani ..."]
-
-...
+== Tool Call: submit ==
+  inputs: {'kwargs': {'answer': 'Los Angeles Dodgers'}}
+== Tool Output ==
+  outputs: {'answer': 'Los Angeles Dodgers'}
 ```
 
 `dspy.configure` and `dspy.context` replace `callbacks`, so a later call can drop yours. For instrumentation libraries (such as OpenTelemetry) that must observe every call in the process, register a callback with `dspy.utils.register_callback(callback)` instead and remove it with `dspy.utils.unregister_callback(callback)`. Registered callbacks run before global and local callbacks, and end handlers run in reverse order of start handlers.

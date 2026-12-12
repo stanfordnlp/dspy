@@ -2,137 +2,105 @@
 sidebar_position: 998
 ---
 
-!!! warning "This page is outdated and may not be fully accurate in DSPy 2.5 and 2.6"
-
-
 # FAQs
 
-## Is DSPy right for me? DSPy vs. other frameworks
+## Why DSPy
 
-The **DSPy** philosophy and abstraction differ significantly from other libraries and frameworks, so it's usually straightforward to decide when **DSPy** is (or isn't) the right framework for your usecase. If you're an NLP/AI researcher (or a practitioner exploring new pipelines or new tasks), the answer is generally an invariable **yes**. If you're a practitioner doing other things, please read on.
+### When should I use DSPy instead of plain API calls or other frameworks?
 
-**DSPy vs. thin wrappers for prompts (OpenAI API, MiniChain, basic templating)** In other words: _Why can't I just write my prompts directly as string templates?_ Well, for extremely simple settings, this _might_ work just fine. (If you're familiar with neural networks, this is like expressing a tiny two-layer NN as a Python for-loop. It kinda works.) However, when you need higher quality (or manageable cost), then you need to iteratively explore multi-stage decomposition, improved prompting, data bootstrapping, careful finetuning, retrieval augmentation, and/or using smaller (or cheaper, or local) models. The true expressive power of building with foundation models lies in the interactions between these pieces. But every time you change one piece, you likely break (or weaken) multiple other components. **DSPy** cleanly abstracts away (_and_ powerfully optimizes) the parts of these interactions that are external to your actual system design. It lets you focus on designing the module-level interactions: the _same program_ expressed in 10 or 20 lines of **DSPy** can easily be compiled into multi-stage instructions for `GPT-4`, detailed prompts for `Llama2-13b`, or finetunes for `T5-base`. Oh, and you wouldn't need to maintain long, brittle, model-specific strings at the core of your project anymore.
+Plain API calls work well for a single, one-off prompt. Use DSPy when you want an AI system whose behavior you can evaluate, move across models, and improve systematically.
 
-**DSPy vs. application development libraries like LangChain, LlamaIndex** LangChain and LlamaIndex target high-level application development; they offer _batteries-included_, pre-built application modules that plug in with your data or configuration. If you'd be happy to use a generic, off-the-shelf prompt for question answering over PDFs or standard text-to-SQL, you will find a rich ecosystem in these libraries. **DSPy** doesn't internally contain hand-crafted prompts that target specific applications. Instead, **DSPy** introduces a small set of much more powerful and general-purpose modules _that can learn to prompt (or finetune) your LM within your pipeline on your data_. when you change your data, make tweaks to your program's control flow, or change your target LM, the **DSPy compiler** can map your program into a new set of prompts (or finetunes) that are optimized specifically for this pipeline. Because of this, you may find that **DSPy** obtains the highest quality for your task, with the least effort, provided you're willing to implement (or extend) your own short program. In short, **DSPy** is for when you need a lightweight but automatically-optimizing programming model — not a library of predefined prompts and integrations. If you're familiar with neural networks: This is like the difference between PyTorch (i.e., representing **DSPy**) and HuggingFace Transformers (i.e., representing the higher-level libraries).
+DSPy separates plain Python control flow, typed natural-language signatures, and data or metrics so you can swap modules and optimize prompts, code, or weights without rewriting the application. See [What DSPy is for](why-dspy/index.md) and [Principles of AI programming](why-dspy/principles.md).
 
-**DSPy vs. generation control libraries like Guidance, LMQL, RELM, Outlines** These are all exciting new libraries for controlling the individual completions of LMs, e.g., if you want to enforce JSON output schema or constrain sampling to a particular regular expression. This is very useful in many settings, but it's generally focused on low-level, structured control of a single LM call. It doesn't help ensure the JSON (or structured output) you get is going to be correct or useful for your task. In contrast, **DSPy** automatically optimizes the prompts in your programs to align them with various task needs, which may also include producing valid structured outputs. That said, we are considering allowing **Signatures** in **DSPy** to express regex-like constraints that are implemented by these libraries.
+### How do I convert an existing prompt into a DSPy program?
 
-## Basic Usage
+Split the prompt along its responsibilities. Put deterministic rules and control flow in Python, write typed signatures as you would for a perfect model, and drop output-format boilerplate and model-specific wording.
 
-**How should I use DSPy for my task?** We wrote an [eight-step guide](learn/) on this. In short, using DSPy is an iterative process. You first define your task and the metrics you want to maximize, and prepare a few example inputs — typically without labels (or only with labels for the final outputs, if your metric requires them). Then, you build your pipeline by selecting built-in layers (`modules`) to use, giving each layer a `signature` (input/output spec), and then calling your modules freely in your Python code. Lastly, you use a DSPy `optimizer` to compile your code into high-quality instructions, automatic few-shot examples, or updated LM weights for your LM.
+Adapters handle formatting and optimizers handle model-specific phrasing. Collect representative examples and a metric, then follow [Getting Started](getting-started/program-dont-prompt.md) to build and optimize the program. See [Principles of AI programming](why-dspy/principles.md) for the perfect-model test.
 
-**How do I convert my complex prompt into a DSPy pipeline?** See the same answer above.
+### What do DSPy optimizers tune?
 
-**What do DSPy optimizers tune?** Or, _what does compiling actually do?_ Each optimizer is different, but they all seek to maximize a metric on your program by updating prompts or LM weights. Current DSPy `optimizers` can inspect your data, simulate traces through your program to generate good/bad examples of each step, propose or refine instructions for each step based on past results, finetune the weights of your LM on self-generated examples, or combine several of these to improve quality or cut cost. We'd love to merge new optimizers that explore a richer space: most manual steps you currently go through for prompt engineering, "synthetic data" generation, or self-improvement can probably generalized into a DSPy optimizer that acts on arbitrary LM programs.
+Optimizers search over prompt instructions, few-shot demonstrations, module code (with [`dspy.Flex`](api/modules/Flex.md)), or model weights (with [`dspy.BootstrapFinetune`](api/optimizers/BootstrapFinetune.md)) to raise your metric. They change the implementation, not the task requirements in your signatures. See [Optimizers: choosing one](diving-deeper/choosing-an-optimizer.md).
 
-Other FAQs. We welcome PRs to add formal answers to each of these here. You will find the answer in existing issues, tutorials, or the papers for all or most of these.
+## Signatures, Modules, and Metrics
 
-- **How do I get multiple outputs?**
+### How do I get multiple or structured outputs?
 
-You can specify multiple output fields. For the short-form signature, you can list multiple outputs as comma separated values, following the "->" indicator (e.g. "inputs -> output1, output2"). For the long-form signature, you can include multiple `dspy.OutputField`s.
+List multiple output fields in an inline signature (for example, `"context, question -> answer, confidence: float"`) or declare typed `dspy.OutputField` attributes on a `dspy.Signature` subclass. DSPy supports Python primitives, `list`, `dict`, `Literal`, `Enum`, and Pydantic models. The default `XMLAdapter` formats and parses these fields automatically. See [Signatures in depth](diving-deeper/signatures-in-depth.md) and [Adapters](diving-deeper/adapters.md).
 
+### How do I write a metric?
 
-- **How do I define my own metrics? Can metrics return a float?**
+Write a Python function `metric(example, pred, trace=None)` that returns a `bool`, `int`, or `float`. For `dspy.GEPA`, a metric can also return a score with textual feedback (a `dspy.Prediction(score=..., feedback=...)`).
 
-You can define metrics as simply Python functions that process model generations and evaluate them based on user-defined requirements. Metrics can compare existent data (e.g. gold labels) to model predictions or they can be used to assess various components of an output using validation feedback from LMs (e.g. LLMs-as-Judges). Metrics can return `bool`, `int`, and `float` types scores. Check out the official [Metrics docs](learn/evaluation/metrics.md) to learn more about defining custom metrics and advanced evaluations using AI feedback and/or DSPy programs.
+Read real program traces before finalizing your metric, account for rare severe failures alongside averages, and report final numbers on a held-out split using `dspy.Evaluate`. See [Metrics and evaluation](diving-deeper/metrics-and-evaluation.md).
 
-- **How expensive or slow is compiling??**
+### What happened to `dspy.Assert` and `dspy.Suggest`?
 
-To reflect compiling metrics, we highlight an experiment for reference, compiling a program using the [BootstrapFewShotWithRandomSearch](api/optimizers/BootstrapFewShotWithRandomSearch.md) optimizer on the `gpt-3.5-turbo-1106` model over 7 candidate programs and 10 threads. We report that compiling this program takes around 6 minutes with 3200 API calls, 2.7 million input tokens and 156,000 output tokens, reporting a total cost of $3 USD (at the current pricing of the OpenAI model).
-
-Compiling DSPy `optimizers` naturally will incur additional LM calls, but we substantiate this overhead with minimalistic executions with the goal of maximizing performance. This invites avenues to enhance performance of smaller models by compiling DSPy programs with larger models to learn enhanced behavior during compile-time and propagate such behavior to the tested smaller model during inference-time.  
-
-
-## Deployment or Reproducibility Concerns
-
-- **How do I save a checkpoint of my compiled program?**
-
-Here is an example of saving/loading a compiled module:
+`dspy.Assert`, `dspy.Suggest`, and `activate_assertions` were removed. Enforce hard rules in plain Python. For inference-time output checks and retries, use [`dspy.BestOfN`](api/modules/BestOfN.md) (run up to `N` rollouts and return the highest-scoring result) or [`dspy.Refine`](api/modules/Refine.md) (generate feedback hints between attempts).
 
 ```python
-cot_compiled = teleprompter.compile(CoT(), trainset=trainset, valset=devset)
-
-#Saving
-cot_compiled.save('compiled_cot_gsm8k.json')
-
-#Loading:
-cot = CoT()
-cot.load('compiled_cot_gsm8k.json')
-```
-
-- **How do I export for deployment?**
-
-Exporting DSPy programs is simply saving them as highlighted above!
-
-- **How do I search my own data?**
-
-Open source libraries such as [RAGatouille](https://github.com/bclavie/RAGatouille) enable you to search for your own data through advanced retrieval models like ColBERT with tools to embed and index documents. Feel free to integrate such libraries to create searchable datasets while developing your DSPy programs!
-
-- **How do I turn off the cache? How do I export the cache?**
-
-From v2.5, you can turn off the cache by setting `cache` parameter in `dspy.LM` to `False`:
-
-```python
-dspy.LM('openai/gpt-4o-mini',  cache=False)
-```
-
-Your local cache is saved to the directory in `os.environ["DSPY_CACHEDIR"]`, or to `~/.dspy_cache` if it is not set. Set it before you import `dspy`, for example to keep the cache next to your project so you can export it from there:
-```python
-import os
-os.environ["DSPY_CACHEDIR"] = os.path.join(os.getcwd(), 'cache')
-
 import dspy
+
+def one_word(args, pred) -> float:
+    return 1.0 if len(pred.answer.split()) == 1 else 0.0
+
+qa = dspy.Refine(
+    module=dspy.ChainOfThought("question -> answer"),
+    N=3,
+    reward_fn=one_word,
+    threshold=1.0,
+)
 ```
 
-The size limit of the on-disk cache is set with `DSPY_CACHE_LIMIT` (in bytes, 30 GB by default).
+See the [Output Refinement tutorial](tutorials/output_refinement/best-of-n-and-refine.md).
 
-!!! warning "Important"
-    In the AWS lambda deployment, you should disable the cache (`dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)`) or point `DSPY_CACHEDIR` to a writable location such as `/tmp`.
+## Caching, Saving, and Runtime
 
+### How do I save and load an optimized program?
 
-## Advanced Usage
+Save program state to JSON (recommended), then instantiate the same program class and load the file:
 
-- **How do I parallelize?**
-You can parallelize DSPy programs during both compilation and evaluation by specifying multiple thread settings in the respective DSPy `optimizers` or within the `dspy.Evaluate` utility function.
+```python
+compiled_program.save("compiled_program.json")
 
-- **How do freeze a module?**
+loaded = MyProgram()
+loaded.load("compiled_program.json")
+```
 
-Modules can be frozen by setting their `._compiled` attribute to be True, indicating the module has gone through optimizer compilation and should not have its parameters adjusted. This is handled internally in optimizers such as `dspy.BootstrapFewShot` where the student program is ensured to be frozen before the teacher propagates the gathered few-shot demonstrations in the bootstrapping process. 
+To save both architecture and state, pass a directory path with `save_program=True` and restore it with `dspy.load(dir_path, allow_pickle=True)`. Whole-program saving uses `cloudpickle`, so load only files you trust. See [Saving and loading](diving-deeper/saving-and-loading.md).
 
-- **How do I use DSPy assertions?**
+### How do I turn off or configure the cache?
 
-    a) **How to Add Assertions to Your Program**:
-    - **Define Constraints**: Use `dspy.Assert` and/or `dspy.Suggest` to define constraints within your DSPy program. These are based on boolean validation checks for the outcomes you want to enforce, which can simply be Python functions to validate the model outputs.
-    - **Integrating Assertions**: Keep your Assertion statements following a model generations (hint: following a module layer)
+Disable caching per LM with `cache=False`, or globally with `dspy.configure_cache`:
 
-    b) **How to Activate the Assertions**:
-    1. **Using `assert_transform_module`**:
-        - Wrap your DSPy module with assertions using the `assert_transform_module` function, along with a `backtrack_handler`. This function transforms your program to include internal assertions backtracking and retry logic, which can be customized as well:
-        `program_with_assertions = assert_transform_module(ProgramWithAssertions(), backtrack_handler)`
-    2. **Activate Assertions**:
-        - Directly call `activate_assertions` on your DSPy program with assertions: `program_with_assertions = ProgramWithAssertions().activate_assertions()`
+```python
+lm = dspy.LM("openai/gpt-5.4-nano", cache=False)
 
-    **Note**: To use Assertions properly, you must **activate** a DSPy program that includes `dspy.Assert` or `dspy.Suggest` statements from either of the methods above. 
+# Or disable both caches globally:
+dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=False)
+```
 
-## Errors
+To bypass a cached entry for one call while still caching the new response, pass a unique `rollout_id` and non-zero `temperature` in `config={"rollout_id": 1, "temperature": 1.0}`.
 
-- **How do I deal with "context too long" errors?**
+The on-disk cache defaults to `~/.dspy_cache` with a 30 GB limit. Override them with `DSPY_CACHEDIR` and `DSPY_CACHE_LIMIT` (in bytes) before importing `dspy`, or via `dspy.configure_cache(...)`. In read-only environments such as AWS Lambda, disable the disk cache or point `DSPY_CACHEDIR` to `/tmp`. See the [Cache tutorial](tutorials/cache/index.md).
 
-If you're dealing with "context too long" errors in DSPy, you're likely using DSPy optimizers to include demonstrations within your prompt, and this is exceeding your current context window. DSPy raises this as `dspy.ContextWindowExceededError`, a subclass of `dspy.LMInvalidRequestError`. Try reducing these parameters (e.g. `max_bootstrapped_demos` and `max_labeled_demos`). Additionally, you can also reduce the number of retrieved passages/docs/embeddings to ensure your prompt is fitting within your model context length.
+### How do I run DSPy programs in parallel or asynchronously?
 
-A more general fix is simply increasing the number of `max_tokens` specified to the LM request (e.g. `lm = dspy.LM('openai/gpt-4o-mini', max_tokens=...)`). For other provider failures, catch `dspy.LMError` or a concrete subclass such as `dspy.LMRateLimitError`, `dspy.LMAuthError`, or `dspy.LMServerError`. See the [Errors API reference](api/utils/Errors.md) for details.
+Pass `num_threads` to `dspy.Evaluate` and optimizers, or run batches with `dspy.Parallel(num_threads=...)`. For async applications, call `await module.acall(...)` on built-in modules, implement `aforward` on custom modules, or wrap synchronous modules with `dspy.asyncify`. See the [Async tutorial](tutorials/async/index.md).
 
-## Set Verbose Level
-DSPy utilizes the [logging library](https://docs.python.org/3/library/logging.html) to print logs. If you want to debug your DSPy code, set the logging level to DEBUG with the example code below.
+### How do I handle context-length and provider errors?
+
+Context-window overflows raise `dspy.ContextWindowExceededError`, a subclass of `dspy.LMInvalidRequestError`. Fix them by lowering `max_bootstrapped_demos`, `max_labeled_demos`, or the amount of retrieved context.
+
+For other provider failures, catch `dspy.LMError` or a concrete subclass such as `dspy.LMRateLimitError`, `dspy.LMAuthError`, or `dspy.LMServerError`. See the [Errors API reference](api/utils/Errors.md).
+
+### How do I inspect prompts or change DSPy's log level?
+
+Call `dspy.inspect_history(n=1)` to print the most recent prompts and responses sent to your LM. Control log verbosity through Python's standard `logging` module:
 
 ```python
 import logging
-logging.getLogger("dspy").setLevel(logging.DEBUG)
-```
 
-Alternatively, if you want to reduce the amount of logs, set the logging level to WARNING or ERROR.
-
-```python
-import logging
-logging.getLogger("dspy").setLevel(logging.WARNING)
+logging.getLogger("dspy").setLevel(logging.DEBUG)   # verbose logs
+logging.getLogger("dspy").setLevel(logging.WARNING) # quieter logs
 ```

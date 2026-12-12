@@ -1,21 +1,21 @@
 # Optimize AI Programs with DSPy
 
-This section focuses on DSPy's powerful optimization capabilities, demonstrating how to systematically improve your AI programs using various optimizers. These tutorials are lighter on programming concepts and instead showcase how DSPy optimizers can automatically enhance the quality and performance of your applications.
+These tutorials show how to improve DSPy programs against a metric by optimizing prompts, few-shot demonstrations, and model weights.
 
-## Mathematical and Reasoning Tasks
+## Reasoning Tasks
 
 ### [Math Reasoning](../math/index.ipynb)
-Learn how to optimize DSPy programs for mathematical reasoning tasks. This tutorial demonstrates how optimizers can dramatically improve performance on complex math problems by finding better prompting strategies and few-shot examples.
+Optimize a `dspy.ChainOfThought` program for algebra problems using `MIPROv2` with a larger teacher model.
 
-## Model Optimization
+## Model Fine-Tuning
 
 ### [Classification Finetuning](../classification_finetuning/index.ipynb)
-Discover how to use DSPy's finetuning optimizers to distill knowledge from large language models into smaller, more efficient models. Learn the complete workflow from prompt optimization to model finetuning for classification tasks.
+Distill a teacher model's reasoning and predictions into a smaller model with `BootstrapFinetune`.
 
-## Advanced Tool Integration
+## Tool Use and Agents
 
 ### [Advanced Tool Use](../tool_use/index.ipynb)
-Explore how to optimize AI programs that use external tools and APIs. This tutorial shows how DSPy optimizers can learn to use tools more effectively, improving both accuracy and efficiency in tool-calling scenarios.
+Optimize a multi-step tool-calling agent with `dspy.SIMBA` under a strict exact-match metric.
 
 ### [Finetuning Agents](../games/index.ipynb)
-Learn to optimize complex agent-based systems through finetuning. This tutorial demonstrates how to improve agent performance in interactive environments like games, where strategic thinking and adaptation are crucial.
+Fine-tune an agent's weights across multi-step interactive game trajectories.

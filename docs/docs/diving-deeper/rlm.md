@@ -12,13 +12,13 @@ A normal `Predict` call puts the whole context into the prompt, so every token c
 
 ### 2. RLM drops into any signature as an inference-time strategy
 
-`dspy.RLM` takes the same signature you’d hand `Predict` or `ChainOfThought`. The input fields become REPL variables and the output fields define what the model must submit and how each value is typed. Nothing about your task definition changes when you swap the module. You can try `dspy.RLM` on an existing program by editing one line and revert just as cheaply, which is what makes it an inference-time strategy rather than a rewrite.
+`dspy.RLM` takes the same signature you'd hand `Predict` or `ChainOfThought`. The input fields become REPL variables and the output fields define what the model must submit and how each value is typed. Nothing about your task definition changes when you swap the module (see [Principles of AI programming](../why-dspy/principles.md)). You can try `dspy.RLM` on an existing program by editing one line and revert just as cheaply.
 
 ### 3. The LLM drives an iterative REPL loop
 
-`dspy.RLM` is not a single call. `forward()` runs up to `max_iters` turns. On each turn the internal `generate_action` predictor sees the variable metadata and the prior REPL history, then emits one Python code block. It uses native reasoning on supported LMs, or requests a short `plan` before the code otherwise. That plan is returned under the existing `reasoning` key. The code runs, its output joins the `REPLHistory`, and the next turn begins. State persists across turns because the whole run shares one interpreter session. This is why the instructions push the model to explore first and take small steps: each turn is meant to build on what the last one printed.
+`dspy.RLM` is not a single call. `forward()` runs up to `max_iters` turns. On each turn the internal `generate_action` predictor sees the variable metadata and the ordered `dspy.History` of prior turns, then emits one Python code block. It uses native reasoning on supported LMs, or requests a short `plan` before the code otherwise. That plan is returned under the existing `reasoning` key. The code runs, its output joins the `dspy.History`, and the next turn begins. State persists across turns because the whole run shares one interpreter session.
 
-Reasoning uses the same defaults as `ChainOfThought` and respects the LM's `reasoning_effort`. No separate reasoning-cache configuration is needed. REPL history carries text, code, and execution results; it does not replay provider-native reasoning state across iterations.
+Reasoning uses the same defaults as `ChainOfThought` and respects the LM's `reasoning_effort`. No separate reasoning-cache configuration is needed. Conversation history carries text, code, and execution results; it does not replay provider-native reasoning state across iterations, and passing `history=` into a subsequent call replays conversation evidence without restoring live Python variables.
 
 ### 4. Built-in `llm_query` tools give the loop its recursion
 
@@ -52,11 +52,11 @@ The action and extract steps are ordinary `dspy.Predict` instances; `dspy.RLM` e
 
 ### Defining and running an RLM
 
-**`dspy.RLM(signature, max_iters=20, max_llm_calls=50, max_output_chars=10_000, verbose=False, tools=None, sub_lm=None, interpreter_factory=PythonInterpreter)`**
-The constructor parses the signature and builds the two internal predictors, formatting your task instructions, input names, and output-field types into the action prompt and creating a separate extract signature for the fallback. The budgets and the sandbox configuration are all fixed here, so one instance carries one configuration.
+**`dspy.RLM(signature, max_iters=20, max_llm_calls=50, max_output_chars=10_000, verbose=False, tools=None, sub_lm=None, interpreter_factory=PythonInterpreter, *, history_processor=None)`**
+The constructor parses the signature and builds the two internal predictors, formatting your task instructions, input names, and output-field types into the action prompt and creating a separate extract signature for the fallback. The budgets, sandbox configuration, and optional `history_processor` (called on a copy of `dspy.History` before each iteration) are set here. RLM reserves `history`, `repl_entry`, `variables_info`, and `iteration` as input/output field names, plus `interpreter_factory` and `history_processor` as call-time runtime options.
 
-**`__call__(**inputs, interpreter_factory=...)` / `acall(**inputs, interpreter_factory=...)`**
-The public call validates the inputs against the signature, builds the variable list, opens the interpreter, and runs the loop. Each turn asks the action predictor for code, runs it, and appends the result to history until the model submits or the loop reaches `max_iters`. `acall()` is the async twin and uses `acall` on the predictors. Both return a `Prediction`. An optional zero-argument factory passed via `interpreter_factory=` overrides the constructor and configured factories for this invocation. RLM creates one interpreter and shuts it down on success or failure.
+**`__call__(**inputs, interpreter_factory=..., history_processor=...)` / `acall(**inputs, interpreter_factory=..., history_processor=...)`**
+The public call validates the inputs against the signature, builds the variable list, opens the interpreter, and runs the loop. Pass `history=` from a previous result (alongside required inputs) to continue a conversation; input `history` is not mutated, and live Python variables are not restored. An optional zero-argument `interpreter_factory=` overrides the constructor and configured factories for this invocation, and `history_processor=` overrides the constructor's processor. `acall()` is the async twin. RLM creates one interpreter per call and shuts it down on success or failure.
 
 ### Programming the loop with built-in tools
 
@@ -98,14 +98,14 @@ The base class for inputs that need custom loading. Implement `sandbox_setup`, `
 
 ### Inspecting the trajectory
 
-**`Prediction` fields: your output fields, `trajectory`, `final_reasoning`**
-`forward()` returns a `Prediction` carrying the signature’s output fields plus two debugging fields. `trajectory` is a list of `{reasoning, code, output}` dicts, one per turn. `reasoning` and `final_reasoning` remain strings: they contain the returned native summary or fallback plan, or an empty string when no summary is available. Read `trajectory` to see what code ran and what it returned; a reasoning explanation is not guaranteed.
+**`Prediction` fields: your output fields, `history`, `trajectory`, `final_reasoning`**
+`forward()` returns a `Prediction` carrying the signature's output fields plus three debugging and continuation fields. `history` is a new `dspy.History` containing any input history plus one event per REPL iteration; pass it back as `history=` to continue the conversation (note that display truncation does not redact stored history). `trajectory` is a list of `{reasoning, code, output}` dicts for this call. `reasoning` and `final_reasoning` remain strings containing the returned native summary or fallback plan, or an empty string when no summary is available.
 
 **`RLM.tools`**
 A property returning the user-provided tools as a name-to-`Tool` dict, excluding the built-in `llm_query` and `llm_query_batched`. Use it to confirm what the model can call.
 
 ## Cross-links
 
-- [Built-in module variants](built-in-module-variants.md) — where RLM sits among the other non-`Predict` modules.
-- [Tools and MCP](tools.md) — the tool-wrapping machinery RLM reuses.
-- [`dspy.RLM` API reference](../api/modules/RLM.md) — full parameter table, built-in tool list, and worked examples.
+- [Built-in module variants](built-in-module-variants.md): where RLM sits among the other non-`Predict` modules.
+- [Tools and MCP](tools.md): the tool-wrapping machinery RLM reuses.
+- [`dspy.RLM` API reference](../api/modules/RLM.md): full parameter table, built-in tool list, and worked examples.

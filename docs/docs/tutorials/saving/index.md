@@ -9,7 +9,7 @@ This guide demonstrates how to save and load your DSPy program. At a high level,
 
 State represents the DSPy program's internal state, including the signature, demos (few-shot examples), and other information like
 the `lm` to use for each `dspy.Predict` in the program. It also includes configurable attributes of other DSPy modules like
-`k` for `dspy.retrievers.Retriever`. To save the state of a program, use the `save` method and set `save_program=False`. You can
+`k` for `dspy.Retrieve`. To save the state of a program, use the `save` method and set `save_program=False`. You can
 choose to save the state to a JSON file or a pickle file. We recommend saving the state to a JSON file because it is safer and readable.
 But sometimes your program contains non-serializable objects like `dspy.Image` or `datetime.datetime`, in which case you should save
 the state to a pickle file.
@@ -20,7 +20,7 @@ Let's say we have compiled a program with some data, and we want to save the pro
 import dspy
 from dspy.datasets.gsm8k import GSM8K, gsm8k_metric
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 gsm8k = GSM8K()
 gsm8k_trainset = gsm8k.train[:10]
@@ -51,11 +51,11 @@ To load your saved state, you need to **recreate the same program**, then load t
 loaded_dspy_program = dspy.ChainOfThought("question -> answer") # Recreate the same program.
 loaded_dspy_program.load("./dspy_program/program.json")
 
-assert len(compiled_dspy_program.demos) == len(loaded_dspy_program.demos)
-for original_demo, loaded_demo in zip(compiled_dspy_program.demos, loaded_dspy_program.demos):
+assert len(compiled_dspy_program.predict.demos) == len(loaded_dspy_program.predict.demos)
+for original_demo, loaded_demo in zip(compiled_dspy_program.predict.demos, loaded_dspy_program.predict.demos):
     # Loaded demo is a dict, while the original demo is a dspy.Example.
     assert original_demo.toDict() == loaded_demo
-assert str(compiled_dspy_program.signature) == str(loaded_dspy_program.signature)
+assert str(compiled_dspy_program.predict.signature) == str(loaded_dspy_program.predict.signature)
 ```
 
 Or load the state from a pickle file:
@@ -67,11 +67,11 @@ Or load the state from a pickle file:
 loaded_dspy_program = dspy.ChainOfThought("question -> answer") # Recreate the same program.
 loaded_dspy_program.load("./dspy_program/program.pkl", allow_pickle=True)
 
-assert len(compiled_dspy_program.demos) == len(loaded_dspy_program.demos)
-for original_demo, loaded_demo in zip(compiled_dspy_program.demos, loaded_dspy_program.demos):
+assert len(compiled_dspy_program.predict.demos) == len(loaded_dspy_program.predict.demos)
+for original_demo, loaded_demo in zip(compiled_dspy_program.predict.demos, loaded_dspy_program.predict.demos):
     # Loaded demo is a dict, while the original demo is a dspy.Example.
     assert original_demo.toDict() == loaded_demo
-assert str(compiled_dspy_program.signature) == str(loaded_dspy_program.signature)
+assert str(compiled_dspy_program.predict.signature) == str(loaded_dspy_program.predict.signature)
 ```
 
 ## Whole Program Saving
@@ -95,11 +95,10 @@ To load the saved program, directly use `dspy.load` method:
 ```python
 loaded_dspy_program = dspy.load("./dspy_program/")
 
-assert len(compiled_dspy_program.demos) == len(loaded_dspy_program.demos)
-for original_demo, loaded_demo in zip(compiled_dspy_program.demos, loaded_dspy_program.demos):
-    # Loaded demo is a dict, while the original demo is a dspy.Example.
-    assert original_demo.toDict() == loaded_demo
-assert str(compiled_dspy_program.signature) == str(loaded_dspy_program.signature)
+assert len(compiled_dspy_program.predict.demos) == len(loaded_dspy_program.predict.demos)
+for original_demo, loaded_demo in zip(compiled_dspy_program.predict.demos, loaded_dspy_program.predict.demos):
+    assert original_demo == loaded_demo
+assert str(compiled_dspy_program.predict.signature) == str(loaded_dspy_program.predict.signature)
 ```
 
 With whole program saving, you don't need to recreate the program, but can directly load the architecture along with the state.
@@ -140,10 +139,4 @@ registered for serialization.
 
 ## Backward Compatibility
 
-As of `dspy<3.0.0`, we don't guarantee the backward compatibility of the saved program. For example, if you save the program with `dspy==2.5.35`,
-at loading time please make sure to use the same version of DSPy to load the program, otherwise the program may not work as expected. Chances
-are that loading a saved file in a different version of DSPy will not raise an error, but the performance could be different from when
-the program was saved.
-
-Starting from `dspy>=3.0.0`, we will guarantee the backward compatibility of the saved program in major releases, i.e., programs saved in `dspy==3.0.0`
-should be loadable in `dspy==3.7.10`.
+Load saved programs with the same DSPy version that saved them whenever possible, especially for whole-program `.pkl` saves. State-only `.json` files are more portable across releases, though breaking changes to built-in modules or adapters (such as the DSPy 3.5 changes to `ReAct`, `RLM`, and the default `XMLAdapter`) can still require re-evaluating or recompiling saved programs. See [Upgrading to 3.5](../../community/upgrading-to-3-5.md) when migrating older checkpoints.

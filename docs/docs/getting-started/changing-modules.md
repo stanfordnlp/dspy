@@ -1,8 +1,6 @@
 # Change inference strategies by changing the module
 
-In our previous examples, we used the `Predict` module to execute our signature.
-
-Other modules define different strategies for executing a task, and trying them out is very simple:
+In the previous examples, `Predict` ran our signature in a single LM call. Modules are inference strategies over an unchanged signature, so swapping strategies takes one line (see [Principles of AI programming](../why-dspy/principles.md)):
 
 ```py
 reasoning_haiku_bot = dspy.ChainOfThought(HaikuBot)
@@ -18,17 +16,23 @@ Leaves whisper, gulls glide at night
 Moon pierces deep mist
 ```
 
-Instead of `Predict` we used `ChainOfThought`, a module that prompts the LM to reason before delivering a final answer. Our signature, the class-based `HaikuBot`, is the same. The function call, identical.
+The signature `HaikuBot` and the call site stay identical. Only the module changed.
 
-But behind the scenes, DSPy modified our signature to prompt the model to reason before producing its final poem. The newly added signature output field, `reasoning`, is now populated by the model’s rationale.
+Behind the scenes, `ChainOfThought` prepends a `reasoning` output field of type `dspy.Reasoning`. On models with native reasoning, DSPy uses that native reasoning and returns a `dspy.Reasoning` object (or `None` if the provider does not return a reasoning summary). On models without native reasoning, it falls back to requesting a short plan before answering.
 
-We can view this by printing `result.reasoning`:
+Print `result.reasoning` to inspect it when available:
 
+```py
+print(result.reasoning)
 ```
-Bodega Bay in autumn evokes a cool, misty atmosphere, and the mysterious mood invites subtle, haunting imagery. I chose fog, waves, and gulls to ground the poem in the specific coastal setting, while autumnal leaves signal the season. The haiku’s 5‑7‑5 syllable structure preserves the traditional form, allowing each image to resonate briefly. The first line establishes the misty shoreline, the second line introduces quiet, nocturnal movement, and the third line offers a luminous, almost spectral image of the moon cutting through the fog—capturing mystery and the fleeting quality of autumn evenings.
+
+If you always want an explicit text reasoning field rather than native reasoning, pass `rationale_field_type=str`:
+
+```py
+reasoning_haiku_bot = dspy.ChainOfThought(HaikuBot, rationale_field_type=str)
 ```
 
-`ChainOfThought` is simple, but nicely demonstrates the flexibility of DSPy’s module layer. [Other modules](../diving-deeper/built-in-module-variants.md) implement other strategies, including model ensembles, coding sandboxes, and *tool-calling*, which the next section explores.
+`ChainOfThought` is one inference strategy. [Other built-in modules](../diving-deeper/built-in-module-variants.md) implement sampling and aggregation, code sandboxes, and tool-calling loops, which the next section explores.
 
 ---
 

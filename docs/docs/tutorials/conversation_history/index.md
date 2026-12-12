@@ -12,7 +12,7 @@ import os
 
 os.environ["OPENAI_API_KEY"] = "{your_openai_api_key}"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 class QA(dspy.Signature):
     question: str = dspy.InputField()
@@ -62,50 +62,54 @@ Your input fields are:
 2. `history` (History):
 Your output fields are:
 1. `answer` (str):
-All interactions will be structured in the following way, with the appropriate values filled in.
-
-[[ ## question ## ]]
-{question}
-
-[[ ## history ## ]]
-{history}
-
-[[ ## answer ## ]]
+Output format (replace placeholders):
+<answer>
 {answer}
-
-[[ ## completed ## ]]
+</answer>
 In adhering to this structure, your objective is: 
         Given the fields `question`, `history`, produce the fields `answer`.
 
 
 User message:
 
-[[ ## question ## ]]
+<question>
 do you know the competition between pytorch and tensorflow?
+</question>
+
+Output format (replace placeholders):
+<answer>
+{answer}
+</answer>
+
+Use this format for text outputs. Put field tags on separate lines. Write string values literally, without XML or JSON escaping.
 
 
 Assistant message:
 
-[[ ## answer ## ]]
+<answer>
 Yes, there is a notable competition between PyTorch and TensorFlow, which are two of the most popular deep learning frameworks. PyTorch, developed by Facebook, is known for its dynamic computation graph, which allows for more flexibility and ease of use, especially in research settings. TensorFlow, developed by Google, initially used a static computation graph but has since introduced eager execution to improve usability. TensorFlow is often favored in production environments due to its scalability and deployment capabilities. Both frameworks have strong communities and extensive libraries, and the choice between them often depends on specific project requirements and personal preference.
-
-[[ ## completed ## ]]
+</answer>
 
 
 User message:
 
-[[ ## question ## ]]
+<question>
 which one won the battle? just tell me the result, don't include any reasoning, thanks!
+</question>
 
-Respond with the corresponding output fields, starting with the field `[[ ## answer ## ]]`, and then ending with the marker for `[[ ## completed ## ]]`.
+Output format (replace placeholders):
+<answer>
+{answer}
+</answer>
+
+Use this format for text outputs. Put field tags on separate lines. Write string values literally, without XML or JSON escaping.
 
 
 Response:
 
-[[ ## answer ## ]]
+<answer>
 There is no definitive winner; both PyTorch and TensorFlow are widely used and have their own strengths.
-
-[[ ## completed ## ]]
+</answer>
 ```
 
 Notice how each user input and assistant response is appended to the history, allowing the model to maintain context across turns.
@@ -121,7 +125,7 @@ For example:
 ```python
 import dspy
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 
 class QA(dspy.Signature):
@@ -150,7 +154,7 @@ dspy.inspect_history()
 The resulting history will look like this:
 
 ```
-[2025-07-11T16:53:10.994111]
+[2026-12-11T14:05:12.516670]
 
 System message:
 
@@ -159,60 +163,59 @@ Your input fields are:
 2. `history` (History):
 Your output fields are:
 1. `answer` (str):
-All interactions will be structured in the following way, with the appropriate values filled in.
-
-[[ ## question ## ]]
-{question}
-
-[[ ## history ## ]]
-{history}
-
-[[ ## answer ## ]]
+Output format (replace placeholders):
+<answer>
 {answer}
-
-[[ ## completed ## ]]
+</answer>
 In adhering to this structure, your objective is: 
         Given the fields `question`, `history`, produce the fields `answer`.
 
 
 User message:
 
-[[ ## question ## ]]
+<question>
 What is the capital of France?
+</question>
 
-[[ ## history ## ]]
+<history>
 {"messages": [{"question": "What is the capital of Germany?", "answer": "The capital of Germany is Berlin."}]}
+</history>
 
 
 Assistant message:
 
-[[ ## answer ## ]]
+<answer>
 The capital of France is Paris.
-
-[[ ## completed ## ]]
+</answer>
 
 
 User message:
 
-[[ ## question ## ]]
+<question>
 What is the capital of America?
+</question>
 
-Respond with the corresponding output fields, starting with the field `[[ ## answer ## ]]`, and then ending with the marker for `[[ ## completed ## ]]`.
+Output format (replace placeholders):
+<answer>
+{answer}
+</answer>
+
+Use this format for text outputs. Put field tags on separate lines. Write string values literally, without XML or JSON escaping.
 
 
 Response:
 
-[[ ## answer ## ]]
+<answer>
 The capital of the United States of America is Washington, D.C.
-
-[[ ## completed ## ]]
+</answer>
 ```
 
 As you can see, the few-shot example does not expand the conversation history into multiple turns. Instead, it represents the history as JSON data within its section:
 
 ```
-[[ ## history ## ]]
+<history>
 {"messages": [{"question": "What is the capital of Germany?", "answer": "The capital of Germany is Berlin."}]}
+</history>
 ```
 
 This approach ensures compatibility with standard prompt formats while still providing the model with relevant conversational context.

@@ -1,47 +1,48 @@
 <p align="center">
   <img align="center" src="docs/docs/static/img/dspy_logo.png" width="460px" />
 </p>
-<p align="left">
 
-
-## DSPy: _Programming_—not prompting—Foundation Models
-
-**Documentation:** [DSPy Docs](https://dspy.ai/)
+## DSPy: Programming, not prompting, language models
 
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/dspy?period=monthly)](https://pepy.tech/projects/dspy)
 
-
 ----
 
-DSPy is the framework for _programming—rather than prompting—language models_. It allows you to iterate fast on **building modular AI systems** and offers algorithms for **optimizing their prompts and weights**, whether you're building simple classifiers, sophisticated RAG pipelines, or Agent loops.
-
-DSPy stands for Declarative Self-improving Python. Instead of brittle prompts, you write compositional _Python code_ and use DSPy to **teach your LM to deliver high-quality outputs**. Learn more via our [official documentation site](https://dspy.ai/) or meet the community, seek help, or start contributing via this GitHub repo and our [Discord server](https://discord.gg/XCGy2WDCQB).
-
-
-## Documentation: [dspy.ai](https://dspy.ai)
-
-
-**Please go to the [DSPy Docs at dspy.ai](https://dspy.ai)**
-
+DSPy is a framework for programming language models rather than hand-tuning prompt strings. Language models let ordinary software request operations by meaning, but models are grown from data and shift every few months. DSPy separates what your system should do (Python control flow, typed `dspy.Signature` contracts, and evaluation data) from how today's model executes it (modules, adapters, and optimizers that compile prompts, demonstrations, code, or weights against your metric).
 
 ## Installation
-
 
 ```bash
 pip install dspy
 ```
 
-To install the very latest from `main`:
+## Minimal example
 
-```bash
-pip install git+https://github.com/stanfordnlp/dspy.git
+```python
+import dspy
+
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-mini"))
+
+class ClassifyTicket(dspy.Signature):
+    """Classify a support message by topic and urgency."""
+    message: str = dspy.InputField()
+    topic: str = dspy.OutputField()
+    urgent: bool = dspy.OutputField()
+
+classify = dspy.ChainOfThought(ClassifyTicket)
+result = classify(message="My card was charged twice for order #4821.")
+print(result.topic, result.urgent)
 ```
 
-The current LM integration uses bundled native lm15 engines, without a LiteLLM
-runtime dependency or fallback. See the [LM migration guide](docs/docs/community/normalized-lm-api-migration.md)
-for breaking changes to provider options, custom LMs, text completions, and embeddings.
+## Documentation
 
+- [DSPy Docs](https://dspy.ai/)
+- [What DSPy is for](https://dspy.ai/current/why-dspy/)
+- [Principles of AI programming](https://dspy.ai/current/why-dspy/principles/)
+- [Guide for coding agents](https://dspy.ai/current/why-dspy/for-agents/)
+- [Getting Started tutorial](https://dspy.ai/current/getting-started/program-dont-prompt/)
 
+Join the community on [Discord](https://discord.gg/XCGy2WDCQB).
 
 ## 📜 Citation & Reading More
 
@@ -79,12 +80,3 @@ If you use DSPy or DSP in a research paper, please cite our work as follows:
   year={2022}
 }
 ```
-
-<!-- You can also read more about the evolution of the framework from Demonstrate-Search-Predict to DSPy:
-
-* [**DSPy Assertions: Computational Constraints for Self-Refining Language Model Pipelines**](https://arxiv.org/abs/2312.13382)   (Academic Paper, Dec 2023) 
-* [**DSPy: Compiling Declarative Language Model Calls into Self-Improving Pipelines**](https://arxiv.org/abs/2310.03714) (Academic Paper, Oct 2023) 
-* [**Releasing DSPy, the latest iteration of the framework**](https://twitter.com/lateinteraction/status/1694748401374490946) (Twitter Thread, Aug 2023)
-* [**Releasing the DSP Compiler (v0.1)**](https://twitter.com/lateinteraction/status/1625231662849073160)  (Twitter Thread, Feb 2023)
-* [**Introducing DSP**](https://twitter.com/lateinteraction/status/1617953413576425472)  (Twitter Thread, Jan 2023)
-* [**Demonstrate-Search-Predict: Composing retrieval and language models for knowledge-intensive NLP**](https://arxiv.org/abs/2212.14024.pdf) (Academic Paper, Dec 2022) -->

@@ -81,7 +81,7 @@ class TriageTicket(dspy.Signature):
 You don't need a TypeSafe API key to use decision types. Any DSPy-supported LM works:
 
 ```python
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 triage = dspy.Predict(TriageTicket)
 result = triage(ticket="I can't log in to my account. The password reset page crashes.")
@@ -294,7 +294,7 @@ class Triage(dspy.Signature):
     category: Category = dspy.OutputField(desc="Issue type.")
 
 # 3. Configure and run
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 triage = dspy.Predict(Triage)
 
 # 4. Calibrate

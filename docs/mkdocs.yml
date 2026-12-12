@@ -11,6 +11,10 @@ site_dir: "site/"
 
 nav:
     - Overview: index.md
+    - Why DSPy:
+        - What DSPy is for: why-dspy/index.md
+        - Principles of AI programming: why-dspy/principles.md
+        - Guide for coding agents: why-dspy/for-agents.md
     - Getting Started:
         - Program, don't prompt: getting-started/program-dont-prompt.md
         - Setting up DSPy: getting-started/installation.md
@@ -307,6 +311,14 @@ plugins:
             "learn/evaluation/metrics.md": "getting-started/metrics.md"
             "learn/optimization/overview.md": "getting-started/gepa-optimization.md"
             "learn/optimization/optimizers.md": "getting-started/gepa-optimization.md"
+            "learn/programming/7-assertions.md": "api/modules/Refine.md"
+
+            # Pages removed in the concept-led docs reorganization
+            "deep-dive/data-handling/examples.md": "api/primitives/Example.md"
+            "deep-dive/data-handling/built-in-datasets.md": "diving-deeper/metrics-and-evaluation.md"
+            "deep-dive/data-handling/loading-custom-data.md": "diving-deeper/metrics-and-evaluation.md"
+            "production/index.md": "tutorials/deployment/index.md"
+            "roadmap.md": "why-dspy/index.md"
 
             # Redirect old numbered Getting Started URLs to the new kebab-case paths
             "getting_started/01_program_dont_prompt.md": "getting-started/program-dont-prompt.md"

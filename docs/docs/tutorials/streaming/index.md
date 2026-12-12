@@ -22,7 +22,7 @@ import dspy
 
 os.environ["OPENAI_API_KEY"] = "your_api_key"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 predict = dspy.Predict("question->answer")
 
@@ -130,7 +130,7 @@ import asyncio
 
 import dspy
 
-lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+lm = dspy.LM("openai/gpt-5.4-nano", cache=False)
 dspy.configure(lm=lm)
 
 
@@ -143,7 +143,7 @@ class MyModule(dspy.Module):
 
     def forward(self, question: str, **kwargs):
         answer = self.predict1(question=question)
-        simplified_answer = self.predict2(answer=answer)
+        simplified_answer = self.predict2(answer=answer.answer)
         return simplified_answer
 
 
@@ -189,51 +189,42 @@ Final output:  Prediction(
 )
 ```
 
-### Streaming the Same Field Multiple Times (as in dspy.ReAct)
+### Streaming the Same Field Multiple Times
 
-By default, a `StreamListener` automatically closes itself after completing a single streaming session.
-This design helps prevent performance issues, since every token is broadcast to all configured stream listeners,
-and having too many active listeners can introduce significant overhead.
+By default, a `StreamListener` closes itself after completing a single streaming session.
+This design helps prevent overhead, since every token is broadcast to all active stream listeners.
 
-However, in scenarios where a DSPy module is used repeatedly in a loop—such as with `dspy.ReAct` — you may want to stream
-the same field from each prediction, every time it is used. To enable this behavior, set allow_reuse=True when creating
-your `StreamListener`. See the example below:
+When a DSPy module calls the same predictor in a loop, set `allow_reuse=True` on the `StreamListener`
+so it continues streaming that field on every iteration:
 
 ```python
 import asyncio
 
 import dspy
 
-lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+lm = dspy.LM("openai/gpt-5.4-nano", cache=False)
 dspy.configure(lm=lm)
 
 
-def fetch_user_info(user_name: str):
-    """Get user information like name, birthday, etc."""
-    return {
-        "name": user_name,
-        "birthday": "2009-05-16",
-    }
+class MultiStepQA(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.answer = dspy.Predict("question -> answer")
+
+    def forward(self, questions: list[str]):
+        answers = [self.answer(question=q).answer for q in questions]
+        return dspy.Prediction(answers=answers)
 
 
-def get_sports_news(year: int):
-    """Get sports news for a given year."""
-    if year == 2009:
-        return "Usane Bolt broke the world record in the 100m race."
-    return None
-
-
-react = dspy.ReAct("question->answer", tools=[fetch_user_info, get_sports_news])
-
+program = MultiStepQA()
 stream_listeners = [
-    # dspy.ReAct has a built-in output field called "next_thought".
-    dspy.streaming.StreamListener(signature_field_name="next_thought", allow_reuse=True),
+    dspy.streaming.StreamListener(signature_field_name="answer", allow_reuse=True),
 ]
-stream_react = dspy.streamify(react, stream_listeners=stream_listeners)
+stream_program = dspy.streamify(program, stream_listeners=stream_listeners)
 
 
 async def read_output_stream():
-    output = stream_react(question="What sports news happened in the year Adam was born?")
+    output = stream_program(questions=["What is 2+2?", "What is 3+3?"])
     return_value = None
     async for chunk in output:
         if isinstance(chunk, dspy.streaming.StreamResponse):
@@ -246,9 +237,7 @@ async def read_output_stream():
 print(asyncio.run(read_output_stream()))
 ```
 
-In this example, by setting `allow_reuse=True` in the StreamListener, you ensure that streaming for "next_thought" is
-available for every iteration, not just the first. When you run this code, you will see the streaming tokens for `next_thought`
-output each time the field is produced.
+With `allow_reuse=True`, the listener streams tokens for `answer` on each iteration of the loop instead of stopping after the first call.
 
 #### Handling Duplicate Field Names
 
@@ -259,7 +248,7 @@ import asyncio
 
 import dspy
 
-lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+lm = dspy.LM("openai/gpt-5.4-nano", cache=False)
 dspy.configure(lm=lm)
 
 
@@ -272,7 +261,7 @@ class MyModule(dspy.Module):
 
     def forward(self, question: str, **kwargs):
         answer = self.predict1(question=question)
-        simplified_answer = self.predict2(answer=answer)
+        simplified_answer = self.predict2(question=question, answer=answer.answer)
         return simplified_answer
 
 
@@ -371,7 +360,7 @@ import asyncio
 
 import dspy
 
-lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+lm = dspy.LM("openai/gpt-5.4-nano", cache=False)
 dspy.configure(lm=lm)
 
 
@@ -380,7 +369,8 @@ class MyModule(dspy.Module):
         super().__init__()
 
         self.tool = dspy.Tool(lambda x: 2 * x, name="double_the_number")
-        self.predict = dspy.ChainOfThought("num1, num2->sum")
+        # Pass rationale_field_type=str to stream explicit text reasoning on non-reasoning models.
+        self.predict = dspy.ChainOfThought("num1, num2->sum", rationale_field_type=str)
 
     def forward(self, num, **kwargs):
         num2 = self.tool(x=num)
@@ -397,7 +387,6 @@ class MyStatusMessageProvider(dspy.streaming.StatusMessageProvider):
 
 predict = MyModule()
 stream_listeners = [
-    # dspy.ChainOfThought has a built-in output field called "reasoning".
     dspy.streaming.StreamListener(signature_field_name="reasoning"),
 ]
 stream_predict = dspy.streamify(
@@ -428,8 +417,8 @@ print("Final output: ", program_output)
 Sample output:
 
 ```
-StatusMessage(message='Calling tool double_the_number...')
-StatusMessage(message='Tool calling finished! Querying the LLM with tool calling results...')
+StatusMessage(message="Calling Tool double_the_number with inputs {'kwargs': {'x': 3}}...")
+StatusMessage(message='Tool finished with output: 6!')
 StreamResponse(predict_name='predict.predict', signature_field_name='reasoning', chunk='To')
 StreamResponse(predict_name='predict.predict', signature_field_name='reasoning', chunk=' find')
 StreamResponse(predict_name='predict.predict', signature_field_name='reasoning', chunk=' the')
@@ -470,7 +459,7 @@ import dspy
 
 os.environ["OPENAI_API_KEY"] = "your_api_key"
 
-dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+dspy.configure(lm=dspy.LM("openai/gpt-5.4-nano"))
 
 predict = dspy.Predict("question->answer")
 

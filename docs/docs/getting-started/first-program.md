@@ -17,23 +17,23 @@ The simplest way to define a DSPy Signature is with a string of the form `"input
 
 Because we are programming with language models, the names of our variables matter. They both define the interface for our program and give the model a hint at our intent. If we change `haiku` to `limerick`, the model would note our cue and produce a limerick instead. Additionally, our program’s output would be accessible as `result.limerick`, rather than `result.haiku`.
 
-To turn our Signature into a callable function, we use `dspy.Predict`. Predict is a kind of [DSPy `Module`](../diving-deeper/modules.md). If Signatures specify *what* we want, Modules define *how* we aim to achieve it. They implement a call-time strategy, manage the control flow, tools, and more. 
+To turn our Signature into a callable function, we use `dspy.Predict`. `Predict` is a [DSPy `Module`](../diving-deeper/modules.md). A Signature states *what* we want; a Module picks *how* to run it, supplying an inference strategy over that unchanged signature (see [Principles of AI programming](../why-dspy/principles.md)).
 
-`Predict` is the foundational Module. Let’s look at what happens when we call `dspy.Predict(haiku_signature)`:
+`Predict` is the foundational Module. Calling `dspy.Predict(haiku_signature)` does three things:
 
-1. The string, `"subject -> haiku"` is parsed into a Signature class, with input and output fields defaulting to type `str`.  
-2. A default instruction string is generated for the `Signature` instance, in this case: “Given the fields `subject`, produce the fields `haiku`.”  
-3. A `Predict` module is instantiated with this `Signature`.
+1. Parses `"subject -> haiku"` into a Signature class with input and output fields defaulting to `str`.
+2. Generates a default instruction string for the `Signature`: "Given the fields `subject`, produce the fields `haiku`."
+3. Instantiates a `Predict` module with that `Signature`.
 
-`haiku_generator` is now callable. Calling `haiku_generator(subject="computer science")` kicks off the following process:
+`haiku_generator` is now callable. Calling `haiku_generator(subject="computer science")` runs the following steps:
 
-1. The DSPy settings are checked to ensure an `LM` is configured.  
-2. An [`Adapter`](../diving-deeper/adapters.md) renders the `Signature` and its inputs into messages the `LM` can consume. The default is `XMLAdapter`.  
-3. The `XMLAdapter` builds the prompt, which includes the `Signature` instructions, the field schema describing the inputs and outputs, formatting instructions, and the provided input (in this case, “computer science”).   
-4. The messages are sent to the `LM`. Caching is enabled by default so identical calls return cached responses.  
-5. A response is returned, which the `XMLAdapter` parses to extract the output fields.  
-6. The `Predict` module returns a `Prediction` object with accessible output fields. Calling `result.haiku` returns the generated haiku.  
-7. The call is recorded in `LM` history, which can be inspected later with `dspy.inspect_history()`.
+1. Checks DSPy settings to confirm an `LM` is configured.
+2. Uses an [`Adapter`](../diving-deeper/adapters.md) (`XMLAdapter` by default) to render the `Signature` and inputs into messages for the `LM`.
+3. Builds the prompt from the `Signature` instructions, field schema, formatting instructions, and provided input ("computer science").
+4. Sends the messages to the `LM`. Caching is enabled by default, so identical calls return cached responses.
+5. Parses the response with `XMLAdapter` to extract the output fields.
+6. Returns a `Prediction` object whose fields are attributes (`result.haiku`).
+7. Records the call in `LM` history, which you can inspect with `dspy.inspect_history()`.
 
 Running `print(result.haiku)` produces:
 
@@ -43,9 +43,7 @@ Logic threads through hidden paths
 Bugs bloom, then resolve
 ```
 
-In just four lines we built an AI-powered program that reads like software and acts like a function.
-
-DSPy manages all the prompting and templating. Call `dspy.inspect_history(n=1)` to take a look at the formatted prompt our program produced and the string the `lm` returned.
+Adapters handle formatting and parsing so your signature stays free of prompt templates and output-format instructions. Call `dspy.inspect_history(n=1)` to see the formatted prompt and response.
 
 First, DSPy generated the system instructions:
 
