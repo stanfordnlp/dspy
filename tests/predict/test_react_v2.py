@@ -360,3 +360,66 @@ async def test_react_v2_compatibility_name_warns_and_saved_state_loads_into_reac
         assert result.answer == 42
         assert result.termination_reason == "forced_submit"
         assert result.history.messages[0]["question"] == "6 times 7?"
+
+
+def test_react_v2_resolves_default_factory_before_first_turn():
+    def rnd() -> int:
+        return 4
+
+    class Add(dspy.Signature):
+        """Return y=x+1"""
+        x: int = dspy.InputField(default_factory=rnd)
+        y: int = dspy.OutputField()
+
+    lm = dspy.utils.DummyLM(
+        [
+            {
+                "next_thought": "I can answer now.",
+                "tool_calls": dspy.ToolCalls.from_dict_list([{"name": "submit", "args": {"y": 5}}]),
+            },
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+            pred = dspy.ReActV2(signature=Add, tools=[])()
+
+    assert pred.history.messages[0]["x"] == 4
+    first_call_messages = lm.history[0]["messages"]
+    rendered = "\n".join(str(message.get("content")) for message in first_call_messages)
+    assert "[[ ## x ## ]]\n4" in rendered
+
+
+def test_react_v2_does_not_reinsert_static_default_on_later_turns():
+    def lookup(query: str) -> str:
+        return f"found {query}"
+
+    class Add(dspy.Signature):
+        """Return y=x+1"""
+        x: int = dspy.InputField(default=4)
+        y: int = dspy.OutputField()
+
+    lm = dspy.utils.DummyLM(
+        [
+            {
+                "next_thought": "I should look this up.",
+                "tool_calls": dspy.ToolCalls.from_dict_list([{"name": "lookup", "args": {"query": "cats"}}]),
+            },
+            {
+                "next_thought": "I can answer now.",
+                "tool_calls": dspy.ToolCalls.from_dict_list([{"name": "submit", "args": {"y": 5}}]),
+            },
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+            pred = dspy.ReActV2(signature=Add, tools=[lookup])(x=99)
+
+    assert pred.history.messages[0]["x"] == 99
+    second_call_messages = lm.history[1]["messages"]
+    rendered = "\n".join(str(message.get("content")) for message in second_call_messages)
+    assert "[[ ## x ## ]]\n4" not in rendered
+    assert "[[ ## x ## ]]\n99" in rendered
