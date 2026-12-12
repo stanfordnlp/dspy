@@ -4,7 +4,7 @@
 
 ReAct is DSPy's general-purpose tool-using agent loop: the language model reasons about a task, chooses tools, observes their results, and repeats until it can produce the signature's outputs.
 
-In DSPy 3.5, `dspy.ReAct` uses structured `dspy.History`, typed output submission, and synchronous or asynchronous execution. A model turn can request multiple tool calls, which execute sequentially. `dspy.ReActV2` remains a deprecated compatibility subclass that warns on construction and will be removed in DSPy 3.6.
+Since DSPy 3.5, `dspy.ReAct` uses structured `dspy.History`, typed output submission, and synchronous or asynchronous execution. A model turn can request multiple tool calls, which execute sequentially. The deprecated `dspy.ReActV2` name was removed in DSPy 3.6; use `dspy.ReAct` instead.
 
 Read this page to understand how ReAct stores and formats history, calls tools, finishes a run, and interacts with provider prompt caching. For changes from DSPy 3.4 and earlier, see [Migration to DSPy 3.5](#migration-to-dspy-35). For defining tools or importing them from MCP, see [Tools and MCP](tools.md).
 
@@ -160,7 +160,7 @@ The input names `history`, `tools`, and `turn_budget`, the output names `history
 
 Old optimized state must be **recompiled** for the new predictor schema. Do not load old trajectory/extractor predictor state into the new ReAct and assume it remains compatible; rerun your optimizer against the new module.
 
-For users of the experimental name, replace `dspy.ReActV2(...)` with `dspy.ReAct(...)`. In 3.5, `dspy.ReActV2` is a deprecated compatibility subclass with the same behavior; it warns on construction and will be removed in 3.6.
+For users of the experimental name, replace `dspy.ReActV2(...)` with `dspy.ReAct(...)`. In 3.5, the compatibility subclass had the same behavior and warned on construction; it was removed in 3.6. State-only saves load into a `ReAct` instance, and trusted full-program saves from 3.5 load as `ReAct` with `dspy.load(path, allow_pickle=True)`.
 
 ## API summary
 
@@ -170,13 +170,9 @@ Runs the structured-history loop and reserves `submit` for final typed outputs.
 **`ReAct.forward(**inputs)` / `ReAct.aforward(**inputs)`**
 Accepts optional continuation `history=` and an integer `max_iters=` override alongside the signature inputs. Returns typed outputs, `history`, and `termination_reason` when submission succeeds; raises if forced submission fails. Use `agent(...)` or `await agent.acall(...)` for normal module invocation.
 
-**`dspy.ReActV2(signature, tools, max_iters=20)`**
-Deprecated compatibility subclass of `ReAct` in 3.5, warning on construction; removed in 3.6.
-
 ## Cross-links
 
 - [Tools and MCP](tools.md) — defining, wrapping, validating, and importing the tools these agents call.
 - [Adapters: how signatures become prompts](adapters.md) — the formatting boundary for `History`, `ToolCalls`, and native function calling.
 - [Modules: composing your own](modules.md) — tracing, state, and composition for DSPy modules.
 - [`dspy.ReAct` API reference](../api/modules/ReAct.md)
-- [`dspy.ReActV2` API reference](../api/modules/ReActV2.md)

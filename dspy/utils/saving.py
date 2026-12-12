@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import pickle
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -12,6 +13,16 @@ if TYPE_CHECKING:
     from dspy.primitives.module import Module
 
 logger = logging.getLogger(__name__)
+
+
+class _ProgramUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str):
+        # Keep 3.5 checkpoints loadable after removing this public name in 3.6.
+        if (module, name) == ("dspy.predict.react_v2", "ReActV2"):
+            from dspy.predict.react import ReAct
+
+            return ReAct
+        return super().find_class(module, name)
 
 
 def get_dependency_versions() -> dict[str, str]:
@@ -62,4 +73,4 @@ def load(path: str | Path, allow_pickle: bool = False) -> Module:
             )
 
     with open(target_path / "program.pkl", "rb") as f:
-        return cast("Module", cloudpickle.load(f))
+        return cast("Module", _ProgramUnpickler(f).load())
