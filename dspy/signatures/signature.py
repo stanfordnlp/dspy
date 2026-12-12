@@ -18,8 +18,12 @@ For compatibility with the legacy dsp format, you can use the signature_to_templ
 import ast
 import importlib
 import inspect
+import io
+import itertools
 import re
 import sys
+import token
+import tokenize
 import types
 import typing
 from copy import deepcopy
@@ -641,11 +645,27 @@ def make_signature(
     )
 
 
+def _split_signature(signature: str) -> list[str]:
+    """``signature`` split at each ``->`` outside quoted values, like a ``Literal``'s or a decision type's options."""
+    try:
+        starts = [0, *itertools.accumulate(len(line) for line in signature.splitlines(keepends=True))]
+        arrows = [
+            starts[tok.start[0] - 1] + tok.start[1]
+            for tok in tokenize.generate_tokens(io.StringIO(signature).readline)
+            if tok.exact_type == token.RARROW
+        ]
+    except (tokenize.TokenError, SyntaxError):  # not Python tokens: the fields' parser reports it
+        return signature.split("->")
+    bounds = [0, *(i for arrow in arrows for i in (arrow, arrow + 2)), len(signature)]
+    return [signature[start:end] for start, end in zip(bounds[::2], bounds[1::2], strict=True)]
+
+
 def _parse_signature(signature: str, names=None) -> dict[str, tuple[type, Any]]:
-    if signature.count("->") != 1:
+    sides = _split_signature(signature)
+    if len(sides) != 2:
         raise ValueError(f"Invalid signature format: '{signature}', must contain exactly one '->'.")
 
-    inputs_str, outputs_str = signature.split("->")
+    inputs_str, outputs_str = sides
 
     input_fields = list(_parse_field_string(inputs_str, names))
     output_fields = list(_parse_field_string(outputs_str, names))

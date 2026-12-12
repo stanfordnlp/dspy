@@ -79,7 +79,7 @@ from dspy.primitives.sandbox_guest import (
 )
 from dspy.primitives.sandbox_serializable import KEEP_IN_DUMP, SandboxSerializable
 from dspy.signatures.field import InputField, OutputField
-from dspy.signatures.signature import make_signature
+from dspy.signatures.signature import _split_signature, make_signature
 from dspy.utils.exceptions import LMError, LMNotConfiguredError
 
 logger = logging.getLogger(__name__)
@@ -253,7 +253,8 @@ class SandboxLM(BaseLM):
         # and decision settings (see DecisionAdapter), not a setting of the host LM.
         if isinstance(owned["extensions"], dict) and "questions" in owned["extensions"]:
             extensions = {key: value for key, value in owned["extensions"].items() if key != "questions"}
-            owned["extensions"] = extensions or host["extensions"]
+            # The rest are the host's, exactly: sandboxed code may neither change nor drop them.
+            owned["extensions"] = extensions if extensions or host["extensions"] else host["extensions"]
         rejected = sorted(name for name, value in owned.items() if value != host[name])
         if rejected:
             raise TypeError(f"Sandboxed code may not change request setting(s) {rejected}; they come from the host LM.")
@@ -964,7 +965,7 @@ def _known_field_types(signature: str, names: dict[str, Any]) -> str:
     # So are a decision type's options, written as Python literals: `Choice[("spam", "Unsolicited"), ...]`.
     decisions = frozenset(name for name, value in names.items() if value in (Noul, Score, Choice))
     sides = []
-    for side in signature.split("->"):
+    for side in _split_signature(signature):
         source = f"def f({side}): pass"
         fields = []
         for arg in ast.parse(source).body[0].args.args:  # the fields, as make_signature parses them

@@ -180,7 +180,7 @@ def test_baseline_resolves_custom_types_inside_containers(factory, nested):
 
 
 # Aliases, as this module's annotations are strings, which ruff would unquote inside them.
-Verdict = Choice[("Deceptive", "Fabricated"), ("Truthful", {"means": "Genuine"})]
+Verdict = Choice[("Deceptive", "Fabricated"), ("Truthful", {"means": "Genuine -> real"})]
 Rating = Score["bad", "fair", "great"]
 
 
@@ -204,7 +204,7 @@ def test_decision_outputs_reach_a_decision_lm_from_the_sandbox(factory):
     assert result.verdict.probabilities == {"Deceptive": 0.2, "Truthful": 0.8}
     assert result.rating.value == pytest.approx(1.5)
     questions = lm.calls[-1][1]
-    assert questions["verdict"]["criteria"] == {"Deceptive": "Fabricated", "Truthful": {"means": "Genuine"}}
+    assert questions["verdict"]["criteria"] == {"Deceptive": "Fabricated", "Truthful": {"means": "Genuine -> real"}}
     assert questions["rating"]["criteria"] == ["bad", "fair", "great"]
 
 
