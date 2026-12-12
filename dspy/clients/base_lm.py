@@ -221,11 +221,15 @@ class BaseLM:
         import asyncio
 
         from dspy.clients.execution import aexecute, finalize, prepare
+        from dspy.primitives._native_history import _take_async_request_history
 
         # Canonical media snapshots may read local files. Context variables
         # propagate to the worker; callbacks/finalization stay on the caller.
-        call = await asyncio.to_thread(prepare, self, prompt, options, cache=cache, rollout_id=rollout_id,
-                                       asynchronous=True)
+        handoff = _take_async_request_history(self, prompt, options)
+        call = await asyncio.to_thread(
+            prepare, self, prompt, options, cache=cache, rollout_id=rollout_id, asynchronous=True,
+            _history_handoff=handoff,
+        )
         return finalize(self, call, await aexecute(self, call))
 
     def dump_state(self) -> dict[str, Any]:

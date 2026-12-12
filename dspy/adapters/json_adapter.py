@@ -11,12 +11,12 @@ from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
+    _serialize_for_prompt,
     apply_output_field_defaults,
     format_field_value,
     format_tool_calls,
     get_annotation_name,
     parse_value,
-    serialize_for_json,
     translate_field_type,
 )
 from dspy.clients.base_lm import BaseLM
@@ -188,7 +188,7 @@ class JSONAdapter(ChatAdapter):
         else:
             d = fields_with_values.items()
             d = {k.name: format_tool_calls(k.info, v) for k, v in d}
-            return json.dumps(serialize_for_json(d), indent=2, ensure_ascii=False)
+            return json.dumps(_serialize_for_prompt(d), indent=2, ensure_ascii=False)
 
     def format_finetune_data(
         self, signature: type[Signature], demos: list[dict[str, Any]], inputs: dict[str, Any], outputs: dict[str, Any]

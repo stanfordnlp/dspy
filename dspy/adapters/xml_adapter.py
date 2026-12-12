@@ -13,11 +13,11 @@ from typing_extensions import is_typeddict
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
 from dspy.adapters.utils import (
+    _serialize_for_prompt,
     apply_output_field_defaults,
     format_field_value,
     format_tool_calls,
     parse_value,
-    serialize_for_json,
     translate_field_type,
 )
 from dspy.signatures.signature import Signature
@@ -40,7 +40,7 @@ class XMLAdapter(ChatAdapter):
         output = []
         for field, value in fields_with_values.items():
             value = format_tool_calls(field.info, value)
-            serialized = serialize_for_json(value)
+            serialized = _serialize_for_prompt(value)
             is_output = (field.info.json_schema_extra or {}).get("__dspy_field_type") == "output"
             nested = isinstance(serialized, (dict, list)) and self._uses_nested_xml(field.info.annotation)
             if is_output and (serialized is None or nested):

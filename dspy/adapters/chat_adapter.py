@@ -16,6 +16,7 @@ from dspy.adapters.utils import (
 )
 from dspy.clients.base_lm import BaseLM
 from dspy.clients.call_context import adapter_fallback_scope
+from dspy.primitives.native_record import _record_fallback
 from dspy.signatures.signature import Signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import AdapterParseError
@@ -91,7 +92,9 @@ class ChatAdapter(Adapter):
 
                 if progress.emitted or isinstance(self, JSONAdapter) or not self.use_json_adapter_fallback:
                     raise
-                return self._make_json_adapter_fallback()(lm, lm_kwargs, signature, demos, inputs)
+                fallback = self._make_json_adapter_fallback()
+                with _record_fallback(self, fallback if type(fallback) is JSONAdapter else None):
+                    return fallback(lm, lm_kwargs, signature, demos, inputs)
 
     async def acall(
         self,
@@ -109,7 +112,9 @@ class ChatAdapter(Adapter):
 
                 if progress.emitted or isinstance(self, JSONAdapter) or not self.use_json_adapter_fallback:
                     raise
-                return await self._make_json_adapter_fallback().acall(lm, lm_kwargs, signature, demos, inputs)
+                fallback = self._make_json_adapter_fallback()
+                with _record_fallback(self, fallback if type(fallback) is JSONAdapter else None):
+                    return await fallback.acall(lm, lm_kwargs, signature, demos, inputs)
 
     def format_field_description(self, signature: type[Signature]) -> str:
         return (

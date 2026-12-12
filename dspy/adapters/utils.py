@@ -95,6 +95,13 @@ def serialize_for_json(value: Any) -> Any:
         return str(value)
 
 
+def _serialize_for_prompt(value):
+    from dspy.adapters.types.history import _ordinary_history_serialization
+
+    with _ordinary_history_serialization():
+        return serialize_for_json(value)
+
+
 def format_tool_calls(field_info: FieldInfo, value: Any) -> Any:
     """Render a tool-call field without protocol metadata; nested application data stays intact."""
     from dspy.adapters.types.tool import ToolCalls
@@ -125,7 +132,7 @@ def format_field_value(field_info: FieldInfo, value: Any, assume_text=True) -> s
         # If the field has no special type requirements, format it as a nice numbered list for the LM.
         string_value = _format_input_list_field_value(value)
     else:
-        jsonable_value = serialize_for_json(format_tool_calls(field_info, value))
+        jsonable_value = _serialize_for_prompt(format_tool_calls(field_info, value))
         if isinstance(jsonable_value, dict) or isinstance(jsonable_value, list):
             string_value = json.dumps(jsonable_value, ensure_ascii=False)
         else:

@@ -7,6 +7,8 @@ from typing import Any, Literal, Union, get_args, get_origin
 from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 
+from dspy.adapters.base import Adapter, _history_field_name
+from dspy.adapters.chat_adapter import ChatAdapter
 from dspy.adapters.decision import resolve_adapter
 from dspy.adapters.decision_state import DecisionState
 from dspy.adapters.utils import _get_adapter, annotation_allows_none
@@ -14,7 +16,8 @@ from dspy.clients.base_lm import BaseLM
 from dspy.dsp.utils.settings import settings
 from dspy.predict.parameter import Parameter
 from dspy.primitives.module import Module
-from dspy.primitives.prediction import Prediction
+from dspy.primitives.native_record import _record_native, _State
+from dspy.primitives.prediction import Prediction, _attach_native_records, _uses_standard_construction
 from dspy.signatures.signature import Signature, ensure_signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.constants import IS_TYPE_UNDEFINED
@@ -22,6 +25,74 @@ from dspy.utils.constants import IS_TYPE_UNDEFINED
 logger = logging.getLogger(__name__)
 
 UNSAFE_LM_STATE_KEYS = {"api_base", "base_url", "model_list"}
+
+
+def _capture_adapter(adapter, postprocess, *, asynchronous=False):
+    """Only opt in entry points whose returned parse batch is known to be unmodified."""
+    if getattr(postprocess, "__func__", None) is not _STANDARD_POSTPROCESS:
+        return None
+    entry = adapter.acall if asynchronous else type(adapter).__call__
+    trusted = (Adapter.acall, ChatAdapter.acall) if asynchronous else (Adapter.__call__, ChatAdapter.__call__)
+    if (
+        getattr(entry, "__func__", entry) in trusted
+        and getattr(adapter._call_postprocess, "__func__", None) is Adapter._call_postprocess
+    ):
+        return adapter
+    return None
+
+
+def _user_turn_inputs(signature, kwargs):
+    history_field = _history_field_name(signature)
+    return {
+        name: kwargs[name]
+        for name in signature.input_fields
+        if name in kwargs and name not in ("_trace", history_field)
+    }
+
+
+def _capture_inputs(adapter, predict, signature, kwargs, *, asynchronous=False):
+    try:
+        capture = _capture_adapter(adapter, predict._forward_postprocess, asynchronous=asynchronous)
+        if capture is not None:
+            return capture, _user_turn_inputs(signature, kwargs)
+    except Exception:
+        pass
+    return None, None
+
+
+def _sealed_rows(recorder, completions):
+    if (
+        recorder.state is _State.SEALED
+        and type(completions) is list
+        and type(recorder.records) is tuple and len(completions) == len(recorder.records)
+    ):
+        return tuple(completions), recorder.records
+    return None
+
+
+def _can_attach_native(predict, postprocess):
+    try:
+        return (
+            getattr(postprocess, "__func__", None) is _STANDARD_POSTPROCESS
+            and getattr(postprocess, "__self__", None) is predict
+            and _uses_standard_construction(Prediction)
+        )
+    except Exception:
+        return False
+
+
+def _postprocess_with_native(predict, recorder, completions, signature, kwargs, proof):
+    try:
+        postprocess = predict._forward_postprocess
+        verified = proof is not None and _can_attach_native(predict, postprocess)
+        pred = postprocess(completions, signature, **kwargs)
+        if verified:
+            # The trace already holds this same Prediction instance.
+            _attach_native_records(pred, completions, *proof, signature=signature)
+        return pred
+    except BaseException:
+        recorder.discard()
+        raise
 
 
 def _sanitize_lm_state(lm_state: dict, allow_unsafe_lm_state: bool) -> dict:
@@ -264,27 +335,27 @@ class Predict(Module, Parameter):
 
         adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
 
-        if self._should_stream():
-            with settings.context(caller_predict=self):
-                completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-        else:
-            with settings.context(send_stream=None):
-                completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+        stream_context = {"caller_predict": self} if self._should_stream() else {"send_stream": None}
+        capture, inputs = _capture_inputs(adapter, self, signature, kwargs)
+        with settings.context(**stream_context), _record_native(capture, inputs) as recorder:
+            completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+            recorder.seal(completions)
+            proof = _sealed_rows(recorder, completions)
 
-        return self._forward_postprocess(completions, signature, **kwargs)
+        return _postprocess_with_native(self, recorder, completions, signature, kwargs, proof)
 
     async def aforward(self, **kwargs):
         lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
 
         adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
-        if self._should_stream():
-            with settings.context(caller_predict=self):
-                completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-        else:
-            with settings.context(send_stream=None):
-                completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+        stream_context = {"caller_predict": self} if self._should_stream() else {"send_stream": None}
+        capture, inputs = _capture_inputs(adapter, self, signature, kwargs, asynchronous=True)
+        with settings.context(**stream_context), _record_native(capture, inputs) as recorder:
+            completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+            recorder.seal(completions)
+            proof = _sealed_rows(recorder, completions)
 
-        return self._forward_postprocess(completions, signature, **kwargs)
+        return _postprocess_with_native(self, recorder, completions, signature, kwargs, proof)
 
     def get_criteria(self, field):
         """Return copied effective criteria for an experimental decision output."""
@@ -412,7 +483,10 @@ def serialize_object(obj):
     if isinstance(obj, BaseModel):
         # Use model_dump with mode="json" to ensure all fields (including HttpUrl, datetime, etc.)
         # are converted to JSON-serializable types (strings)
-        return obj.model_dump(mode="json")
+        from dspy.adapters.types.history import _ordinary_history_serialization
+
+        with _ordinary_history_serialization():
+            return obj.model_dump(mode="json")
     elif isinstance(obj, list):
         return [serialize_object(item) for item in obj]
     elif isinstance(obj, tuple):
@@ -427,3 +501,5 @@ def serialize_object(obj):
 # affect execution. Well, we need to determine whether context dominates, __init__ demoninates, or forward dominates.
 # Generally, unless overwritten, we'd see n=None, temperature=None.
 # That will eventually mean we have to learn them.
+
+_STANDARD_POSTPROCESS = Predict._forward_postprocess
