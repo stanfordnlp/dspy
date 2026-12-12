@@ -1,5 +1,7 @@
+import inspect
 import json
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,69 @@ class HopModule(dspy.Module):
 def test_module_initialization():
     module = Module()
     assert module._compiled is False, "Module _compiled attribute should be False upon initialization"
+
+
+def test_function_module_uses_optimized_predictors_and_round_trips(tmp_path):
+    @dspy.module(ask=dspy.Predict("question -> answer"))
+    def qa(question, *, ask, suffix="?"):
+        return ask(question=question + suffix)
+
+    trainset = [dspy.Example(question="Capital?", answer="Paris").with_inputs("question")]
+    compiled = dspy.LabeledFewShot(k=1).compile(qa, trainset=trainset)
+    assert list(inspect.signature(compiled).parameters) == ["question", "suffix"]
+    compiled.save(tmp_path / "qa.json")
+    restored = qa.deepcopy()
+    restored.load(tmp_path / "qa.json")
+    compiled.save(tmp_path / "program", save_program=True)
+    loaded = dspy.load(tmp_path / "program", allow_pickle=True)
+    assert not qa.predictors()[0].demos
+    with dspy.context(lm=DummyLM([], follow_examples=True)):
+        assert compiled("Capital").answer == "Paris"
+        assert restored(question="Capital").answer == "Paris"
+        assert loaded("Capital").answer == "Paris"
+
+
+def test_function_module_composition():
+    from dspy.propose.utils import get_dspy_source_code
+
+    @dspy.module(ask=dspy.Predict("question -> query"))
+    def make_query(question, *, ask):
+        return ask(question=question.strip())
+
+    @dspy.module(search=make_query, read=dspy.ChainOfThought("query -> answer"))
+    def hop(question, *, search, read):
+        return read(query=search(question=question).query)
+
+    source = get_dspy_source_code(hop)
+    assert "return read(query=search(" in source
+    assert "return ask(question=question.strip())" in source
+    with dspy.context(lm=DummyLM([{"query": "France"}, {"plan": "map", "answer": "Paris"}]), trace=[]):
+        assert hop(question="Capital?").answer == "Paris"
+        assert [step[0] for step in dspy.settings.trace] == hop.predictors()
+    with pytest.raises(TypeError, match="search"):
+        hop(question="Capital?", search=None)
+
+
+def test_function_module_copy_isolates_steps_with_uncopyable_state():
+    step = HopModule()
+    step.lock = threading.Lock()
+    step.predict1.demos = [{"question": "Why?", "query": "reason"}]
+
+    @dspy.module(score=step)
+    def program(question, *, score):
+        return score(question=question)
+
+    copied = program.reset_copy()
+    copied.score = 1.0
+    assert not copied.predictors()[0].demos
+    assert step.predict1.demos
+
+
+def test_function_module_rejects_invalid_parameters():
+    with pytest.raises(TypeError, match="ask"):
+        dspy.module(ask=dspy.Predict("x -> y"))(lambda x: x)
+    with pytest.raises(TypeError, match="instance"):
+        dspy.module()(lambda instance: instance)
 
 
 def test_named_predictors():

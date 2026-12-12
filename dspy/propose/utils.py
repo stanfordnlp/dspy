@@ -11,6 +11,7 @@ except ImportError:
     extract_symbols = None
 
 from dspy.predict.parameter import Parameter
+from dspy.primitives.module import _FunctionModule
 from dspy.teleprompt.utils import get_signature, new_getfile
 
 
@@ -147,9 +148,9 @@ def get_dspy_source_code(module):
     header = []
     base_code = ""
 
-    # Don't get source code for Predict or ChainOfThought modules (NOTE we will need to extend this list as more DSPy.modules are added)
-    # TODO: if type(module).__name__ not in ["Predict", "ChainOfThought", "ReAct"]:
-    if not type(module).__name__ == "Predict" and not type(module).__name__ == "ChainOfThought":
+    if isinstance(module, _FunctionModule):
+        base_code = inspect.getsource(module.__wrapped__)
+    elif type(module).__name__ not in ("Predict", "ChainOfThought"):
         try:
             base_code = inspect.getsource(type(module))
         except TypeError:
@@ -172,13 +173,13 @@ def get_dspy_source_code(module):
             except TypeError:
                 continue
             if isinstance(item, Parameter):
-                if hasattr(item, "signature") and item.signature is not None and item.signature.__pydantic_parent_namespace__["signature_name"] + "_sig" not in completed_set:
+                if getattr(item, "signature", None) is not None and item.signature.__name__ + "_sig" not in completed_set:
                     try:
                         header.append(inspect.getsource(item.signature))
                         print(inspect.getsource(item.signature))
                     except (TypeError, OSError):
                         header.append(str(item.signature))
-                    completed_set.add(item.signature.__pydantic_parent_namespace__["signature_name"] + "_sig")
+                    completed_set.add(item.signature.__name__ + "_sig")
             if isinstance(item, dspy.Module):
                 code = get_dspy_source_code(item).strip()
                 if code not in completed_set:

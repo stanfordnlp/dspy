@@ -1,6 +1,7 @@
+import inspect
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, TextIO, TypeVar
 
 from dspy.dsp.utils.settings import settings
@@ -345,3 +346,49 @@ class Module(BaseModule, metaclass=ProgramMeta):
 
 def set_attribute_by_name(obj, name, value):
     magicattr.set(obj, name, value)
+
+
+class _FunctionModule(Module):
+    def __init__(self, fn, steps):
+        super().__init__()
+        self.__wrapped__ = fn
+        self.__name__ = fn.__name__
+        self.__doc__ = fn.__doc__
+        self._names = tuple(steps)
+        signature = inspect.signature(fn)
+        for name, step in steps.items():
+            if not isinstance(step, Module):
+                raise TypeError(f"Expected a DSPy module for '{name}'.")
+            param = signature.parameters.get(name)
+            if param is None or param.kind != inspect.Parameter.KEYWORD_ONLY:
+                raise TypeError(f"Declare step '{name}' as a keyword-only parameter after *.")
+            # Direct children get Module's copy fallback. Keep them separate from optimizer attributes like score.
+            setattr(self, f"_step_{name}", step)
+        inputs = [p for p in signature.parameters.values() if p.name not in steps]
+        for param in inputs:
+            if param.name in ("self", "instance") and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+                raise TypeError(f"'{param.name}' is reserved by Module calls. Rename the input.")
+        self.__signature__ = signature.replace(parameters=inputs)
+
+    def forward(self, *args, **kwargs):
+        steps = {name: getattr(self, f"_step_{name}") for name in self._names}
+        return self.__wrapped__(*args, **kwargs, **steps)
+
+
+def module(**steps: Module) -> Callable[[Callable[..., Any]], Module]:
+    """Turn a function into a DSPy module. Supply its steps as keyword-only arguments.
+
+    >>> @dspy.module(ask=dspy.Predict("question -> answer"))
+    ... def answer(question, *, ask):
+    ...     return ask(question=question.strip())
+
+    Call `answer(question=...)` directly. DSPy supplies `ask` from the current
+    program so optimized copies use their own predictors.
+    """
+
+    def decorate(fn):
+        if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+            raise TypeError("For async programs, define aforward on a dspy.Module subclass.")
+        return _FunctionModule(fn, steps)
+
+    return decorate

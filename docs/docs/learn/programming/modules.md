@@ -202,7 +202,24 @@ We also have some function-style modules:
 
 ## How do I compose multiple modules into a bigger program?
 
-DSPy is just Python code that uses modules in any control flow you like, with a little magic internally at `compile` time to trace your LM calls. What this means is that, you can just call the modules freely.
+Use `@dspy.module` to combine modules in a Python function. Name the steps in the decorator and put those names after `*` in the function:
+
+```python
+@dspy.module(
+    summarize=dspy.Predict("article -> summary"),
+    title=dspy.Predict("summary -> headline"),
+)
+def headline(article, *, summarize, title):
+    summary = summarize(article=article).summary
+    return title(summary=summary)
+
+result = headline(article="The city opened its first public library today.")
+print(result.headline)
+```
+
+You supply `article`. DSPy supplies `summarize` and `title` from the current program, so an optimized copy uses its own predictors. `headline` is already a `dspy.Module` instance. You can pass it to an optimizer or call `headline.save("headline.json")`.
+
+For custom initialization or async execution, subclass `dspy.Module` and define `forward` or `aforward`.
 
 See tutorials like [multi-hop search](https://dspy.ai/tutorials/multihop_search/), whose module is reproduced below as an example.
 
