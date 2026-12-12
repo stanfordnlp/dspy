@@ -93,6 +93,13 @@ class Module(BaseModule, metaclass=ProgramMeta):
         if not hasattr(self, "callbacks"):
             self.callbacks = []
 
+    def deepcopy(self):
+        """Copy the module and report the replica when a trace collector tracks copies."""
+        module = super().deepcopy()
+        if on_trace_copy := settings.get("_on_trace_module_copy"):
+            on_trace_copy(self, module)
+        return module
+
     @with_callbacks
     def __call__(self, *args, **kwargs) -> Prediction:
         from dspy.dsp.utils.settings import thread_local_overrides
