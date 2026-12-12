@@ -3,11 +3,10 @@ import logging
 import textwrap
 from typing import Callable
 
-import orjson
-
 import dspy
 from dspy.adapters.utils import get_field_description_string
 from dspy.signatures import InputField, OutputField
+from dspy.utils.json_utils import dumps
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +155,7 @@ def append_a_rule(bucket, system, **kwargs):
         "module_names": module_names,
     }
 
-    kwargs = {k: v if isinstance(v, str) else orjson.dumps(recursive_mask(v), option=orjson.OPT_INDENT_2).decode()
+    kwargs = {k: v if isinstance(v, str) else dumps(recursive_mask(v), indent=2)
               for k, v in kwargs.items()}
 
     with dspy.context(trace=[], lm=prompt_model):
@@ -234,9 +233,9 @@ def inspect_modules(program):
 def recursive_mask(o):
     # If the object is already serializable, return it.
     try:
-        orjson.dumps(o)
+        dumps(o)
         return o
-    except (TypeError, orjson.JSONEncodeError):
+    except (TypeError, ValueError):
         pass
 
     # If it's a dictionary, apply recursively to its values.

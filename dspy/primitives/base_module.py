@@ -1,12 +1,13 @@
 import copy
+import json
 import logging
 from collections import deque
 from collections.abc import Generator
 from pathlib import Path
 
 import cloudpickle
-import orjson
 
+from dspy.utils.json_utils import dumps
 from dspy.utils.pickle_by_value import serialize_by_value
 from dspy.utils.saving import get_dependency_versions
 
@@ -222,7 +223,7 @@ class BaseModule:
                     "or consider using state-only saving by setting `save_program=False`."
                 )
             with open(path / "metadata.json", "wb") as f:
-                f.write(orjson.dumps(metadata, option=orjson.OPT_INDENT_2 | orjson.OPT_APPEND_NEWLINE))
+                f.write((dumps(metadata, indent=2) + "\n").encode())
 
             return
 
@@ -231,7 +232,7 @@ class BaseModule:
             state["metadata"] = metadata
             try:
                 with open(path, "wb") as f:
-                    f.write(orjson.dumps(state, option=orjson.OPT_INDENT_2 | orjson.OPT_APPEND_NEWLINE))
+                    f.write((dumps(state, indent=2) + "\n").encode())
             except Exception as e:
                 raise RuntimeError(
                     f"Failed to save state to {path} with error: {e}. Your DSPy program may contain non "
@@ -264,7 +265,7 @@ class BaseModule:
 
         if path.suffix == ".json":
             with open(path, "rb") as f:
-                state = orjson.loads(f.read())
+                state = json.loads(f.read())
         elif path.suffix == ".pkl":
             if not allow_pickle:
                 raise ValueError("Loading .pkl files can run arbitrary code, which may be dangerous. Prefer "

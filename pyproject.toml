@@ -22,7 +22,6 @@ classifiers = [
 ]
 dependencies = [
     "regex>=2023.10.3",
-    "orjson>=3.9.0",
     "tqdm>=4.66.1",
     "requests>=2.31.0",
     "certifi>=2026.10.19",  # distrust the compromised emSign CA
