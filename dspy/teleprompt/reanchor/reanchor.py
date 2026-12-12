@@ -45,6 +45,8 @@ class ReAnchor(Teleprompter):
         self.require_cache = require_cache
         self.report: dict[str, Any] = {}
 
+    _supports_freezing = True
+
     def compile(self, student, *, trainset, valset=None):
         """Return a calibrated copy; leave the student unchanged.
 

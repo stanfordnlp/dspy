@@ -83,6 +83,8 @@ class SIMBA(Teleprompter):
         else:
             self.strategies = [append_a_rule]
 
+    _supports_freezing = True
+
     def compile(
         self,
         student: dspy.Module,
@@ -196,9 +198,10 @@ class SIMBA(Teleprompter):
                 for example in batch:
                     chosen_prog_idx = softmax_sample(rng, top_programs, self.temperature_for_sampling)
                     candidate_system = programs[chosen_prog_idx].deepcopy()
-                    candidate_system.set_lm(model)
-
-                    for name, predictor in candidate_system.named_predictors():
+                    for _, component in candidate_system._trainable_parameters():
+                        if isinstance(component, dspy.Module):
+                            component.lm = model
+                    for name, predictor in candidate_system._trainable_predictors():
                         predictor2name[id(predictor)] = name
 
                     # Use the special wrap that includes the 'example' in the output
@@ -261,7 +264,7 @@ class SIMBA(Teleprompter):
 
                 max_demos_tmp = self.max_demos if self.max_demos > 0 else 3
 
-                for name, predictor in system_candidate.named_predictors():
+                for name, predictor in system_candidate._trainable_predictors():
                     name2predictor[name] = predictor
                     num_demos_list.append(len(predictor.demos))
 

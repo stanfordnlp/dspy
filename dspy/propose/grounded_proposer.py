@@ -158,14 +158,14 @@ class GenerateModuleInstruction(dspy.Module):
             for candidate_set in candidate_sets:
                 for example in candidate_set:
                     if "augmented" in example.keys():
-                        fields_to_use = get_signature(program.predictors()[pred_i]).fields
+                        fields_to_use = get_signature(program._predictor_targets()[pred_i]).fields
                         yield create_example_string(fields_to_use, example)
                         count += 1
                         if count >= max_examples:
                             return
 
         # Construct full program demo or single module demo depending on settings
-        basic_instruction = get_signature(program.predictors()[pred_i]).instructions
+        basic_instruction = get_signature(program._predictor_targets()[pred_i]).instructions
         task_demos = ""
 
         if self.use_task_demos:
@@ -200,7 +200,7 @@ class GenerateModuleInstruction(dspy.Module):
 
                 inputs = []
                 outputs = []
-                for field_name, field in get_signature(program.predictors()[pred_i]).fields.items():
+                for field_name, field in get_signature(program._predictor_targets()[pred_i]).fields.items():
                     # Access the '__dspy_field_type' from the extra metadata
                     dspy_field_type = field.json_schema_extra.get("__dspy_field_type")
 
@@ -210,7 +210,7 @@ class GenerateModuleInstruction(dspy.Module):
                     else:
                         outputs.append(field_name)
 
-                module_code = f"{program.predictors()[pred_i].__class__.__name__}({', '.join(inputs)}) -> {', '.join(outputs)}"
+                module_code = f"{program._predictor_targets()[pred_i].__class__.__name__}({', '.join(inputs)}) -> {', '.join(outputs)}"
 
                 module_description = self.describe_module(
                     program_code=self.program_code_string,
@@ -332,7 +332,7 @@ class GroundedProposer(Proposer):
             num_demos = max(len(demo_candidates[0]), 1)
 
         # Create an instruction for each predictor
-        for pred_i, predictor in enumerate(program.predictors()):
+        for pred_i, predictor in enumerate(program._predictor_targets()):
             for demo_set_i in range(num_demos)[:min(N, num_demos)]:
                 if pred_i not in proposed_instructions:
                     proposed_instructions[pred_i] = []

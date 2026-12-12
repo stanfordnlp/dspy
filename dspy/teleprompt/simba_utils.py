@@ -12,7 +12,10 @@ from dspy.signatures import InputField, OutputField
 logger = logging.getLogger(__name__)
 
 def prepare_models_for_resampling(program: dspy.Module, n: int, teacher_settings: dict | None = None):
-    lm = program.get_lm() or dspy.settings.lm
+    lms = {p.lm for _, p in program._trainable_parameters() if isinstance(p, dspy.Module)}
+    if len(lms) != 1:
+        raise ValueError("SIMBA needs one LM across trainable modules.")
+    lm = lms.pop() or dspy.settings.lm
 
     start_rollout_id = lm.kwargs.get("rollout_id", 0)
     rollout_ids = [start_rollout_id + i for i in range(n)]
@@ -22,8 +25,7 @@ def prepare_models_for_resampling(program: dspy.Module, n: int, teacher_settings
     # If we have a teacher model, use this as the first model
     if teacher_settings:
         teacher_lm = teacher_settings.get("lm") or lm
-        teacher_lm.kwargs["rollout_id"] = rollout_ids[start_rollout_idx]
-        models.append(teacher_lm)
+        models.append(teacher_lm.copy(rollout_id=rollout_ids[start_rollout_idx]))
         start_rollout_idx += 1
 
     # The rest of the models are just copies of the base model
@@ -110,7 +112,7 @@ def append_a_rule(bucket, system, **kwargs):
     batch_10p_score, batch_90p_score = kwargs["batch_10p_score"], kwargs["batch_90p_score"]
     prompt_model = kwargs["prompt_model"] or dspy.settings.lm
 
-    module_names = [name for name, _ in system.named_predictors()]
+    module_names = [name for name, _ in system._trainable_predictors()]
     good, bad = bucket[0], bucket[-1]
     example = good["example"]
 
@@ -163,7 +165,7 @@ def append_a_rule(bucket, system, **kwargs):
         advice_program = dspy.Predict(OfferFeedback)
         advice = advice_program(**kwargs).module_advice
 
-    for name, predictor in system.named_predictors():
+    for name, predictor in system._trainable_predictors():
         if name in advice:
             logger.info(f"Advice for {name}: {advice[name]}")
             instructions = predictor.signature.instructions + "\n\n" + advice[name]
@@ -215,7 +217,7 @@ def inspect_modules(program):
     separator = "-" * 80
     output = [separator]
 
-    for name, predictor in program.named_predictors():
+    for name, predictor in program._trainable_predictors():
         signature = predictor.signature
         instructions = textwrap.dedent(signature.instructions)
         instructions = ("\n" + "\t" * 2).join([""] + instructions.splitlines())
