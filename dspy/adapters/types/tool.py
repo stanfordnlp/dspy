@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import inspect
 import json
 from decimal import Decimal
@@ -438,7 +439,7 @@ class ToolCalls(Type):
                 raise ValueError(f"Tool function '{self.name}' not found. Please pass the tool functions to the `execute` method.")
 
             try:
-                args = self.args or {}
+                args = copy.deepcopy(self.args or {})
                 return func(**args)
             except Exception as e:
                 raise RuntimeError(f"Error executing tool '{self.name}': {e}") from e
