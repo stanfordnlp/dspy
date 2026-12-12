@@ -141,7 +141,14 @@ def test_cache_key_generation(cache):
 
 def test_cache_key_is_stable_across_releases(cache):
     # Changing how requests are serialized invalidates every existing disk cache entry. The expected
-    # hash is what DSPy produced when it serialized cache keys with orjson.
+    # hash is what DSPy produced when it serialized cache keys with orjson, which kept dataclass
+    # fields in declaration order and skipped private fields.
+    @dataclass
+    class SamplingConfig:
+        top_k: int
+        min_p: float
+        _api_key: str
+
     request = {
         "model": "openai/gpt-4o-mini",
         "temperature": 0.7,
@@ -149,8 +156,9 @@ def test_cache_key_is_stable_across_releases(cache):
         "stop": ["\n"],
         "n": None,
         "extra": {"b": 1, "a": True},
+        "sampling": SamplingConfig(top_k=5, min_p=0.1, _api_key="sk-secret"),
     }
-    assert cache.cache_key(request) == "e1c089ed2f6b4c11779162c1710a93a5d175b75dbedb9a0df6c754a7e21e0706"
+    assert cache.cache_key(request) == "2d186ad72b9345dec3ee679601fc8ebe46332af20dc497aa9bd0f5154d0ebad9"
 
 
 def test_put_and_get(cache):
