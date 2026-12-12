@@ -3,6 +3,7 @@ import contextvars
 import logging
 import threading
 from asyncio import iscoroutinefunction
+from dataclasses import dataclass
 from queue import Queue
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Generator
 
@@ -18,6 +19,11 @@ from dspy.utils.lazy_import import require
 anyio = require("anyio")
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _ProgramResult:
+    value: Any
 
 
 def _is_lm_stream_chunk(value: Any) -> bool:
@@ -192,10 +198,11 @@ def streamify(
         callbacks.append(status_streaming_callback)
 
     async def generator(args, kwargs, stream: "MemoryObjectSendStream"):
-        with settings.context(send_stream=stream, callbacks=callbacks, stream_listeners=stream_listeners):
-            prediction = await program(*args, **kwargs)
+        async with stream:
+            with settings.context(send_stream=stream, callbacks=callbacks, stream_listeners=stream_listeners):
+                result = await program(*args, **kwargs)
 
-        await stream.send(prediction)
+            await stream.send(_ProgramResult(result))
 
     async def async_streamer(*args, **kwargs):
         try:
@@ -212,7 +219,7 @@ def streamify(
 
     async def _stream_program(args, kwargs):
         send_stream, receive_stream = anyio.create_memory_object_stream(16)
-        async with anyio.create_task_group() as tg, send_stream, receive_stream:
+        async with anyio.create_task_group() as tg, receive_stream:
             tg.start_soon(generator, args, kwargs, send_stream)
 
             async for value in receive_stream:
@@ -238,20 +245,20 @@ def streamify(
                                 yield output
                 elif isinstance(value, StatusMessage):
                     yield value
-                elif isinstance(value, Prediction):
-                    # Flush remaining buffered tokens before yielding the Prediction instance
+                elif isinstance(value, _ProgramResult):
+                    # A field may still hold text that looked like the start of a delimiter.
                     for listener in stream_listeners:
                         if final_chunk := listener.finalize():
                             yield final_chunk
 
-                    if include_final_prediction_in_output_stream:
-                        yield value
-                    elif (
-                        len(stream_listeners) == 0
+                    if (
+                        not isinstance(value.value, Prediction)
+                        or include_final_prediction_in_output_stream
+                        or not stream_listeners
                         or any(listener.cache_hit for listener in stream_listeners)
                         or not any(listener.stream_start for listener in stream_listeners)
                     ):
-                        yield value
+                        yield value.value
                     return
                 else:
                     # This wildcard case allows for customized streaming behavior.
