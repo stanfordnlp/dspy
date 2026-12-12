@@ -145,7 +145,7 @@ class Predict(Module, Parameter):
         try:
             return super().__call__(**kwargs)
         except AdapterParseError as error:
-            error.predictor = self
+            error._predictor_id = id(self)
             raise
 
     async def acall(self, *args, **kwargs):
