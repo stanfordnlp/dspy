@@ -141,6 +141,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
 
         # dspy.Flex code components are keyed by the submodule's parameter path.
         self._flex_paths = set(enumerate_flex_submodules(student_module))
+        self._has_flex = any(isinstance(p, dspy.Flex) for _, p in student_module._state_parameters())
         # Task description + available context shown to the dspy.Flex code proposer, per submodule.
         self._flex_task_descriptions, self._flex_context_blurbs = flex_task_context(student_module)
 
@@ -216,7 +217,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         # Apply instruction updates. Code components are keyed by a Flex's parameter path, which
         # never names a predictor, and predictors inside a Flex were excluded from the candidate,
         # so both are left untouched.
-        for name, pred in new_prog.named_predictors():
+        for name, pred in new_prog._trainable_predictors():
             if name in candidate:
                 pred.signature = pred.signature.with_instructions(candidate[name])
 
@@ -246,7 +247,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         # When a dspy.Flex submodule is present, capture the execution trace at scoring time so a
         # metric that declares a `program_trace` parameter can score against it (e.g. an LM-call
         # penalty).
-        if self._flex_paths:
+        if self._has_flex:
             return evaluate_with_trace(
                 program,
                 batch,

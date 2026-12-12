@@ -134,7 +134,7 @@ class DspyGEPAResult:
         the full `module_src` of each `dspy.Flex` submodule under its parameter path."""
         from dspy.teleprompt.gepa.gepa_flex_utils import enumerate_flex_submodules
 
-        components = {name: pred.signature.instructions for name, pred in cand.named_predictors()}
+        components = {name: pred.signature.instructions for name, pred in cand._trainable_predictors()}
         for path, flex in enumerate_flex_submodules(cand).items():
             components[path] = flex.module_src
         return components
@@ -539,6 +539,9 @@ class GEPA(Teleprompter):
         total += (periodic_fulls + extra_final) * V
         return total
 
+    _supports_freezing = True
+    _optimizes_flex = True
+
     def compile(
         self,
         student: Module,
@@ -566,12 +569,12 @@ class GEPA(Teleprompter):
 
         # dspy.Flex submodules get their code optimized, not just their instructions.
         flex_submodules = enumerate_flex_submodules(student)
-        instruction_predictors = list(student.named_predictors())
+        instruction_predictors = student._trainable_predictors()
 
         num_components = len(instruction_predictors) + len(flex_submodules)
         if self.auto is not None:
             self.max_metric_calls = self.auto_budget(
-                num_preds=max(num_components, 1),
+                num_preds=num_components,
                 num_candidates=AUTO_RUN_SETTINGS[self.auto]["n"],
                 valset_size=len(valset) if valset is not None else len(trainset),
             )

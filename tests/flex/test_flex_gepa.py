@@ -543,6 +543,32 @@ def test_gepa_seed_mixes_code_and_instruction_components(monkeypatch) -> None:
     assert not any(k.startswith("flex.") for k in seed)
 
 
+@pytest.mark.parametrize("fixed", ["solve", "check"])
+def test_gepa_freeze_limits_candidates_and_writes(monkeypatch, fixed):
+    program = dspy.Module()
+    program.solve = dspy.Flex(Echo)
+    program.check = dspy.Predict(Echo)
+    getattr(program, fixed).freeze()
+    seeds = []
+
+    def optimize(seed_candidate, **kwargs):
+        seeds.append(set(seed_candidate))
+        return _FakeResult({"solve": SIMPLE_MODULE, "check": "Revised"})
+
+    monkeypatch.setattr("gepa.optimize", optimize)
+    optimizer = dspy.GEPA(metric=_metric, reflection_lm=DummyLM([]), max_metric_calls=10)
+    data = [dspy.Example(q="x", a="x").with_inputs("q")]
+    result = optimizer.compile(program, trainset=data)
+    assert (result.solve.module_src == SIMPLE_MODULE) == (fixed != "solve")
+    assert (result.check.signature.instructions == "Revised") == (fixed != "check")
+    assert set(result.dump_state()) == {"solve", "check"}
+    getattr(result, fixed).unfreeze()
+    optimizer.compile(result, trainset=data)
+    optimizer.compile(program, trainset=data)
+    both = {"solve", "check"}
+    assert seeds == [both - {fixed}, both, both - {fixed}]
+
+
 def test_gepa_compile_threads_code_proposer_to_adapter(monkeypatch) -> None:
     captured = {}
 
