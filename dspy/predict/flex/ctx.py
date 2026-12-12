@@ -5,24 +5,10 @@ import math
 import types
 import typing
 from dataclasses import dataclass, field
-from typing import Any, Callable, get_args, get_origin
+from typing import Any, get_args, get_origin
 
-from dspy.adapters.types.tool import Tool
 from dspy.clients.base_lm import BaseLM
-from dspy.clients.requests import build_request
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
-
-
-def _lm_tool(name: str, lm: BaseLM, reserve: Callable[[int], None] | None) -> Tool:
-    def query(prompt: str) -> str:
-        if reserve is not None:
-            reserve(1)
-        text = lm(build_request(lm, prompt)).text
-        if text is None:
-            raise TypeError(f"LM tool {name!r} returned no text")
-        return text
-
-    return Tool(query, name=name, desc=f"{name}(prompt: str) -> str: Ask {lm.model} for a text response.")
 
 
 @dataclass
@@ -41,13 +27,6 @@ class FlexContext:
             if name in out or name in self.lms:
                 raise ValueError(f"Duplicate tool name '{name}'")
             out[name] = tool
-        return out
-
-    def context_names(self, reserve: Callable[[int], None] | None = None) -> dict[str, Any]:
-        """Names to inject into the exec globals for the generated code."""
-        out = self.tools_by_name()
-        for name, lm in self.lms.items():
-            out[name] = _lm_tool(name, lm, reserve)
         return out
 
     def render_signature_spec(self) -> str:
@@ -132,12 +111,14 @@ class FlexContext:
 
     def render_context_blurb(self, sandboxed: bool = False) -> str:
         parts: list[str] = []
-        if tools := self.context_names():
+        if self.tools or self.lms:
             tool_lines: list[str] = []
-            for tname, tool in tools.items():
+            for tname, tool in self.tools_by_name().items():
                 tdesc = getattr(tool, "desc", None) or getattr(tool, "__doc__", "") or ""
                 tdesc = tdesc.strip().splitlines()[0] if tdesc else ""
                 tool_lines.append(f"  - {tname}: {tdesc}")
+            for name, lm in self.lms.items():
+                tool_lines.append(f"  - {name}(prompt: str) -> str: Ask {lm.model} for a text response.")
             parts.append("Available tools (in scope by name):\n" + "\n".join(tool_lines))
         if sandboxed:
             parts.append(

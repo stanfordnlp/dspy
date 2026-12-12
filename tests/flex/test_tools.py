@@ -24,7 +24,9 @@ from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.gepa.gepa_flex_utils import CodeProposalSignature
 from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
 from dspy.utils.dummies import DummyLM
+from dspy.utils.exceptions import LMProviderError
 from tests.mock_interpreter import MockInterpreter
+from tests.test_utils.engines import failing_lm
 
 deno_required = pytest.mark.skipif(shutil.which("deno") is None, reason="Deno is not installed")
 
@@ -115,6 +117,30 @@ def test_baseline_can_consult_multiple_named_lms() -> None:
     assert len(default.history) == 1
     assert "hello" in str(draft.history[0]["messages"])
     assert "first draft" in str(critic.history[0]["messages"])
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_named_lm_error_details_stay_on_host(factory) -> None:
+    error = LMProviderError("provider detail CANARY", model="dummy")
+    program = Flex(Echo, lms={"critic": failing_lm(error)}, interpreter_factory=factory)
+    program._bind_code(TOOL_MODULE.replace("shout(q)", "critic(prompt=q)"))
+
+    with pytest.raises(LMProviderError) as exc:
+        program(q="hello")
+    assert exc.value is error
+    assert "Named LM call failed" in str(exc.value.__cause__)
+    assert "CANARY" not in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_nested_rlm_gets_generic_named_lm_failure(factory) -> None:
+    code = "```python\ntry:\n    critic(prompt=q)\nexcept Exception as e:\n    SUBMIT(a=str(e))\n```"
+    critic = failing_lm(RuntimeError("unexpected provider detail CANARY"))
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=factory)
+    with dspy.context(lm=DummyLM([{"plan": "consult critic", "code": code}])):
+        answer = program(q="hello").a
+    assert "Named LM call failed" in answer
+    assert "CANARY" not in answer
 
 
 def test_named_lm_shares_predictor_budget() -> None:

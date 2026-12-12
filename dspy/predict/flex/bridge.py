@@ -92,11 +92,11 @@ class BridgeRuntime:
     def session(self) -> SandboxSession:
         """A fresh per-forward session over tools, custom types, and the LM-call budget."""
         ctx = self._flex._flex_ctx
-        budget = _Budget(self._max_predictor_calls)
         return SandboxSession(
-            ctx.context_names(budget.reserve),
+            ctx.tools_by_name(),
+            named_lms=ctx.lms,
             custom_types=ctx.custom_types(),
-            reserve=budget.reserve,
+            reserve=_Budget(self._max_predictor_calls).reserve,
             interpreter_factory=self._factory,
         )
 
