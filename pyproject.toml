@@ -12,7 +12,8 @@ version="3.5.0"
 description = "The framework for programming—rather than prompting—language models."
 readme = "README.md"
 authors = [{ name = "Omar Khattab", email = "okhattab@stanford.edu" }]
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10, <3.16"
 classifiers = [
     "Development Status :: 3 - Alpha",
