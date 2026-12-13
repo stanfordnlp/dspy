@@ -7,11 +7,13 @@ import importlib.util
 import json
 import socket
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpcore
 import httpx
 import pytest
 
@@ -271,10 +273,51 @@ def test_public_address_transport_blocks_private_dns_and_pins_resolved_ip(monkey
         with pytest.raises(ValueError, match="non-loopback IP"):
             await local_backend.connect_tcp("localhost", 8080)
 
+        # Slow DNS lookup obeys the connect timeout deadline and raises httpcore.ConnectTimeout.
+        def _slow_dns(*_args: Any, **_kwargs: Any) -> list[tuple[Any, ...]]:
+            time.sleep(0.25)
+            return _make_addrinfo(["93.184.216.34"])
+
+        monkeypatch.setattr(socket, "getaddrinfo", _slow_dns)
+        with pytest.raises(httpcore.ConnectTimeout, match="DNS lookup timed out"):
+            await backend.connect_tcp("api.battle.training", 443, timeout=0.05)
+
+        # One shared deadline spans DNS resolution and successive address dial attempts.
+        seen_timeouts: list[float | None] = []
+
+        class _SlowDialBackend:
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> Any:
+                seen_timeouts.append(timeout)
+                await asyncio.sleep(0.06)
+                raise httpcore.ConnectError("first address failed")
+
+            async def sleep(self, seconds: float) -> None:
+                return None
+
+        shared_backend = bt._PublicAddressNetworkBackend(backend=_SlowDialBackend(), allow_insecure_local=False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_a, **_kw: _make_addrinfo(["93.184.216.34", "93.184.216.35"]),
+        )
+        with pytest.raises(httpcore.ConnectTimeout):
+            await shared_backend.connect_tcp("api.battle.training", 443, timeout=0.04)
+        assert len(seen_timeouts) == 1
+        assert seen_timeouts[0] is not None and seen_timeouts[0] <= 0.04
+
     asyncio.run(_exercise())
 
 
-def test_build_streamable_http_client_enforces_tls_no_redirects_and_bearer_auth() -> None:
+def test_build_streamable_http_client_enforces_tls_no_redirects_and_bearer_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def _exercise() -> None:
         async with bt.build_streamable_http_client(api_key="bt_secret_123") as client:
             assert client.follow_redirects is False
@@ -287,6 +330,33 @@ def test_build_streamable_http_client_enforces_tls_no_redirects_and_bearer_auth(
 
         async with bt.build_streamable_http_client(api_key=None) as anon_client:
             assert "authorization" not in anon_client.headers
+
+        # Isolate test from ambient host proxy environment variables (for example ALL_PROXY=socks5://...).
+        for var in (
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        # With trust_env=True and an ambient HTTPS_PROXY, proxy mounts are honored while follow_redirects stays False.
+        monkeypatch.setattr(bt, "getproxies", lambda: {"https": "http://proxy.internal:8080"})
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:8080")
+        async with bt.build_streamable_http_client(trust_env=True) as proxied_client:
+            assert proxied_client.follow_redirects is False
+            assert proxied_client._trust_env is True
+            assert any(str(pattern.pattern).startswith("https://") for pattern in proxied_client._mounts)
+
+        # With trust_env=True and no proxy env vars, connect-time public-IP transport stays active.
+        monkeypatch.setattr(bt, "getproxies", dict)
+        monkeypatch.delenv("HTTPS_PROXY", raising=False)
+        async with bt.build_streamable_http_client(trust_env=True) as direct_env_client:
+            assert isinstance(direct_env_client._transport, bt._PublicAddressHTTPTransport)
 
     asyncio.run(_exercise())
 
@@ -474,6 +544,7 @@ def test_validate_controller_source_js_lexer_and_rules() -> None:
         ("globalThis.controller = { tick(h) { return 1 / fetch('https://evil.example') / 2; } };", "fetch()"),
         ("globalThis.controller = { tick(h) { return {} / eval('1') / 2; } };", "eval()"),
         ("globalThis.controller = { tick(h) { return function() {} / eval('1') / 2; } };", "eval()"),
+        ("globalThis.controller = { tick(h) { const of = 2; return of / eval('1') / 2; } };", "eval()"),
         ("globalThis.controller = { tick(h) { return h.return / WebSocket / 2; } };", "WebSocket"),
     ):
         div_res = bt.validate_controller_source(division_attack, theater="armor")

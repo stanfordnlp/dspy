@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
+from urllib.request import getproxies
 
 import httpcore
 import httpx
@@ -160,7 +161,6 @@ REGEX_PRECEDING_KEYWORDS: frozenset[str] = frozenset(
         "else",
         "yield",
         "await",
-        "of",
     }
 )
 
@@ -417,19 +417,38 @@ class _PublicAddressNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        validated_ips = await asyncio.to_thread(
-            _resolve_validated_ips,
-            host,
-            port,
-            allow_insecure_local=self._allow_insecure_local,
-        )
+        loop = asyncio.get_running_loop()
+        deadline = (loop.time() + timeout) if timeout is not None else None
+
+        def _remaining() -> float | None:
+            if deadline is None:
+                return None
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise httpcore.ConnectTimeout(f"Timed out connecting to {host!r}:{port}.")
+            return remaining
+
+        try:
+            validated_ips = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _resolve_validated_ips,
+                    host,
+                    port,
+                    allow_insecure_local=self._allow_insecure_local,
+                ),
+                timeout=_remaining(),
+            )
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout(f"DNS lookup timed out for {host!r}:{port}.") from exc
+
         last_exc: Exception | None = None
         for resolved_ip in validated_ips:
+            remaining = _remaining()
             try:
                 return await self._backend.connect_tcp(
                     resolved_ip,
                     port,
-                    timeout=timeout,
+                    timeout=remaining,
                     local_address=local_address,
                     socket_options=socket_options,
                 )
@@ -508,7 +527,10 @@ def build_streamable_http_client(
     Enforces TLS verification, disables HTTP redirects (so Bearer tokens are
     never forwarded across origins), sets explicit timeouts, disables ambient
     environment proxy/``.netrc`` reading by default, and installs a connect-time
-    DNS/IP filter rejecting non-public addresses.
+    DNS/IP filter rejecting non-public addresses. When ``trust_env=True`` and an
+    ambient proxy (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``) is configured,
+    proxy routing delegates DNS resolution to the configured proxy while URL
+    allowlisting, TLS verification, and redirect blocking remain enforced.
     """
     if timeout_seconds <= 0 or sse_read_timeout_seconds <= 0:
         raise ValueError("Timeouts must be positive numbers.")
@@ -524,19 +546,20 @@ def build_streamable_http_client(
             pool=timeout_seconds,
         )
     )
-    transport = _PublicAddressHTTPTransport(
-        allow_insecure_local=allow_insecure_local,
-        verify=True,
-        trust_env=trust_env,
-    )
+    use_env_proxy = trust_env and any(k.lower() in ("http", "https", "all") for k in getproxies())
     client_kwargs: dict[str, Any] = {
         "headers": merged_headers,
         "timeout": effective_timeout,
         "verify": True,
         "follow_redirects": False,
         "trust_env": trust_env,
-        "transport": transport,
     }
+    if not use_env_proxy:
+        client_kwargs["transport"] = _PublicAddressHTTPTransport(
+            allow_insecure_local=allow_insecure_local,
+            verify=True,
+            trust_env=trust_env,
+        )
     if auth is not None:
         client_kwargs["auth"] = auth
     return httpx.AsyncClient(**client_kwargs)
@@ -1459,7 +1482,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--trust-env",
         action="store_true",
-        help="Honor ambient HTTP(S)_PROXY / .netrc environment variables.",
+        help="Honor ambient HTTP(S)_PROXY / .netrc environment variables (delegating DNS to any configured proxy).",
     )
     return parser
 
