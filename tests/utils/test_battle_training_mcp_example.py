@@ -7,10 +7,12 @@ import importlib.util
 import json
 import socket
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 import dspy
@@ -161,15 +163,30 @@ def test_validate_mcp_url_enforces_https_and_blocks_ssrf() -> None:
         "https://[::ffff:127.0.0.1]/mcp",
         "https://169.254.169.254/latest/meta-data",
         "https://10.0.0.1/mcp",
+        "https://100.64.0.1/mcp",
+        "https://224.0.0.1/mcp",
+        "https://[64:ff9b::127.0.0.1]/mcp",
         "https://012.0.0.1/mcp",
         "https://8.8.8.8/mcp",
         "https://metadata.google.internal/mcp",
         "https://service.local/mcp",
         "https://intranet/mcp",
+        "https://untrusted.example/mcp",
     ]
     for bad_url in rejected:
         with pytest.raises(ValueError):
             bt.validate_mcp_url(bad_url)
+
+    # Explicit trusted-host allowlist or opt-out still enforces HTTPS and public host rules.
+    assert (
+        bt.validate_mcp_url("https://custom-mcp.example/mcp", allowed_hosts=("custom-mcp.example",))
+        == "https://custom-mcp.example/mcp"
+    )
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        bt.validate_mcp_url("https://other.example/mcp", allowed_hosts=("custom-mcp.example",))
+    assert bt.validate_mcp_url("https://custom-mcp.example/mcp", allowed_hosts=None) == "https://custom-mcp.example/mcp"
+    with pytest.raises(ValueError):
+        bt.validate_mcp_url("https://127.0.0.1/mcp", allowed_hosts=None)
 
     # Loopback opt-in works only for localhost / 127.0.0.1 / ::1.
     assert bt.validate_mcp_url("http://127.0.0.1:8080/mcp", allow_insecure_local=True) == "http://127.0.0.1:8080/mcp"
@@ -181,11 +198,89 @@ def test_validate_mcp_url_enforces_https_and_blocks_ssrf() -> None:
         bt.validate_mcp_url("ftp://localhost/mcp", allow_insecure_local=True)
 
 
+def test_public_address_transport_blocks_private_dns_and_pins_resolved_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Connect-time DNS filter must reject private/loopback/mixed IPs and dial the validated IP."""
+
+    class _RecordingBackend:
+        def __init__(self) -> None:
+            self.dialed: list[tuple[str, int]] = []
+
+        async def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Any = None,
+        ) -> Any:
+            self.dialed.append((host, port))
+            return SimpleNamespace(host=host, port=port)
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    def _make_addrinfo(ips: list[str]) -> list[tuple[Any, ...]]:
+        results: list[tuple[Any, ...]] = []
+        for ip in ips:
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            sockaddr = (ip, 443, 0, 0) if family == socket.AF_INET6 else (ip, 443)
+            results.append((family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr))
+        return results
+
+    async def _exercise() -> None:
+        inner = _RecordingBackend()
+        backend = bt._PublicAddressNetworkBackend(backend=inner, allow_insecure_local=False)
+
+        blocked_dns_cases = [
+            ["127.0.0.1"],
+            ["10.0.0.5"],
+            ["169.254.169.254"],
+            ["100.64.0.1"],
+            ["224.0.0.1"],
+            ["::1"],
+            ["fc00::1"],
+            ["::ffff:127.0.0.1"],
+            ["64:ff9b::127.0.0.1"],
+            ["93.184.216.34", "10.0.0.1"],
+        ]
+        for ips in blocked_dns_cases:
+            monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, _ips=ips, **_kw: _make_addrinfo(_ips))
+            with pytest.raises(ValueError, match="non-public IP"):
+                await backend.connect_tcp("rebind.example", 443)
+        assert inner.dialed == []
+
+        # Public DNS resolution dials the validated IP literal directly (DNS-rebinding safe).
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: _make_addrinfo(["93.184.216.34"]))
+        stream = await backend.connect_tcp("api.battle.training", 443)
+        assert stream.host == "93.184.216.34"
+        assert inner.dialed == [("93.184.216.34", 443)]
+
+        # Unix domain sockets are refused.
+        with pytest.raises(ValueError, match="Unix domain sockets"):
+            await backend.connect_unix_socket("/tmp/fake.sock")
+
+        # Loopback opt-in allows localhost -> 127.0.0.1, but blocks localhost -> non-loopback.
+        local_inner = _RecordingBackend()
+        local_backend = bt._PublicAddressNetworkBackend(backend=local_inner, allow_insecure_local=True)
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: _make_addrinfo(["127.0.0.1"]))
+        local_stream = await local_backend.connect_tcp("localhost", 8080)
+        assert local_stream.host == "127.0.0.1"
+        assert local_inner.dialed == [("127.0.0.1", 8080)]
+
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: _make_addrinfo(["169.254.169.254"]))
+        with pytest.raises(ValueError, match="non-loopback IP"):
+            await local_backend.connect_tcp("localhost", 8080)
+
+    asyncio.run(_exercise())
+
+
 def test_build_streamable_http_client_enforces_tls_no_redirects_and_bearer_auth() -> None:
     async def _exercise() -> None:
         async with bt.build_streamable_http_client(api_key="bt_secret_123") as client:
             assert client.follow_redirects is False
             assert client._trust_env is False
+            assert isinstance(client._transport, bt._PublicAddressHTTPTransport)
+            assert isinstance(client._transport._pool._network_backend, bt._PublicAddressNetworkBackend)
             assert client.headers["authorization"] == "Bearer bt_secret_123"
             assert client.timeout.connect == bt.DEFAULT_TIMEOUT_SECONDS
             assert client.timeout.read == bt.DEFAULT_SSE_READ_TIMEOUT_SECONDS
@@ -199,6 +294,120 @@ def test_build_streamable_http_client_enforces_tls_no_redirects_and_bearer_auth(
         bt.build_auth_headers("bad\r\nheader")
     with pytest.raises(ValueError, match="positive"):
         bt.build_streamable_http_client(timeout_seconds=0)
+
+
+def test_open_battle_training_session_preserves_client_settings_across_transports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify http_client, httpx_client_factory fallback, and fail-closed rejection offline."""
+
+    class _FakeClientSession:
+        def __init__(self, read_stream: Any, write_stream: Any) -> None:
+            self.read_stream = read_stream
+            self.write_stream = write_stream
+            self.initialized = False
+
+        async def __aenter__(self) -> _FakeClientSession:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def initialize(self) -> None:
+            self.initialized = True
+
+    fake_streamable_http = SimpleNamespace()
+    fake_mcp_client = SimpleNamespace(streamable_http=fake_streamable_http)
+    fake_mcp = SimpleNamespace(ClientSession=_FakeClientSession, client=fake_mcp_client)
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
+    monkeypatch.setitem(sys.modules, "mcp.client", fake_mcp_client)
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", fake_streamable_http)
+
+    async def _exercise() -> None:
+        # 1. Modern transport accepting `http_client`.
+        captured_modern: dict[str, Any] = {}
+
+        @asynccontextmanager
+        async def _modern_transport(url: str, *, http_client: httpx.AsyncClient | None = None):
+            captured_modern["url"] = url
+            captured_modern["http_client"] = http_client
+            yield ("read_modern", "write_modern", lambda: None)
+
+        fake_streamable_http.streamable_http_client = _modern_transport
+        async with bt.open_battle_training_session(
+            mcp_url="https://api.battle.training/mcp",
+            api_key="bt_key_modern",
+            timeout_seconds=11.0,
+            sse_read_timeout_seconds=44.0,
+            trust_env=False,
+        ) as session:
+            assert session.initialized is True
+            client = captured_modern["http_client"]
+            assert isinstance(client, httpx.AsyncClient)
+            assert client.follow_redirects is False
+            assert client._trust_env is False
+            assert isinstance(client._transport, bt._PublicAddressHTTPTransport)
+            assert client.headers["authorization"] == "Bearer bt_key_modern"
+            assert client.timeout.connect == 11.0
+            assert client.timeout.read == 44.0
+
+        # 2. Legacy v1 transport lacking `http_client` but supporting `httpx_client_factory`.
+        captured_factory_client: dict[str, Any] = {}
+
+        @asynccontextmanager
+        async def _legacy_factory_transport(
+            url: str,
+            headers: dict[str, str] | None = None,
+            timeout: float = 30.0,
+            sse_read_timeout: float = 300.0,
+            httpx_client_factory: Any = None,
+        ):
+            assert httpx_client_factory is not None
+            factory_timeout = httpx.Timeout(timeout, read=sse_read_timeout)
+            async with httpx_client_factory(
+                headers={**(headers or {}), "X-Transport-Header": "present"},
+                timeout=factory_timeout,
+            ) as created_client:
+                captured_factory_client["url"] = url
+                captured_factory_client["follow_redirects"] = created_client.follow_redirects
+                captured_factory_client["trust_env"] = created_client._trust_env
+                captured_factory_client["transport"] = created_client._transport
+                captured_factory_client["auth"] = created_client.headers.get("authorization")
+                captured_factory_client["extra_header"] = created_client.headers.get("x-transport-header")
+                captured_factory_client["connect_timeout"] = created_client.timeout.connect
+                captured_factory_client["read_timeout"] = created_client.timeout.read
+                yield ("read_legacy", "write_legacy", lambda: None)
+
+        delattr(fake_streamable_http, "streamable_http_client")
+        fake_streamable_http.streamablehttp_client = _legacy_factory_transport
+        async with bt.open_battle_training_session(
+            mcp_url="https://api.battle.training/mcp",
+            api_key="bt_key_legacy",
+            timeout_seconds=12.0,
+            sse_read_timeout_seconds=55.0,
+            trust_env=False,
+        ) as session:
+            assert session.initialized is True
+            assert captured_factory_client["url"] == "https://api.battle.training/mcp"
+            assert captured_factory_client["follow_redirects"] is False
+            assert captured_factory_client["trust_env"] is False
+            assert isinstance(captured_factory_client["transport"], bt._PublicAddressHTTPTransport)
+            assert captured_factory_client["auth"] == "Bearer bt_key_legacy"
+            assert captured_factory_client["extra_header"] == "present"
+            assert captured_factory_client["connect_timeout"] == 12.0
+            assert captured_factory_client["read_timeout"] == 55.0
+
+        # 3. Unsupported transport accepting neither `http_client` nor `httpx_client_factory` fails closed.
+        @asynccontextmanager
+        async def _unsupported_transport(url: str, headers: dict[str, str] | None = None):
+            yield ("r", "w", lambda: None)
+
+        fake_streamable_http.streamablehttp_client = _unsupported_transport
+        with pytest.raises(RuntimeError, match="refusing to open an unhardened connection"):
+            async with bt.open_battle_training_session(mcp_url="https://api.battle.training/mcp"):
+                pytest.fail("Unsupported transport must fail closed before yielding a session.")
+
+    asyncio.run(_exercise())
 
 
 def test_classify_arena_tools_fail_closed_matrix() -> None:
@@ -239,19 +448,67 @@ def test_validate_controller_source_js_lexer_and_rules() -> None:
     assert ok_res.errors == ()
     assert ok_res.warnings == ()
 
-    # Forbidden APIs inside comments or string literals do not trigger false positives.
-    comment_safe = """
+    # Forbidden APIs inside comments, strings, or regex literals do not trigger false positives.
+    comment_safe = r"""
     // require('fs') and fetch('https://example.com') inside a comment
     /* eval('x') and process.exit(1) */
     const label = "fetch() require() WebSocket";
+    const pattern = /WebSocket/;
+    const complexRe = /a\/b[\/]fetch\(/gi;
     globalThis.controller = {
       tick(h) {
-        const msg = `no host call here ${h.rules.terrainSpeed}`;
-        return { msg };
+        if (/eval\(/.test(label)) {
+          return { commands: [] };
+        }
+        const matched = pattern.test(label) || complexRe.test(label);
+        const ratio = (10 / 2) + (6 / 3);
+        const msg = `no host call here ${h.rules.terrainSpeed} ${/XMLHttpRequest/.test(label)}`;
+        return { msg, matched, ratio };
       }
     };
     """
     assert bt.validate_controller_source(comment_safe, theater="armor").ok is True
+
+    # Division operators must NOT hide forbidden APIs between slashes.
+    for division_attack, expected_api in (
+        ("globalThis.controller = { tick(h) { return 1 / fetch('https://evil.example') / 2; } };", "fetch()"),
+        ("globalThis.controller = { tick(h) { return {} / eval('1') / 2; } };", "eval()"),
+        ("globalThis.controller = { tick(h) { return function() {} / eval('1') / 2; } };", "eval()"),
+        ("globalThis.controller = { tick(h) { return h.return / WebSocket / 2; } };", "WebSocket"),
+    ):
+        div_res = bt.validate_controller_source(division_attack, theater="armor")
+        assert div_res.ok is False
+        assert any(expected_api in err for err in div_res.errors)
+
+    # Unterminated regex literals are reported as syntax errors.
+    unterm_re = "globalThis.controller = { tick(h) { const re = /WebSocket\n return h.rules.terrainSpeed; } };"
+    assert any(
+        "Unterminated regular expression literal" in e
+        for e in bt.validate_controller_source(unterm_re, theater="armor").errors
+    )
+
+    # Non-function tick assignments must fail the required-handler check.
+    non_callable_ticks = [
+        "const tick = 0; globalThis.controller = {};",
+        "let tick = null; globalThis.controller = {};",
+        "var tick = '() => {}'; globalThis.controller = {};",
+        "globalThis.controller = { tick: 0 };",
+        "globalThis.controller = {}; globalThis.controller.tick = 42;",
+    ]
+    for bad_tick in non_callable_ticks:
+        bad_tick_res = bt.validate_controller_source(bad_tick, theater="sub")
+        assert bad_tick_res.ok is False
+        assert any("tick" in err for err in bad_tick_res.errors)
+
+    # Function-shaped variable and property tick assignments pass.
+    callable_ticks = [
+        "const tick = (h) => ({ s: h.rules.terrainSpeed }); globalThis.controller = { tick };",
+        "let tick = h => h.rules.terrainSpeed; globalThis.controller = { tick };",
+        "var tick = async function(h) { return h.rules.terrainSpeed; }; globalThis.controller = { tick };",
+        "globalThis.controller = {}; globalThis.controller.tick = (h) => h.rules.terrainSpeed;",
+    ]
+    for good_tick in callable_ticks:
+        assert bt.validate_controller_source(good_tick, theater="armor").ok is True
 
     # Forbidden API inside template literal ${...} interpolation IS caught.
     interp_attack = """

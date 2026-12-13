@@ -4,14 +4,18 @@ Demonstrates how to connect DSPy's ``dspy.Tool.from_mcp_tool`` and ``dspy.ReAct`
 to the public Streamable HTTP MCP server at ``https://api.battle.training/mcp``
 with defense-in-depth defaults:
 
-- Strict HTTPS endpoint validation (rejecting control characters, embedded
-  credentials, fragments, empty DNS labels, raw IP literals including
-  IPv4-mapped IPv6, and local/internal hostnames unless ``allow_insecure_local``
-  is opted in exclusively for loopback test servers).
+- Strict HTTPS endpoint validation (enforcing a trusted-host allowlist by
+  default, rejecting control characters, embedded credentials, fragments, empty
+  DNS labels, raw IP literals including IPv4-mapped IPv6, and local/internal
+  hostnames unless ``allow_insecure_local`` is opted in exclusively for
+  loopback test servers) paired with connect-time DNS resolution and public-IP
+  pinning so DNS rebinding or private-IP records cannot bypass SSRF checks.
 - Hardened ``httpx.AsyncClient`` transport (TLS verification enabled, redirects
   disabled, ``trust_env=False`` by default to avoid ambient ``.netrc`` or proxy
-  credential leaks, explicit connect/read/write/pool timeouts, and optional
-  ``Authorization: Bearer`` header from ``BATTLE_TRAINING_API_KEY``).
+  credential leaks, explicit connect/read/write/pool timeouts, connect-time
+  public-IP enforcement, and optional ``Authorization: Bearer`` header from
+  ``BATTLE_TRAINING_API_KEY``), preserved across both ``http_client`` and
+  ``httpx_client_factory`` MCP transports and failing closed otherwise.
 - Fail-closed least-privilege tool partitioning:
   - 12 public read-only tools enabled by default.
   - ``whoami`` enabled only when an API key is configured.
@@ -41,18 +45,22 @@ import ipaddress
 import json
 import os
 import re
-from collections.abc import AsyncGenerator, Iterable, Sequence
+import socket
+import ssl
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
 
 import dspy
 
 DEFAULT_MCP_URL = "https://api.battle.training/mcp"
+DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset({"api.battle.training"})
 DEFAULT_MODEL = "openai/gpt-4o-mini"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_SSE_READ_TIMEOUT_SECONDS = 120.0
@@ -121,12 +129,42 @@ FORBIDDEN_HOST_API_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Bun host API", re.compile(r"\bBun\s*\.")),
 )
 
-TICK_ENTRY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bfunction\s+tick\s*\("),
-    re.compile(r"\b(?:const|let|var)\s+tick\s*="),
-    re.compile(r"(?:^|[{,;\s])tick\s*\([^)]*\)\s*\{"),
-    re.compile(r"(?:^|[{,;\s])tick\s*:\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"),
+_FUNCTION_EXPR_RE = (
+    r"(?:async\s+)?(?:"
+    r"function(?:\s*\*)?(?:\s+[A-Za-z_$][\w$]*)?\s*\("
+    r"|\([^)]*\)\s*=>"
+    r"|[A-Za-z_$][\w$]*\s*=>"
+    r")"
 )
+
+TICK_ENTRY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bfunction\s*\*?\s*tick\s*\("),
+    re.compile(rf"\b(?:const|let|var)\s+tick\s*=\s*{_FUNCTION_EXPR_RE}"),
+    re.compile(rf"\.\s*tick\s*=\s*{_FUNCTION_EXPR_RE}"),
+    re.compile(r"(?:^|[{,;\s])(?:async\s+)?(?:\*\s*)?tick\s*\([^)]*\)\s*\{"),
+    re.compile(rf"(?:^|[{{,;\s])tick\s*:\s*{_FUNCTION_EXPR_RE}"),
+)
+
+REGEX_PRECEDING_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "in",
+        "instanceof",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+        "do",
+        "else",
+        "yield",
+        "await",
+        "of",
+    }
+)
+
+BLOCK_PRECEDING_KEYWORDS: frozenset[str] = frozenset({"else", "do", "try", "finally"})
 
 CONTROLLER_EXPORT_PATTERN = re.compile(r"\bglobalThis\s*\.\s*controller\b|\bmodule\s*\.\s*exports\b|\bexport\b")
 
@@ -188,30 +226,53 @@ class ControllerValidationResult:
 
 def _is_non_public_ip(host: str) -> bool:
     """Return True if ``host`` parses as a non-public IP literal."""
+    base_host = host.split("%", 1)[0]
     try:
-        addr = ipaddress.ip_address(host)
+        addr = ipaddress.ip_address(base_host)
     except ValueError:
         return False
 
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return not addr.ipv4_mapped.is_global
-    return not addr.is_global
+    if isinstance(addr, ipaddress.IPv6Address):
+        if "%" in host:
+            return True
+        if addr.ipv4_mapped is not None:
+            return _is_non_public_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None and _is_non_public_ip(str(addr.sixtofour)):
+            return True
+        if addr.teredo is not None and any(_is_non_public_ip(str(part)) for part in addr.teredo):
+            return True
+
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
 
 
 def _is_local_ip_or_name(host: str) -> bool:
     """Return True when ``host`` targets loopback or ``localhost``."""
     if host == "localhost":
         return True
+    if "%" in host:
+        return False
     try:
-        return ipaddress.ip_address(host).is_loopback
+        addr = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
 
 
 def validate_mcp_url(
     url: str,
     *,
     allow_insecure_local: bool = False,
+    allowed_hosts: Iterable[str] | None = DEFAULT_ALLOWED_HOSTS,
 ) -> str:
     """Validate a Streamable HTTP MCP endpoint URL with fail-closed SSRF checks.
 
@@ -220,13 +281,18 @@ def validate_mcp_url(
         allow_insecure_local: When True, permits ``http://`` or ``https://``
             pointing exclusively to ``localhost``, ``127.0.0.1``, or ``[::1]``
             for local development or offline integration tests.
+        allowed_hosts: Optional allowlist of trusted public hostnames. Defaults
+            to ``DEFAULT_ALLOWED_HOSTS`` (``{"api.battle.training"}``). Pass an
+            explicit host collection to allow another trusted HTTPS server, or
+            ``None`` to allow any public DNS hostname while still relying on
+            connect-time DNS public-IP enforcement.
 
     Returns:
         The normalized URL string.
 
     Raises:
-        ValueError: If the URL violates scheme, credential, hostname, or IP
-            policy.
+        ValueError: If the URL violates scheme, credential, hostname, allowlist,
+            or IP policy.
     """
     if not isinstance(url, str) or not url.strip():
         raise ValueError("MCP URL must be a non-empty string.")
@@ -274,7 +340,134 @@ def validate_mcp_url(
     if hostname in LOCAL_HOSTNAMES or hostname.endswith((".local", ".internal", ".localhost")) or "." not in hostname:
         raise ValueError(f"MCP URL host {hostname!r} is not a public DNS hostname.")
 
+    if allowed_hosts is not None:
+        normalized_allowed = frozenset(h.strip().lower().rstrip(".") for h in allowed_hosts if h and h.strip())
+        if hostname not in normalized_allowed:
+            allowed_display = ", ".join(sorted(normalized_allowed)) or "none"
+            raise ValueError(f"MCP URL host {hostname!r} is not in allowed_hosts ({allowed_display}).")
+
     return normalized
+
+
+def _resolve_validated_ips(
+    host: str,
+    port: int,
+    *,
+    allow_insecure_local: bool = False,
+) -> tuple[str, ...]:
+    """Resolve ``host`` and verify every IP satisfies the public-only SSRF policy."""
+    normalized_host = host.strip().lower().rstrip(".")
+    if not normalized_host:
+        raise ValueError("MCP URL host must not be empty.")
+    allow_loopback = allow_insecure_local and _is_local_ip_or_name(normalized_host)
+
+    # Check raw IP literals directly without issuing a DNS query.
+    base_host = normalized_host.split("%", 1)[0]
+    try:
+        parsed_ip = ipaddress.ip_address(base_host)
+    except ValueError:
+        parsed_ip = None
+
+    if parsed_ip is not None:
+        if allow_loopback:
+            if not _is_local_ip_or_name(normalized_host):
+                raise ValueError(f"Local MCP URL host {host!r} is not a loopback IP address.")
+            return (str(parsed_ip),)
+        if _is_non_public_ip(normalized_host):
+            raise ValueError(f"MCP URL host {host!r} is a non-public IP address.")
+        raise ValueError("MCP URL must use a public DNS hostname, not a raw IP.")
+
+    infos = socket.getaddrinfo(normalized_host, port, type=socket.SOCK_STREAM)
+    resolved: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_text = str(sockaddr[0])
+        if allow_loopback:
+            if not _is_local_ip_or_name(ip_text):
+                raise ValueError(f"Local MCP URL host {host!r} resolved to non-loopback IP address {ip_text!r}.")
+        elif _is_non_public_ip(ip_text):
+            raise ValueError(f"MCP URL host {host!r} resolved to non-public IP address {ip_text!r}.")
+        if ip_text not in resolved:
+            resolved.append(ip_text)
+
+    if not resolved:
+        raise ValueError(f"MCP URL host {host!r} did not resolve to any IP address.")
+    return tuple(resolved)
+
+
+class _PublicAddressNetworkBackend(httpcore.AsyncNetworkBackend):
+    """``httpcore`` backend that enforces public-only IPs and pins connections to resolved IPs."""
+
+    def __init__(
+        self,
+        *,
+        backend: httpcore.AsyncNetworkBackend,
+        allow_insecure_local: bool = False,
+    ) -> None:
+        self._backend = backend
+        self._allow_insecure_local = allow_insecure_local
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        validated_ips = await asyncio.to_thread(
+            _resolve_validated_ips,
+            host,
+            port,
+            allow_insecure_local=self._allow_insecure_local,
+        )
+        last_exc: Exception | None = None
+        for resolved_ip in validated_ips:
+            try:
+                return await self._backend.connect_tcp(
+                    resolved_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise ValueError("Unix domain sockets are disabled for Streamable HTTP MCP connections.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+class _PublicAddressHTTPTransport(httpx.AsyncHTTPTransport):
+    """``httpx`` transport enforcing connect-time DNS validation and IP pinning."""
+
+    def __init__(
+        self,
+        *,
+        allow_insecure_local: bool = False,
+        verify: ssl.SSLContext | str | bool = True,
+        trust_env: bool = False,
+    ) -> None:
+        super().__init__(verify=verify, trust_env=trust_env)
+        base_backend = getattr(self._pool, "_network_backend", None)
+        if base_backend is None:
+            raise RuntimeError("Underlying httpcore pool did not initialize a network backend.")
+        self._pool._network_backend = _PublicAddressNetworkBackend(
+            backend=base_backend,
+            allow_insecure_local=allow_insecure_local,
+        )
 
 
 def normalize_theater(theater: str | None) -> str | None:
@@ -304,30 +497,78 @@ def build_streamable_http_client(
     api_key: str | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     sse_read_timeout_seconds: float = DEFAULT_SSE_READ_TIMEOUT_SECONDS,
+    allow_insecure_local: bool = False,
     trust_env: bool = False,
+    extra_headers: dict[str, str] | None = None,
+    timeout: httpx.Timeout | None = None,
+    auth: httpx.Auth | None = None,
 ) -> httpx.AsyncClient:
     """Build a hardened ``httpx.AsyncClient`` for Streamable HTTP MCP transport.
 
     Enforces TLS verification, disables HTTP redirects (so Bearer tokens are
-    never forwarded across origins), sets explicit timeouts, and disables
-    ambient environment proxy/``.netrc`` reading by default.
+    never forwarded across origins), sets explicit timeouts, disables ambient
+    environment proxy/``.netrc`` reading by default, and installs a connect-time
+    DNS/IP filter rejecting non-public addresses.
     """
     if timeout_seconds <= 0 or sse_read_timeout_seconds <= 0:
         raise ValueError("Timeouts must be positive numbers.")
-    headers = build_auth_headers(api_key)
-    timeout = httpx.Timeout(
-        connect=timeout_seconds,
-        read=sse_read_timeout_seconds,
-        write=timeout_seconds,
-        pool=timeout_seconds,
+    merged_headers = httpx.Headers(extra_headers or {})
+    merged_headers.update(build_auth_headers(api_key))
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else httpx.Timeout(
+            connect=timeout_seconds,
+            read=sse_read_timeout_seconds,
+            write=timeout_seconds,
+            pool=timeout_seconds,
+        )
     )
-    return httpx.AsyncClient(
-        headers=headers,
-        timeout=timeout,
+    transport = _PublicAddressHTTPTransport(
+        allow_insecure_local=allow_insecure_local,
         verify=True,
-        follow_redirects=False,
         trust_env=trust_env,
     )
+    client_kwargs: dict[str, Any] = {
+        "headers": merged_headers,
+        "timeout": effective_timeout,
+        "verify": True,
+        "follow_redirects": False,
+        "trust_env": trust_env,
+        "transport": transport,
+    }
+    if auth is not None:
+        client_kwargs["auth"] = auth
+    return httpx.AsyncClient(**client_kwargs)
+
+
+def _build_hardened_client_factory(
+    *,
+    api_key: str | None = None,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    sse_read_timeout_seconds: float = DEFAULT_SSE_READ_TIMEOUT_SECONDS,
+    allow_insecure_local: bool = False,
+    trust_env: bool = False,
+) -> Callable[..., httpx.AsyncClient]:
+    """Build an MCP ``httpx_client_factory`` that preserves all hardened settings."""
+
+    def _factory(
+        headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> httpx.AsyncClient:
+        return build_streamable_http_client(
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            sse_read_timeout_seconds=sse_read_timeout_seconds,
+            allow_insecure_local=allow_insecure_local,
+            trust_env=trust_env,
+            extra_headers=headers,
+            timeout=timeout,
+            auth=auth,
+        )
+
+    return _factory
 
 
 def classify_arena_tools(
@@ -381,11 +622,13 @@ def classify_arena_tools(
 
 
 def strip_js_comments_and_strings(source: str) -> tuple[str, list[str]]:
-    """Strip JS comments, strings, and template text while checking syntax.
+    """Strip JS comments, strings, templates, and regex literals while checking syntax.
 
-    Replaces comment bodies and literal text with spaces so downstream checks
-    inspect executable JavaScript rather than prose or strings. Expressions
-    inside template literal interpolations (``${...}``) remain visible as code.
+    Replaces comment bodies, string/template text, and regular-expression
+    literals with spaces so downstream checks inspect executable JavaScript
+    rather than prose or literal patterns. Expressions inside template literal
+    interpolations (``${...}``) remain visible as code, and division operators
+    (``/``) stay visible so forbidden calls between slashes cannot be hidden.
 
     Returns:
         A tuple of ``(code_only_text, syntax_errors)``.
@@ -395,9 +638,16 @@ def strip_js_comments_and_strings(source: str) -> tuple[str, list[str]]:
     i = 0
     n = len(source)
     template_brace_depths: list[int] = []
+    paren_stack: list[tuple[bool, bool]] = []
+    brace_is_block: list[bool] = []
+    regex_allowed = True
+    brace_can_be_block = True
+    last_ident = ""
+    after_dot = False
 
-    def consume_template_body(pos: int) -> tuple[int, bool]:
+    def consume_template_body(pos: int) -> tuple[int, bool, bool]:
         closed = False
+        entered_interp = False
         while pos < n:
             cur = source[pos]
             if cur == "\\":
@@ -408,6 +658,7 @@ def strip_js_comments_and_strings(source: str) -> tuple[str, list[str]]:
                 template_brace_depths.append(1)
                 pos += 2
                 closed = True
+                entered_interp = True
                 break
             if cur == "`":
                 pos += 1
@@ -416,11 +667,16 @@ def strip_js_comments_and_strings(source: str) -> tuple[str, list[str]]:
             if cur == "\n":
                 out.append("\n")
             pos += 1
-        return pos, closed
+        return pos, closed, entered_interp
 
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
+
+        if ch in (" ", "\t", "\r", "\n", "\f", "\v"):
+            out.append(ch)
+            i += 1
+            continue
 
         if ch == "/" and nxt == "/":
             out.append(" ")
@@ -466,35 +722,193 @@ def strip_js_comments_and_strings(source: str) -> tuple[str, list[str]]:
             if not closed:
                 errors.append(f"Unterminated string literal ({quote}).")
                 break
+            regex_allowed = False
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
             continue
 
         if ch == "`":
             out.append(" ")
-            i, closed = consume_template_body(i + 1)
+            i, closed, entered_interp = consume_template_body(i + 1)
             if not closed:
                 errors.append("Unterminated template literal (`).")
                 break
+            regex_allowed = entered_interp
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
             continue
 
-        if template_brace_depths:
-            if ch == "{":
-                template_brace_depths[-1] += 1
-                out.append(ch)
-                i += 1
-                continue
-            if ch == "}":
-                template_brace_depths[-1] -= 1
-                if template_brace_depths[-1] == 0:
-                    template_brace_depths.pop()
-                    out.append(" ")
-                    i, closed = consume_template_body(i + 1)
-                    if not closed:
-                        errors.append("Unterminated template literal (`).")
+        if ch == "/" and regex_allowed:
+            i += 1
+            in_char_class = False
+            closed = False
+            while i < n:
+                cur = source[i]
+                if cur in ("\n", "\r"):
+                    break
+                if cur == "\\":
+                    if i + 1 >= n or source[i + 1] in ("\n", "\r"):
                         break
+                    i += 2
                     continue
+                if cur == "[":
+                    in_char_class = True
+                    i += 1
+                    continue
+                if cur == "]":
+                    in_char_class = False
+                    i += 1
+                    continue
+                if cur == "/" and not in_char_class:
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                errors.append("Unterminated regular expression literal (/).")
+                break
+            while i < n and source[i].isalpha():
+                i += 1
+            out.append(" ")
+            regex_allowed = False
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == "{":
+            if template_brace_depths:
+                template_brace_depths[-1] += 1
+            brace_is_block.append(brace_can_be_block)
+            out.append(ch)
+            i += 1
+            regex_allowed = True
+            brace_can_be_block = True
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == "}":
+            if template_brace_depths and template_brace_depths[-1] == 1:
+                template_brace_depths.pop()
+                out.append(" ")
+                i, closed, entered_interp = consume_template_body(i + 1)
+                if not closed:
+                    errors.append("Unterminated template literal (`).")
+                    break
+                regex_allowed = entered_interp
+                brace_can_be_block = False
+                last_ident = ""
+                after_dot = False
+                continue
+            if template_brace_depths:
+                template_brace_depths[-1] -= 1
+            was_block = brace_is_block.pop() if brace_is_block else False
+            out.append(ch)
+            i += 1
+            regex_allowed = was_block
+            brace_can_be_block = was_block
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (source[i].isalnum() or source[i] in ("_", "$")):
+                i += 1
+            ident = source[start:i]
+            out.append(ident)
+            if not after_dot and ident in REGEX_PRECEDING_KEYWORDS:
+                regex_allowed = True
+            else:
+                regex_allowed = False
+            brace_can_be_block = (not after_dot) and (ident in BLOCK_PRECEDING_KEYWORDS)
+            last_ident = "" if after_dot else ident
+            after_dot = False
+            continue
+
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (source[i].isalnum() or source[i] in (".", "_")):
+                if source[i] in ("e", "E") and i + 1 < n and source[i + 1] in ("+", "-"):
+                    i += 2
+                    continue
+                i += 1
+            out.append(source[start:i])
+            regex_allowed = False
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == "=" and nxt == ">":
+            out.append("=>")
+            i += 2
+            regex_allowed = True
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch in ("+", "-") and nxt == ch:
+            out.append(ch + nxt)
+            i += 2
+            regex_allowed = False
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == "(":
+            is_regex_header = last_ident in ("if", "while", "for", "with")
+            is_block_header = is_regex_header or last_ident == "catch"
+            paren_stack.append((is_regex_header, is_block_header))
+            out.append(ch)
+            i += 1
+            regex_allowed = True
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == ")":
+            is_regex_header, is_block_header = paren_stack.pop() if paren_stack else (False, False)
+            regex_allowed = is_regex_header
+            out.append(ch)
+            i += 1
+            brace_can_be_block = is_block_header
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == "]":
+            out.append(ch)
+            i += 1
+            regex_allowed = False
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = False
+            continue
+
+        if ch == ".":
+            out.append(ch)
+            i += 1
+            regex_allowed = False
+            brace_can_be_block = False
+            last_ident = ""
+            after_dot = True
+            continue
 
         out.append(ch)
         i += 1
+        regex_allowed = True
+        brace_can_be_block = ch == ";"
+        last_ident = ""
+        after_dot = False
 
     if template_brace_depths and not errors:
         errors.append("Unterminated template literal interpolation (${...}).")
@@ -758,12 +1172,16 @@ async def open_battle_training_session(
     sse_read_timeout_seconds: float = DEFAULT_SSE_READ_TIMEOUT_SECONDS,
     init_timeout_seconds: float = DEFAULT_INIT_TIMEOUT_SECONDS,
     allow_insecure_local: bool = False,
+    allowed_hosts: Iterable[str] | None = DEFAULT_ALLOWED_HOSTS,
     trust_env: bool = False,
 ) -> AsyncGenerator[Any, None]:
     """Open an initialized Streamable HTTP MCP session (compatible with MCP v1 & v2)."""
+    if timeout_seconds <= 0 or sse_read_timeout_seconds <= 0 or init_timeout_seconds <= 0:
+        raise ValueError("Timeouts must be positive numbers.")
     validated_url = validate_mcp_url(
         mcp_url,
         allow_insecure_local=allow_insecure_local,
+        allowed_hosts=allowed_hosts,
     )
     from mcp import ClientSession
     from mcp.client import streamable_http
@@ -776,23 +1194,41 @@ async def open_battle_training_session(
     if transport_fn is None:
         raise RuntimeError("Installed 'mcp' package does not expose a Streamable HTTP client.")
 
-    async with build_streamable_http_client(
-        api_key=api_key,
-        timeout_seconds=timeout_seconds,
-        sse_read_timeout_seconds=sse_read_timeout_seconds,
-        trust_env=trust_env,
-    ) as http_client:
-        sig = inspect.signature(transport_fn)
-        if "http_client" in sig.parameters:
-            transport_cm = transport_fn(validated_url, http_client=http_client)
-        else:
-            transport_cm = transport_fn(
-                validated_url,
-                headers=build_auth_headers(api_key) or None,
-                timeout=timeout_seconds,
-                sse_read_timeout=sse_read_timeout_seconds,
-            )
-        async with transport_cm as streams:
+    sig = inspect.signature(transport_fn)
+    if "http_client" in sig.parameters:
+        async with build_streamable_http_client(
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            sse_read_timeout_seconds=sse_read_timeout_seconds,
+            allow_insecure_local=allow_insecure_local,
+            trust_env=trust_env,
+        ) as http_client:
+            async with transport_fn(validated_url, http_client=http_client) as streams:
+                read_stream, write_stream = streams[0], streams[1]
+                async with ClientSession(read_stream, write_stream) as session:
+                    await asyncio.wait_for(
+                        session.initialize(),
+                        timeout=init_timeout_seconds,
+                    )
+                    yield session
+        return
+
+    if "httpx_client_factory" in sig.parameters:
+        client_factory = _build_hardened_client_factory(
+            api_key=api_key,
+            timeout_seconds=timeout_seconds,
+            sse_read_timeout_seconds=sse_read_timeout_seconds,
+            allow_insecure_local=allow_insecure_local,
+            trust_env=trust_env,
+        )
+        transport_kwargs: dict[str, Any] = {"httpx_client_factory": client_factory}
+        if "headers" in sig.parameters:
+            transport_kwargs["headers"] = build_auth_headers(api_key) or None
+        if "timeout" in sig.parameters:
+            transport_kwargs["timeout"] = timeout_seconds
+        if "sse_read_timeout" in sig.parameters:
+            transport_kwargs["sse_read_timeout"] = sse_read_timeout_seconds
+        async with transport_fn(validated_url, **transport_kwargs) as streams:
             read_stream, write_stream = streams[0], streams[1]
             async with ClientSession(read_stream, write_stream) as session:
                 await asyncio.wait_for(
@@ -800,6 +1236,12 @@ async def open_battle_training_session(
                     timeout=init_timeout_seconds,
                 )
                 yield session
+        return
+
+    raise RuntimeError(
+        "Installed 'mcp' Streamable HTTP client accepts neither 'http_client' nor "
+        "'httpx_client_factory'; refusing to open an unhardened connection."
+    )
 
 
 class BattleTrainingTask(dspy.Signature):
@@ -856,6 +1298,7 @@ async def run_probe(
     theater: str = "armor",
     validate_starter: str | None = None,
     allow_insecure_local: bool = False,
+    allowed_hosts: Iterable[str] | None = DEFAULT_ALLOWED_HOSTS,
     trust_env: bool = False,
 ) -> dict[str, Any]:
     """Run a keyless Streamable HTTP probe against ``battle.training``.
@@ -871,6 +1314,7 @@ async def run_probe(
         mcp_url=mcp_url,
         api_key=api_key,
         allow_insecure_local=allow_insecure_local,
+        allowed_hosts=allowed_hosts,
         trust_env=trust_env,
     ) as session:
         tools, partition, gate = await load_battle_training_tools(
@@ -884,6 +1328,7 @@ async def run_probe(
             "mcp_url": validate_mcp_url(
                 mcp_url,
                 allow_insecure_local=allow_insecure_local,
+                allowed_hosts=allowed_hosts,
             ),
             "default_theater": normalized_theater,
             "partition": partition.to_dict(),
@@ -923,6 +1368,7 @@ async def run_agent(
     theater: str = "armor",
     max_iters: int = 8,
     allow_insecure_local: bool = False,
+    allowed_hosts: Iterable[str] | None = DEFAULT_ALLOWED_HOSTS,
     trust_env: bool = False,
 ) -> dspy.Prediction:
     """Connect to battle.training over Streamable HTTP and run a ``dspy.ReAct`` agent."""
@@ -934,6 +1380,7 @@ async def run_agent(
         mcp_url=mcp_url,
         api_key=api_key,
         allow_insecure_local=allow_insecure_local,
+        allowed_hosts=allowed_hosts,
         trust_env=trust_env,
     ) as session:
         tools, _, _ = await load_battle_training_tools(
@@ -999,6 +1446,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Maximum dspy.ReAct reasoning iterations (default: 8).",
     )
     parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Trusted HTTPS MCP hostname(s) to allow (repeatable; defaults to api.battle.training).",
+    )
+    parser.add_argument(
         "--allow-insecure-local",
         action="store_true",
         help="Allow http://localhost or 127.0.0.1 for local MCP testing only.",
@@ -1015,6 +1468,7 @@ async def _async_main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     api_key = os.environ.get("BATTLE_TRAINING_API_KEY")
+    allowed_hosts = tuple(args.allowed_host) if args.allowed_host else DEFAULT_ALLOWED_HOSTS
 
     if args.probe:
         report = await run_probe(
@@ -1024,6 +1478,7 @@ async def _async_main(argv: Sequence[str] | None = None) -> int:
             theater=args.theater,
             validate_starter=args.validate_starter,
             allow_insecure_local=args.allow_insecure_local,
+            allowed_hosts=allowed_hosts,
             trust_env=args.trust_env,
         )
         print(json.dumps(report, indent=2))
@@ -1038,6 +1493,7 @@ async def _async_main(argv: Sequence[str] | None = None) -> int:
         theater=args.theater,
         max_iters=args.max_iters,
         allow_insecure_local=args.allow_insecure_local,
+        allowed_hosts=allowed_hosts,
         trust_env=args.trust_env,
     )
     print(prediction.response)

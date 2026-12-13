@@ -14,14 +14,15 @@ No API key is required for read-only probing (`--probe`). To run the full `dspy.
 
 ## Architecture & Security Controls
 
-1. **Strict HTTPS Endpoint Validation (`validate_mcp_url`)**
-   - Enforces `https://` and rejects control characters, embedded credentials, URL fragments, empty DNS labels, raw IP literals (including IPv4-mapped IPv6 and octal-ambiguous IPv4), and local/internal hostnames (`localhost`, `.local`, `.internal`, cloud metadata hosts).
+1. **Strict HTTPS Endpoint Validation & Connect-Time DNS Pinning (`validate_mcp_url`, `_PublicAddressHTTPTransport`)**
+   - Enforces `https://`, restricts endpoints to `DEFAULT_ALLOWED_HOSTS` (`api.battle.training`, overridable via `allowed_hosts` / `--allowed-host`), and rejects control characters, embedded credentials, URL fragments, empty DNS labels, raw IP literals (including IPv4-mapped IPv6, multicast, NAT64, and octal-ambiguous IPv4), and local/internal hostnames (`localhost`, `.local`, `.internal`, cloud metadata hosts).
+   - Resolves DNS at connect time, rejects any non-public resolved IP address, and connects directly to the validated IP (preventing DNS-rebinding SSRF while keeping TLS SNI/certificate verification on the original hostname).
    - Permits `http://localhost` or loopback IPs only when `allow_insecure_local=True` is passed explicitly for local test servers.
 
 2. **Hardened Streamable HTTP Transport (`build_streamable_http_client`, `open_battle_training_session`)**
-   - Configures an explicit `httpx.AsyncClient(verify=True, follow_redirects=False, trust_env=False, timeout=httpx.Timeout(...))` so redirects and ambient `.netrc`/proxy settings never leak credentials across origins.
+   - Configures an explicit `httpx.AsyncClient(verify=True, follow_redirects=False, trust_env=False, timeout=httpx.Timeout(...), transport=_PublicAddressHTTPTransport(...))` so redirects, ambient `.netrc`/proxy settings, and private DNS responses never leak credentials or reach internal services.
    - Passes optional `BATTLE_TRAINING_API_KEY` exclusively via the `Authorization: Bearer` header.
-   - Supports both MCP SDK v1 and v2 Streamable HTTP transports (`streamable_http_client`).
+   - Supports both MCP SDK v1 (`httpx_client_factory`) and v2 (`http_client`) Streamable HTTP transports while preserving all client hardening settings, and fails closed on transports that accept neither.
 
 3. **Fail-Closed Least-Privilege Tool Partitioning (`classify_arena_tools`, `load_battle_training_tools`)**
    - **12 public read-only tools** are enabled by default (`get_started`, `controller_api`, `get_starter`, `get_starter_sub`, `get_rules`, `get_bot`, `get_ladder`, `list_matches`, `get_match`, `list_ladders`, `get_cup`, `get_live`).
@@ -32,7 +33,7 @@ No API key is required for read-only probing (`--probe`). To run the full `dspy.
    - Theater-scoped read tools (`controller_api`, `get_starter`, `get_rules`) optionally bind a default `--theater` (`armor`, `sub`, `air`, or `space`).
 
 4. **Deterministic Local Controller Preflight & Upload Gate (`validate_controller_source`, `ControllerUploadGate`)**
-   - Exposes `validate_battle_controller` as a local `dspy.Tool` backed by a comment-, string-, and template-literal-aware JavaScript scanner checking the 262,144-byte arena cap, required `tick(...)` handler, forbidden isolated-VM host APIs, and Season 3 Armor `terrainSpeed` usage.
+   - Exposes `validate_battle_controller` as a local `dspy.Tool` backed by a comment-, string-, template-, and regex-literal-aware JavaScript scanner checking the 262,144-byte arena cap, required callable `tick(...)` handler, forbidden isolated-VM host APIs, and Season 3 Armor `terrainSpeed` usage.
    - Wraps `upload_version` so uploads are denied with `PermissionError` unless the exact SHA-256 digest of `source` passed `validate_battle_controller` in the current session.
 
 ## Keyless Live Probe
