@@ -1,3 +1,4 @@
+import contextvars
 import queue
 import threading
 import time
@@ -41,7 +42,8 @@ class Unbatchify:
             The output corresponding to the input_item after processing through batch_fn.
         """
         future = Future()
-        self.input_queue.put((input_item, future))
+        ctx = contextvars.copy_context()
+        self.input_queue.put((input_item, future, ctx))
         try:
             result = future.result()
         except Exception as e:
@@ -55,19 +57,24 @@ class Unbatchify:
         while not self.stop_event.is_set():
             batch = []
             futures = []
+            contexts = []
             start_time = time.time()
             while len(batch) < self.max_batch_size and (time.time() - start_time) < self.max_wait_time:
                 remaining_time = self.max_wait_time - (time.time() - start_time)
                 try:
-                    input_item, future = self.input_queue.get(timeout=max(remaining_time, 0))
+                    input_item, future, ctx = self.input_queue.get(timeout=max(remaining_time, 0))
                     batch.append(input_item)
                     futures.append(future)
+                    contexts.append(ctx)
                 except queue.Empty:
                     break
 
             if batch:
                 try:
-                    outputs = self.batch_fn(batch)
+                    # Run the batch in the first caller's context so contextvars
+                    # (e.g. dspy.context overrides and ACTIVE_CALL_ID) propagate
+                    # without splitting batches on per-call contextvars.
+                    outputs = contexts[0].run(self.batch_fn, batch)
                     for output, future in zip(outputs, futures, strict=False):
                         future.set_result(output)
                 except Exception as e:
@@ -79,7 +86,7 @@ class Unbatchify:
         # Clean up remaining items when stopping
         while True:
             try:
-                _, future = self.input_queue.get_nowait()
+                _, future, _ = self.input_queue.get_nowait()
                 future.set_exception(RuntimeError("Unbatchify is closed"))
             except queue.Empty:
                 break

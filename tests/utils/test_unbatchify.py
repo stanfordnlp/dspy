@@ -1,3 +1,4 @@
+import contextvars
 import queue
 import threading
 import time
@@ -18,7 +19,7 @@ def simple_batch_processor(batch):
 def submit(self, input_item: any) -> Future:
     """Submits an item for processing and returns a Future."""
     future = Future()
-    self.input_queue.put((input_item, future))
+    self.input_queue.put((input_item, future, contextvars.copy_context()))
     return future
 
 
@@ -113,3 +114,32 @@ def test_unbatchify_honors_max_wait_time_under_trickling_input(monkeypatch):
     # The arrival at 16 belongs to the next window. Re-arming the full timeout
     # would instead include it in the first batch and flush that batch at 16.
     assert batches == [([1, 2], 10.0), ([3], 20.0)]
+
+
+def test_unbatchify_preserves_contextvars():
+    """Caller contextvars propagate to the worker thread without disabling batching."""
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("test_var", default="unset")
+    seen_contexts = []
+
+    def process(batch):
+        seen_contexts.append((list(batch), var.get()))
+        return [f"{item}:{var.get()}" for item in batch]
+
+    with Unbatchify(batch_fn=process, max_batch_size=2, max_wait_time=0.5) as unbatcher:
+        token = var.set("caller-ctx")
+        try:
+            assert unbatcher("single") == "single:caller-ctx"
+        finally:
+            var.reset(token)
+
+        assert seen_contexts[-1] == (["single"], "caller-ctx")
+
+        token = var.set("batched-ctx")
+        try:
+            f1 = unbatcher.submit("a")
+            f2 = unbatcher.submit("b")
+        finally:
+            var.reset(token)
+
+        assert [f1.result(timeout=2), f2.result(timeout=2)] == ["a:batched-ctx", "b:batched-ctx"]
+        assert seen_contexts[-1] == (["a", "b"], "batched-ctx")

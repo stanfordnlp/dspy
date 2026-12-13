@@ -575,3 +575,44 @@ def test_retriever_callbacks(monkeypatch):
     ]
     assert global_callback.calls[2]["inputs"] == {"query": "query", "k": 1, "simplify": True}
     assert global_callback.calls[3]["outputs"] == ["doc"]
+
+
+def test_retriever_embeddings_preserves_caller_context():
+    class RecordingCallback(BaseCallback):
+        def __init__(self):
+            self.events = []
+
+        def on_module_start(self, call_id, instance, inputs):
+            self.events.append(("module_start", call_id, ACTIVE_CALL_ID.get()))
+
+        def on_embedding_start(self, call_id, instance, inputs):
+            self.events.append(("embedding_start", call_id, ACTIVE_CALL_ID.get(), inputs["inputs"]))
+
+    def embed(texts):
+        return np.array([[1.0, 0.0] if "cat" in text else [0.0, 1.0] for text in texts])
+
+    retriever = dspy.retrievers.Embeddings(
+        corpus=["cat", "dog"],
+        embedder=dspy.Embedder(embed, caching=False),
+        k=1,
+    )
+
+    context_cb = RecordingCallback()
+    with dspy.context(callbacks=[context_cb]):
+        retriever("cat")
+
+    assert [event[0] for event in context_cb.events] == ["module_start", "embedding_start"]
+    module_call_id = context_cb.events[0][1]
+    assert context_cb.events[1][2] == module_call_id
+    assert context_cb.events[1][3] == ["cat"]
+
+    global_cb = RecordingCallback()
+    register_callback(global_cb)
+    try:
+        retriever("cat")
+    finally:
+        unregister_callback(global_cb)
+
+    assert [event[0] for event in global_cb.events] == ["module_start", "embedding_start"]
+    assert global_cb.events[1][2] == global_cb.events[0][1]
+    assert global_cb.events[1][3] == ["cat"]
