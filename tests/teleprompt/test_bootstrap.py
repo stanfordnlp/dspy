@@ -27,6 +27,12 @@ def test_bootstrap_initialization():
     assert bootstrap.metric == simple_metric, "Metric not correctly initialized"
 
 
+def test_bootstrap_empty_trainset_raises():
+    bootstrap = BootstrapFewShot(metric=simple_metric)
+    with pytest.raises(ValueError, match="Trainset cannot be empty"):
+        bootstrap.compile(Predict("input -> output"), trainset=[])
+
+
 def lookup():
     return "ready"
 
