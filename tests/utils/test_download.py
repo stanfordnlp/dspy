@@ -81,3 +81,34 @@ def test_download_does_not_clobber_existing_tmp_file(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_download_long_filename_succeeds(tmp_path, monkeypatch):
+    payload = b'{"ok": true}\n'
+    long_name = "a" * 244 + ".jsonl"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.chdir(tmp_path)
+        download(f"http://127.0.0.1:{server.server_port}/{long_name}")
+        assert (tmp_path / long_name).read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()

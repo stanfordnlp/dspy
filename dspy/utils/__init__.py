@@ -34,7 +34,7 @@ def download(url):
                 tempfile.NamedTemporaryFile(
                     mode="wb",
                     dir=tmp_dir,
-                    prefix=f".{filename}.",
+                    prefix=".download.",
                     suffix=".tmp",
                     delete=False,
                 ) as f,
