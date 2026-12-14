@@ -100,6 +100,7 @@ dspy = ["primitives/*.js"]
 
 [project.urls]
 homepage = "https://github.com/stanfordnlp/dspy"
+changelog = "https://github.com/stanfordnlp/dspy/blob/main/CHANGELOG.md"
 
 [tool.coverage.run]
 branch = true
