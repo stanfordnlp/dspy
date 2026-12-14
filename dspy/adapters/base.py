@@ -4,6 +4,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Any, get_origin
 
+# Initialize lm15 before its submodules when clients and adapters load concurrently.
+from dspy.lm15 import Message, Request, Response, TextPart  # isort: skip
 from dspy._vendor.lm15.providers.common import MEDIA_KINDS
 from dspy._vendor.lm15.serde import continuation_to_dict
 from dspy._vendor.lm15.types import Part, ToolResultPart
@@ -18,7 +20,6 @@ from dspy.clients.call_result import response_text
 from dspy.clients.capabilities import tool_result_media, with_capability_planning
 from dspy.clients.requests import build_request
 from dspy.dsp.utils.settings import settings
-from dspy.lm15 import Message, Request, Response, TextPart
 from dspy.signatures.signature import Signature
 from dspy.utils.callback import BaseCallback, with_callbacks
 from dspy.utils.exceptions import AdapterParseError
