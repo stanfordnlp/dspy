@@ -11,6 +11,22 @@ from dspy.utils.unbatchify import Unbatchify
 np = require("numpy")
 
 
+def _embeddings_context_key() -> tuple[tuple[str, Any], ...]:
+    """Return a hashable key for active dspy.context overrides to isolate incompatible callers."""
+    from dspy.dsp.utils.settings import thread_local_overrides
+
+    overrides = thread_local_overrides.get()
+    if not overrides:
+        return ()
+    return tuple(
+        (
+            k,
+            tuple(id(item) for item in v) if isinstance(v, list) else id(v),
+        )
+        for k, v in sorted(overrides.items())
+    )
+
+
 class Embeddings:
     """DSPy Embeddings retriever.
 
@@ -41,7 +57,7 @@ class Embeddings:
         self.corpus_embeddings = self._normalize(self.corpus_embeddings) if self.normalize else self.corpus_embeddings
 
         self.index = self._build_faiss() if len(corpus) >= brute_force_threshold else None
-        self.search_fn = Unbatchify(self._batch_forward)
+        self.search_fn = Unbatchify(self._batch_forward, context_key=_embeddings_context_key)
 
     @with_callbacks
     def __call__(self, query: str):
@@ -244,7 +260,7 @@ class Embeddings:
         # Create a minimal instance without triggering embedding computation
         instance = cls.__new__(cls)
         # Initialize the search function (required since we bypassed __init__)
-        instance.search_fn = Unbatchify(instance._batch_forward)
+        instance.search_fn = Unbatchify(instance._batch_forward, context_key=_embeddings_context_key)
         instance.load(path, embedder)
         return instance
 

@@ -19,7 +19,8 @@ def simple_batch_processor(batch):
 def submit(self, input_item: any) -> Future:
     """Submits an item for processing and returns a Future."""
     future = Future()
-    self.input_queue.put((input_item, future, contextvars.copy_context()))
+    key = self.context_key() if self.context_key is not None else None
+    self.input_queue.put((input_item, future, contextvars.copy_context(), key))
     return future
 
 
@@ -143,3 +144,32 @@ def test_unbatchify_preserves_contextvars():
 
         assert [f1.result(timeout=2), f2.result(timeout=2)] == ["a:batched-ctx", "b:batched-ctx"]
         assert seen_contexts[-1] == (["a", "b"], "batched-ctx")
+
+
+def test_unbatchify_splits_batches_by_context_key():
+    """Callers with different context_key values must not share a batch or context."""
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("test_split_var", default="unset")
+    seen_batches = []
+
+    def process(batch):
+        seen_batches.append((list(batch), var.get()))
+        return [f"{item}:{var.get()}" for item in batch]
+
+    with Unbatchify(batch_fn=process, max_batch_size=4, max_wait_time=0.5, context_key=var.get) as unbatcher:
+        t1 = var.set("ctx-1")
+        try:
+            f1 = unbatcher.submit("q1")
+            f3 = unbatcher.submit("q3")
+        finally:
+            var.reset(t1)
+
+        t2 = var.set("ctx-2")
+        try:
+            f2 = unbatcher.submit("q2")
+        finally:
+            var.reset(t2)
+
+        assert f1.result(timeout=2) == "q1:ctx-1"
+        assert f2.result(timeout=2) == "q2:ctx-2"
+        assert f3.result(timeout=2) == "q3:ctx-1"
+        assert seen_batches == [(["q1", "q3"], "ctx-1"), (["q2"], "ctx-2")]

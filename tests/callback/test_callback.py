@@ -616,3 +616,45 @@ def test_retriever_embeddings_preserves_caller_context():
     assert [event[0] for event in global_cb.events] == ["module_start", "embedding_start"]
     assert global_cb.events[1][2] == global_cb.events[0][1]
     assert global_cb.events[1][3] == ["cat"]
+
+
+def test_retriever_embeddings_isolates_distinct_context_callbacks():
+    class RecordingCallback(BaseCallback):
+        def __init__(self):
+            self.queries = []
+
+        def on_embedding_start(self, call_id, instance, inputs):
+            self.queries.append(list(inputs["inputs"]))
+
+    def embed(texts):
+        return np.array([[1.0, 0.0] if "cat" in text else [0.0, 1.0] for text in texts])
+
+    retriever = dspy.retrievers.Embeddings(
+        corpus=["cat", "dog"],
+        embedder=dspy.Embedder(embed, caching=False),
+        k=1,
+    )
+
+    cb1 = RecordingCallback()
+    cb2 = RecordingCallback()
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run_query(cb, query):
+        try:
+            with dspy.context(callbacks=[cb]):
+                barrier.wait(timeout=2)
+                retriever(query)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_query, args=(cb1, "cat"))
+    t2 = threading.Thread(target=run_query, args=(cb2, "dog"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not errors
+    assert cb1.queries == [["cat"]]
+    assert cb2.queries == [["dog"]]
