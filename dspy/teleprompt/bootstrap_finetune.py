@@ -72,7 +72,14 @@ class BootstrapFinetune(FinetuneTeleprompter):
         teachers = [prepare_teacher(student, t) for t in teachers]
         num_threads = self.num_threads or dspy.settings.num_threads
         for t in teachers:
-            trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
+            tagged_preds = t.predictors()
+            for p in tagged_preds:
+                p._trace_predictor_id = id(p)
+            try:
+                trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
+            finally:
+                for p in tagged_preds:
+                    p.__dict__.pop("_trace_predictor_id", None)
 
         logger.info("Preparing the train data...")
         key_to_data = {}
@@ -190,7 +197,10 @@ class BootstrapFinetune(FinetuneTeleprompter):
                 if pred_ind is None:
                     matches = True
                 elif target_preds is not None:
-                    matches = any(trace_pred is tp for tp in target_preds)
+                    matches = any(
+                        trace_pred is tp or getattr(trace_pred, "_trace_predictor_id", None) == id(tp)
+                        for tp in target_preds
+                    )
                 else:
                     matches = trace_pred_ind == pred_ind
                 if matches:

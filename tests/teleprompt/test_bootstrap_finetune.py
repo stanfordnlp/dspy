@@ -164,11 +164,51 @@ def test_prepare_finetune_data_same_signature_matches_identity_only():
 
 
 def test_bootstrap_finetune_compile_with_teacher_none():
+    lm = DummyLM([{"output": "ok"}])
     student = SimpleModule("input -> output")
-    student.set_lm(DummyLM([{"output": "ok"}]))
-    trainset = [dspy.Example(input="hi").with_inputs("input")]
+    student.set_lm(lm)
+    trainset = [dspy.Example(input="hi", output="ok").with_inputs("input")]
 
     bootstrap = BootstrapFinetune(metric=simple_metric, multitask=False, num_threads=1)
-    compiled = bootstrap.compile(student, trainset=trainset, teacher=None)
+    with patch.object(bootstrap, "finetune_lms", return_value={(lm, 0): lm}) as mock_finetune:
+        compiled = bootstrap.compile(student, trainset=trainset, teacher=None)
     assert compiled is not None
+    assert len(mock_finetune.call_args.args[0][(lm, 0)]["train_data"]) == 1
+
+
+def test_bootstrap_finetune_compile_with_best_of_n_wrapper():
+    class TwoPredictorModule(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.p0 = Predict("input -> output")
+            self.p1 = Predict("input -> output")
+
+        def forward(self, input):
+            if input == "skip_p0":
+                return self.p1(input=input)
+            return self.p0(input=input)
+
+    lm = DummyLM([{"output": "ok"}])
+    student = dspy.BestOfN(
+        module=TwoPredictorModule(),
+        N=1,
+        reward_fn=lambda args, pred: 1.0,
+        threshold=1.0,
+    )
+    student.set_lm(lm)
+    trainset = [dspy.Example(input="skip_p0", output="ok").with_inputs("input")]
+
+    bootstrap = BootstrapFinetune(
+        metric=simple_metric,
+        adapter=TraceIdentityAdapter(),
+        multitask=False,
+        num_threads=2,
+    )
+    with patch.object(bootstrap, "finetune_lms", return_value={(lm, 0): lm, (lm, 1): lm}) as mock_finetune:
+        compiled = bootstrap.compile(student, trainset=trainset, teacher=None)
+
+    assert compiled is not None
+    finetune_dict = mock_finetune.call_args.args[0]
+    assert finetune_dict[(lm, 0)]["train_data"] == []
+    assert len(finetune_dict[(lm, 1)]["train_data"]) == 1
 
