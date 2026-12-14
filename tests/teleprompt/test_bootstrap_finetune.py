@@ -122,3 +122,53 @@ def test_prepare_finetune_data_includes_all_predictors_without_filter():
         {"inputs": {"input": "predictor-0"}, "outputs": {"output": "zero"}},
         {"inputs": {"input": "predictor-1"}, "outputs": {"output": "one"}},
     ]
+
+
+def test_prepare_finetune_data_skipped_predictor_and_called_twice():
+    pred0 = dspy.Predict("input -> output")
+    pred1 = dspy.Predict("input -> output")
+    trace_data = [
+        {
+            "trace": [
+                (pred1, {"input": "p1-first"}, {"output": "a"}),
+                (pred1, {"input": "p1-second"}, {"output": "b"}),
+            ]
+        }
+    ]
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+
+    data_p0, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=0, target_preds=[pred0]
+    )
+    data_p1, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, target_preds=[pred1]
+    )
+
+    assert data_p0 == []
+    assert data_p1 == [
+        {"inputs": {"input": "p1-first"}, "outputs": {"output": "a"}},
+        {"inputs": {"input": "p1-second"}, "outputs": {"output": "b"}},
+    ]
+
+
+def test_prepare_finetune_data_same_signature_matches_identity_only():
+    pred_a = dspy.Predict("input -> output")
+    pred_b = dspy.Predict("input -> output")
+    trace_data = [{"trace": [(pred_a, {"input": "from-a"}, {"output": "out-a"})]}]
+    bootstrap = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+
+    data_b, _ = bootstrap._prepare_finetune_data(
+        trace_data=trace_data, lm=DummyLM([]), pred_ind=1, target_preds=[pred_b]
+    )
+    assert data_b == []
+
+
+def test_bootstrap_finetune_compile_with_teacher_none():
+    student = SimpleModule("input -> output")
+    student.set_lm(DummyLM([{"output": "ok"}]))
+    trainset = [dspy.Example(input="hi").with_inputs("input")]
+
+    bootstrap = BootstrapFinetune(metric=simple_metric, multitask=False, num_threads=1)
+    compiled = bootstrap.compile(student, trainset=trainset, teacher=None)
+    assert compiled is not None
+
