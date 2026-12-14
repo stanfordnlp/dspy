@@ -6,23 +6,44 @@ from dspy.__metadata__ import __name__, __version__, __description__, __url__, _
 from dspy._lazy import exports as _exports
 from dspy.utils.logging_utils import configure_dspy_loggers, disable_logging, enable_logging
 
+# Static API tools cannot expand star imports from packages whose __all__ is built at runtime.
 if _TYPE_CHECKING:
     from dspy import lm15 as lm15
-    from dspy.adapters import *
-    from dspy.clients import *
+    from dspy.adapters import (
+        Adapter, Audio, BoundingBox, ChatAdapter, Code, File, History, Image, JSONAdapter, Reasoning,
+        Tool, ToolCallResults, ToolCalls, TwoStepAdapter, Type, XMLAdapter,
+    )
+    from dspy.clients import (
+        BaseLM, Embedder, LM, Provider, TrainingJob, configure_cache, disable_litellm_logging,
+        enable_litellm_logging, inspect_history,
+    )
     from dspy.dsp.colbertv2 import ColBERTv2
     from dspy.dsp.utils.settings import settings
     from dspy.evaluate import Evaluate
-    from dspy.predict import *
+    from dspy.predict import (
+        BestOfN, ChainOfThought, KNN, MultiChainComparison, Parallel, Predict, ReAct, ReActV2, Refine, RLM, majority,
+    )
     from dspy.predict.flex import Flex
-    from dspy.primitives import *
+    from dspy.primitives import (
+        BaseModule, CodeExecutionError, CodeInterpreter, CodeInterpreterError, Completions, Example, FinalOutput,
+        InterpreterPool, LocalInterpreter, Module, Prediction, PythonInterpreter, SandboxSerializable,
+        resolve_interpreter_factory,
+    )
     from dspy.retrievers import *
-    from dspy.signatures import *
+    from dspy.signatures import (
+        InputField, OldField, OldInputField, OldOutputField, OutputField, Signature, SignatureMeta,
+        ensure_signature, infer_prefix, make_signature,
+    )
     from dspy.streaming.streamify import streamify
     from dspy.teleprompt import *
     from dspy.teleprompt import BootstrapFewShotWithRandomSearch as BootstrapRS
     from dspy.utils.asyncify import asyncify
-    from dspy.utils.exceptions import *
+    from dspy.utils.exceptions import (
+        AdapterParseError, ContextWindowExceededError, DSPyError, LMAuthError, LMBillingError, LMCollectionLimitError,
+        LMConfigurationError, LMError, LMInvalidRequestError, LMLockTimeoutError, LMNotConfiguredError, LMProviderError,
+        LMRateLimitError, LMServerError, LMStreamAssemblyError, LMTimeoutError, LMTransportError, LMUnexpectedError,
+        LMUnsupportedFeatureError, LMUnsupportedModelError, is_retryable_lm_error,
+    )
     from dspy.utils.saving import load
     from dspy.utils.syncify import syncify
     from dspy.utils.usage_tracker import track_usage
