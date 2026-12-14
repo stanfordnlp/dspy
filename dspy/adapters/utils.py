@@ -80,6 +80,9 @@ def serialize_for_json(value: Any) -> Any:
     Returns:
         The formatted value, which is serializable as a JSON string.
     """
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+
     # Format the value as a JSON-compatible object using pydantic. A nested value pydantic can't
     # serialize (e.g. a numpy scalar) becomes its string form without affecting its siblings; the
     # whole value falls back to its string form only if pydantic can't handle it at all.
