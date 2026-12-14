@@ -2,6 +2,7 @@ import copy
 import logging
 import random
 import types
+from contextlib import nullcontext
 from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
@@ -149,7 +150,7 @@ class Predict(Module, Parameter):
 
         return await super().acall(**kwargs)
 
-    def _forward_preprocess(self, **kwargs):
+    def _forward_preprocess(self, kwargs):
         # Extract the three privileged keyword arguments.
         assert "new_signature" not in kwargs, "new_signature is no longer a valid keyword argument."
         signature = ensure_signature(kwargs.pop("signature", self.signature))
@@ -194,97 +195,79 @@ class Predict(Module, Parameter):
                 # to the lm kwargs.
                 config["prediction"] = kwargs.pop("prediction")
 
-        # Populate default values for missing input fields.
-        for k, v in signature.input_fields.items():
-            if k not in kwargs and v.default is not PydanticUndefined:
-                kwargs[k] = v.default
-
-        # Check and warn for extra fields not in signature
-        extra_fields = [k for k in kwargs if k not in signature.input_fields]
+        inputs = signature.input_fields
+        extra_fields = [k for k in kwargs if k not in inputs]
         if extra_fields:
             logger.warning(
                 "Input contains fields not in signature. These fields will be ignored: %s. "
                 "Expected fields: %s.",
                 extra_fields,
-                list(signature.input_fields.keys()),
+                list(inputs),
             )
 
-        # Validate input field types match signature
-        if settings.warn_on_type_mismatch:
-            for field_name, field_info in signature.input_fields.items():
-                if field_name in kwargs:
-                    value = kwargs[field_name]
-                    expected_type: type = field_info.annotation
+        missing = []
+        warn = settings.warn_on_type_mismatch
+        for name, field in inputs.items():
+            if name not in kwargs:
+                if field.default is PydanticUndefined:
+                    if not annotation_allows_none(field.annotation):
+                        missing.append(name)
+                    continue
+                kwargs[name] = field.default
 
-                    if value is None or field_info.json_schema_extra.get(IS_TYPE_UNDEFINED, False):
-                        continue
+            value = kwargs[name]
+            if not warn or value is None or field.json_schema_extra.get(IS_TYPE_UNDEFINED):
+                continue
+            if not _is_value_compatible_with_type(value, field.annotation):
+                logger.warning(
+                    "Type mismatch for field '%s': expected %s based on given Signature, "
+                    "but the provided value is incompatible: %s.",
+                    name,
+                    _get_type_name(field.annotation),
+                    value,
+                )
 
-                    if not _is_value_compatible_with_type(value, expected_type):
-                        logger.warning(
-                            "Type mismatch for field '%s': expected %s based on given Signature, "
-                            "but the provided value is incompatible: %s.",
-                            field_name,
-                            _get_type_name(expected_type),
-                            value,
-                        )
-
-        missing = [
-            k
-            for k, field_info in signature.input_fields.items()
-            if k not in kwargs and not annotation_allows_none(field_info.annotation)
-        ]
         if missing:
-            present = [k for k in signature.input_fields if k in kwargs]
+            present = [k for k in inputs if k in kwargs]
             logger.warning(
                 "Not all input fields were provided to module. Present: %s. Missing: %s.",
                 present,
                 missing,
             )
-        return lm, config, signature, demos, kwargs
+        adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
+        return adapter, lm, config, signature, demos
 
-    def _forward_postprocess(self, completions, signature, **kwargs):
+    def _forward_postprocess(self, completions, signature, inputs):
         pred = Prediction.from_completions(completions, signature=signature)
-        if kwargs.pop("_trace", True) and settings.trace is not None and settings.max_trace_size > 0:
-            trace = settings.trace
-            if len(trace) >= settings.max_trace_size:
+        trace = settings.trace
+        limit = settings.max_trace_size
+        if inputs.get("_trace", True) and trace is not None and limit > 0:
+            if len(trace) >= limit:
                 trace.pop(0)
-            trace.append((self, {**kwargs}, pred))
+            recorded = inputs.copy()
+            recorded.pop("_trace", None)
+            trace.append((self, recorded, pred))
         return pred
 
-    def _should_stream(self):
-        stream_listeners = settings.stream_listeners or []
-        should_stream = settings.send_stream is not None
-        if should_stream and len(stream_listeners) > 0:
-            should_stream = any(stream_listener.predict == self for stream_listener in stream_listeners)
-
-        return should_stream
+    def _stream_context(self):
+        if settings.send_stream is None:
+            return nullcontext()
+        listeners = settings.stream_listeners
+        if listeners and not any(listener.predict == self for listener in listeners):
+            return settings.context(send_stream=None)
+        return settings.context(caller_predict=self)
 
     def forward(self, **kwargs):
-        lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
-
-        adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
-
-        if self._should_stream():
-            with settings.context(caller_predict=self):
-                completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-        else:
-            with settings.context(send_stream=None):
-                completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-
-        return self._forward_postprocess(completions, signature, **kwargs)
+        adapter, lm, config, signature, demos = self._forward_preprocess(kwargs)
+        with self._stream_context():
+            completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+        return self._forward_postprocess(completions, signature, kwargs)
 
     async def aforward(self, **kwargs):
-        lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
-
-        adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
-        if self._should_stream():
-            with settings.context(caller_predict=self):
-                completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-        else:
-            with settings.context(send_stream=None):
-                completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-
-        return self._forward_postprocess(completions, signature, **kwargs)
+        adapter, lm, config, signature, demos = self._forward_preprocess(kwargs)
+        with self._stream_context():
+            completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+        return self._forward_postprocess(completions, signature, kwargs)
 
     def get_criteria(self, field):
         """Return copied effective criteria for an experimental decision output."""
@@ -347,7 +330,7 @@ def _is_value_compatible_with_type(value: Any, expected: type) -> bool:
 
 def _check_type(value: Any, expected: type) -> bool:
     """Stdlib replacement for typeguard.check_type."""
-    if expected is Any:
+    if expected is Any or type(value) is expected:
         return True
 
     origin = get_origin(expected)
