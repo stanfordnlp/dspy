@@ -184,6 +184,25 @@ class SignatureMeta(type(BaseModel)):
         # Let Pydantic do its thing
         cls = super().__new__(mcs, signature_name, bases, namespace, **kwargs)
 
+        inputs, outputs = {}, {}
+        for name, field in cls.model_fields.items():
+            extra = field.json_schema_extra or {}
+            field_type = extra.get("__dspy_field_type")
+            if field_type not in ("input", "output"):
+                raise TypeError(
+                    f"Field `{name}` in `{cls.__name__}` must be declared with InputField or OutputField, but "
+                    f"field `{name}` has `field.json_schema_extra={field.json_schema_extra}`",
+                )
+            if "prefix" not in extra:
+                extra["prefix"] = infer_prefix(name) + ":"
+            extra.setdefault("desc", f"${{{name}}}")
+            group = inputs if field_type == "input" else outputs
+            group[name] = field
+
+        # Resolving forward references can replace the FieldInfo objects on incomplete models.
+        cls.__dspy_inputs__ = inputs if cls.__pydantic_complete__ else None
+        cls.__dspy_outputs__ = outputs if cls.__pydantic_complete__ else None
+
         # If we don't have instructions, it might be because we are a derived generic type.
         # In that case, we should inherit the instructions from the base class.
         if cls.__doc__ is None:
@@ -198,27 +217,7 @@ class SignatureMeta(type(BaseModel)):
         if cls.__doc__ is None:
             cls.__doc__ = _default_instructions(cls)
 
-        # Ensure all fields are declared with InputField or OutputField
-        cls._validate_fields()
-
-        # Ensure all fields have a prefix
-        for name, field in cls.model_fields.items():
-            if "prefix" not in field.json_schema_extra:
-                field.json_schema_extra["prefix"] = infer_prefix(name) + ":"
-            if "desc" not in field.json_schema_extra:
-                field.json_schema_extra["desc"] = f"${{{name}}}"
-
         return cls
-
-    def _validate_fields(cls):
-        for name, field in cls.model_fields.items():
-            extra = field.json_schema_extra or {}
-            field_type = extra.get("__dspy_field_type")
-            if field_type not in ["input", "output"]:
-                raise TypeError(
-                    f"Field `{name}` in `{cls.__name__}` must be declared with InputField or OutputField, but "
-                    f"field `{name}` has `field.json_schema_extra={field.json_schema_extra}`",
-                )
 
     @property
     def instructions(cls) -> str:
@@ -230,10 +229,14 @@ class SignatureMeta(type(BaseModel)):
 
     @property
     def input_fields(cls) -> dict[str, FieldInfo]:
+        if cls.__dspy_inputs__ is not None:
+            return cls.__dspy_inputs__.copy()
         return cls._get_fields_with_type("input")
 
     @property
     def output_fields(cls) -> dict[str, FieldInfo]:
+        if cls.__dspy_outputs__ is not None:
+            return cls.__dspy_outputs__.copy()
         return cls._get_fields_with_type("output")
 
     @property
@@ -628,11 +631,7 @@ def make_signature(
             raise ValueError(f"Field values must be Field instances, but received: {field}.")
         fixed_fields[name] = (type_, field)
 
-    # Default prompt when no instructions are provided
-    if instructions is None:
-        sig = Signature(signature, "", custom_types=custom_types)  # Simple way to parse input/output fields
-        instructions = _default_instructions(sig)
-
+    # SignatureMeta derives default instructions from the final fields.
     return create_model(
         signature_name,
         __base__=Signature,

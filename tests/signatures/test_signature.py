@@ -29,6 +29,19 @@ def test_field_types_and_custom_attributes():
     assert TestSignature.output_fields["output2"].annotation == str
 
 
+def test_signature_fields_follow_model_rebuild():
+    class Search(Signature):
+        query: "Query" = InputField()
+        answer: str = OutputField()
+
+    class Query(pydantic.BaseModel):
+        text: str
+
+    Search.model_rebuild(_types_namespace={"Query": Query})
+    assert Search.input_fields["query"].annotation is Query
+    assert Search.fields["query"] is Search.model_fields["query"]
+
+
 def test_dspy_field_type_requires_input_or_output_metadata():
     assert get_dspy_field_type(InputField()) == "input"
     assert get_dspy_field_type(OutputField()) == "output"
@@ -80,6 +93,10 @@ def test_signature_parsing():
     assert "input1" in signature.input_fields
     assert "input2" in signature.input_fields
     assert "output" in signature.output_fields
+
+    signature.input_fields.clear()
+    signature.output_fields.clear()
+    assert list(signature.fields) == ["input1", "input2", "output"]
 
 
 def test_duplicate_input_output_field_names_raise():
