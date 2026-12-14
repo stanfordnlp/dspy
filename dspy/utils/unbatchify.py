@@ -44,9 +44,11 @@ class Unbatchify:
         Returns:
             The output corresponding to the input_item after processing through batch_fn.
         """
+        key = self.context_key() if self.context_key is not None else None
+        if key is not None:
+            hash(key)
         future = Future()
         ctx = contextvars.copy_context()
-        key = self.context_key() if self.context_key is not None else None
         self.input_queue.put((input_item, future, ctx, key))
         try:
             result = future.result()
@@ -70,14 +72,19 @@ class Unbatchify:
                     break
 
             if items:
-                groups: dict[Any, tuple[list[Any], list[Future], list[contextvars.Context]]] = {}
-                for input_item, future, ctx, key in items:
-                    if key not in groups:
-                        groups[key] = ([], [], [])
-                    batch, futures, contexts = groups[key]
-                    batch.append(input_item)
-                    futures.append(future)
-                    contexts.append(ctx)
+                try:
+                    groups: dict[Any, tuple[list[Any], list[Future], list[contextvars.Context]]] = {}
+                    for input_item, future, ctx, key in items:
+                        if key not in groups:
+                            groups[key] = ([], [], [])
+                        batch, futures, contexts = groups[key]
+                        batch.append(input_item)
+                        futures.append(future)
+                        contexts.append(ctx)
+                except Exception as e:
+                    for _, future, _, _ in items:
+                        future.set_exception(e)
+                    continue
 
                 for batch, futures, contexts in groups.values():
                     try:

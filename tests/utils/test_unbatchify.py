@@ -173,3 +173,16 @@ def test_unbatchify_splits_batches_by_context_key():
         assert f2.result(timeout=2) == "q2:ctx-2"
         assert f3.result(timeout=2) == "q3:ctx-1"
         assert seen_batches == [(["q1", "q3"], "ctx-1"), (["q2"], "ctx-2")]
+
+
+def test_unbatchify_rejects_unhashable_context_key():
+    """Unhashable context_key values must fail in the caller without killing the worker."""
+    import pytest
+
+    keys = iter([["unhashable"], "hashable"])
+    with Unbatchify(
+        batch_fn=simple_batch_processor, max_batch_size=2, max_wait_time=0.1, context_key=lambda: next(keys)
+    ) as unbatcher:
+        with pytest.raises(TypeError):
+            unbatcher(1)
+        assert unbatcher(2) == 3
