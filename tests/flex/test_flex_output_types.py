@@ -27,7 +27,7 @@ import pydantic
 import pytest
 
 import dspy
-from dspy.experimental import Choice, Score
+from dspy.experimental import Choice, Noul, Score
 from dspy.predict.flex import Flex
 from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.bootstrap_trace import FailedPrediction
@@ -182,6 +182,7 @@ def test_baseline_resolves_custom_types_inside_containers(factory, nested):
 # Aliases, as this module's annotations are strings, which ruff would unquote inside them.
 Verdict = Choice[("Deceptive", "Fabricated"), ("Truthful", {"means": "Genuine -> real"})]
 Rating = Score["bad", "fair", "great"]
+Spam = Noul[(True, "Unsolicited"), (False, "Expected")]
 
 
 class Review(dspy.Signature):
@@ -190,6 +191,7 @@ class Review(dspy.Signature):
     review: str = dspy.InputField()
     verdict: Verdict = dspy.OutputField(desc="Is it real?")
     rating: Rating = dspy.OutputField(desc="Rate it.")
+    spam: Spam = dspy.OutputField(desc="Is it spam?")
 
 
 @pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
@@ -203,9 +205,11 @@ def test_decision_outputs_reach_a_decision_lm_from_the_sandbox(factory):
     assert result.verdict.value == "Truthful"
     assert result.verdict.probabilities == {"Deceptive": 0.2, "Truthful": 0.8}
     assert result.rating.value == pytest.approx(1.5)
+    assert result.spam.value is True and result.spam.probability == 0.8
     questions = lm.calls[-1][1]
     assert questions["verdict"]["criteria"] == {"Deceptive": "Fabricated", "Truthful": {"means": "Genuine -> real"}}
     assert questions["rating"]["criteria"] == ["bad", "fair", "great"]
+    assert questions["spam"]["criteria"] == {"true": "Unsolicited", "false": "Expected"}
 
 
 @pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
