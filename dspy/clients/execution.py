@@ -14,7 +14,7 @@ from typing import Any
 from dspy._vendor.lm15.result import StreamAccumulator
 from dspy._vendor.lm15.serde import request_to_dict
 from dspy.clients._http import finite_seconds
-from dspy.clients.backend_selection import compatibility_model, select_backend
+from dspy.clients.backend_selection import compatibility_model, resolve, select_backend
 from dspy.clients.call_context import stream_emitted
 from dspy.clients.call_result import CACHE_FORMAT, CallResult, combine, usage_dict
 from dspy.clients.engines.base import AsyncEngine, AsyncStreamingEngine, Engine, StreamingEngine, validate_request
@@ -301,7 +301,6 @@ def _price_result(lm, result, provider, request):
         wire_model = request.model
         namespaces = None
         if provider is not None:
-            from dspy.clients.capabilities import resolve
             from dspy.lm15 import _binding_for
 
             route = resolve(lm)
