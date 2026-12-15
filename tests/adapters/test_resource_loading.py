@@ -18,8 +18,7 @@ def _forbid_host_io(monkeypatch):
         pytest.fail("resource handling attempted a network request")
 
     monkeypatch.setattr("builtins.open", fail_open)
-    monkeypatch.setattr("dspy.adapters.types.image.requests.get", fail_request)
-    monkeypatch.setattr("dspy.adapters.types.audio.requests.get", fail_request)
+    monkeypatch.setattr("requests.get", fail_request)
 
 
 # Locator-shaped inputs an attacker could supply. Neither construction nor the validation/parse
@@ -62,7 +61,7 @@ def test_image_url_constructor_does_not_download(monkeypatch):
     def fail_request(*args, **kwargs):
         pytest.fail("Image construction attempted to download a remote resource")
 
-    monkeypatch.setattr("dspy.adapters.types.image.requests.get", fail_request)
+    monkeypatch.setattr("requests.get", fail_request)
 
     image = dspy.Image("https://example.com/image.png")
 
@@ -119,8 +118,7 @@ def test_explicit_remote_resource_factories(monkeypatch, factory, mime_type):
         def raise_for_status(self):
             return None
 
-    module = "image" if factory == dspy.Image.from_url else "audio"
-    monkeypatch.setattr(f"dspy.adapters.types.{module}.requests.get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: Response())
 
     resource = factory(f"https://example.com/resource.{mime_type.split('/', 1)[1]}")
     encoded = resource.url.split(",", 1)[1] if isinstance(resource, dspy.Image) else resource.data
@@ -146,7 +144,7 @@ def test_from_url_applies_a_timeout_by_default(monkeypatch, factory, module, mim
         seen.update(kwargs)
         return Response()
 
-    monkeypatch.setattr(f"dspy.adapters.types.{module}.requests.get", record_request)
+    monkeypatch.setattr("requests.get", record_request)
 
     factory("https://example.com/resource")
     assert seen.get("timeout") == 30.0
@@ -218,7 +216,7 @@ def test_from_url_passes_verify(monkeypatch, factory, module, mime_type, verify)
         captured.update(kwargs)
         return Response()
 
-    monkeypatch.setattr(f"dspy.adapters.types.{module}.requests.get", fake_get)
+    monkeypatch.setattr("requests.get", fake_get)
 
     resource = factory("https://example.com/resource", verify=verify)
 
