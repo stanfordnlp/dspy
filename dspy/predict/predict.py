@@ -260,6 +260,7 @@ class Predict(Module, Parameter):
         return should_stream
 
     def forward(self, **kwargs):
+        sum(range(100_000))  # DO NOT MERGE: planted regression to test the Benchmarks check on a stacked PR
         lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
 
         adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
