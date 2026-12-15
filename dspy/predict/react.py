@@ -7,6 +7,7 @@ import pydantic
 
 import dspy
 from dspy.adapters.types.tool import Tool, ToolCallResults, ToolCalls
+from dspy.clients.call_context import adapter_field_error_fallback_scope
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
 from dspy.signatures.signature import ensure_signature
@@ -145,11 +146,14 @@ class ReAct(Module):
         for turn_index in range(max_iters):
             turn_inputs = {**pending_inputs, **self._turn_budget_inputs(turn_index, max_iters)}
             try:
-                pred = self.react(
-                    history=history,
-                    tools=list(self.tools.values()),
-                    **turn_inputs,
-                )
+                # One invalid field value (e.g. a malformed `tool_calls`) must not end the
+                # loop on the spot: keep the JSONAdapter retry for ReAct's inner calls.
+                with adapter_field_error_fallback_scope():
+                    pred = self.react(
+                        history=history,
+                        tools=list(self.tools.values()),
+                        **turn_inputs,
+                    )
                 tool_calls = _coerce_tool_calls(getattr(pred, "tool_calls", None))
             except (AdapterParseError, ValueError) as err:
                 logger.warning("Ending ReAct loop after parse failure: %s", format_error_for_lm(err, traceback_frames=5))
@@ -186,11 +190,14 @@ class ReAct(Module):
         for turn_index in range(max_iters):
             turn_inputs = {**pending_inputs, **self._turn_budget_inputs(turn_index, max_iters)}
             try:
-                pred = await self.react.acall(
-                    history=history,
-                    tools=list(self.tools.values()),
-                    **turn_inputs,
-                )
+                # One invalid field value (e.g. a malformed `tool_calls`) must not end the
+                # loop on the spot: keep the JSONAdapter retry for ReAct's inner calls.
+                with adapter_field_error_fallback_scope():
+                    pred = await self.react.acall(
+                        history=history,
+                        tools=list(self.tools.values()),
+                        **turn_inputs,
+                    )
                 tool_calls = _coerce_tool_calls(getattr(pred, "tool_calls", None))
             except (AdapterParseError, ValueError) as err:
                 logger.warning("Ending ReAct loop after parse failure: %s", format_error_for_lm(err, traceback_frames=5))
@@ -301,15 +308,16 @@ class ReAct(Module):
     ) -> Prediction:
         turn_inputs = {**pending_inputs, **self._turn_budget_inputs(None, None)}
         try:
-            pred = self.react(
-                history=history,
-                tools=list(self.tools.values()),
-                config={
-                    "tool_choice": {"type": "function", "function": {"name": "submit"}},
-                    "reasoning_effort": None,
-                },
-                **turn_inputs,
-            )
+            with adapter_field_error_fallback_scope():
+                pred = self.react(
+                    history=history,
+                    tools=list(self.tools.values()),
+                    config={
+                        "tool_choice": {"type": "function", "function": {"name": "submit"}},
+                        "reasoning_effort": None,
+                    },
+                    **turn_inputs,
+                )
             tool_calls = _ensure_tool_call_ids(_coerce_tool_calls(getattr(pred, "tool_calls", None)), turn_index)
         except (AdapterParseError, ValueError, ContextWindowExceededError) as err:
             logger.warning("Forced submit failed: %s", format_error_for_lm(err, traceback_frames=5))
@@ -342,15 +350,16 @@ class ReAct(Module):
     ) -> Prediction:
         turn_inputs = {**pending_inputs, **self._turn_budget_inputs(None, None)}
         try:
-            pred = await self.react.acall(
-                history=history,
-                tools=list(self.tools.values()),
-                config={
-                    "tool_choice": {"type": "function", "function": {"name": "submit"}},
-                    "reasoning_effort": None,
-                },
-                **turn_inputs,
-            )
+            with adapter_field_error_fallback_scope():
+                pred = await self.react.acall(
+                    history=history,
+                    tools=list(self.tools.values()),
+                    config={
+                        "tool_choice": {"type": "function", "function": {"name": "submit"}},
+                        "reasoning_effort": None,
+                    },
+                    **turn_inputs,
+                )
             tool_calls = _ensure_tool_call_ids(_coerce_tool_calls(getattr(pred, "tool_calls", None)), turn_index)
         except (AdapterParseError, ValueError, ContextWindowExceededError) as err:
             logger.warning("Forced submit failed: %s", format_error_for_lm(err, traceback_frames=5))
