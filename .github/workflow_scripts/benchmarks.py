@@ -115,11 +115,13 @@ def compare(args: argparse.Namespace) -> None:
     flagged = [r for r in rows if r[0]]
 
     def table(selected):
-        lines = ["| Benchmark | Measure | Base | This change | Change |", "|---|---|---|---|---|"]
+        # GitHub's comment column is about 800px wide, so the change comes right after a short name
+        # (test_adapters.py::test_format[...] -> adapters::format[...]) and the unit shows the measure.
+        lines = ["| Benchmark | Change | Base → this change |", "|---|---:|---|"]
         for flag, mode, name, old, new, change in selected:
             delta = "new" if old is None else "removed" if new is None else f"{change:+.1f}%"
-            measure = "instructions" if mode == "instructions" else "wall clock"
-            lines.append(f"| `{name}` | {measure} | {fmt(mode, old)} | {fmt(mode, new)} | {'**' + delta + '**' if flag else delta} |")
+            short = re.sub(r"(^|::)test_", r"\1", name.replace(".py::", "::"))
+            lines.append(f"| `{short}` | {'**' + delta + '**' if flag else delta} | {fmt(mode, old)} → {fmt(mode, new)} |")
         return "\n".join(lines)
 
     if regressions:
@@ -138,6 +140,7 @@ def compare(args: argparse.Namespace) -> None:
         parts.append(table(flagged))
     parts += [
         f"<details><summary>All {len(rows)} benchmarks</summary>\n\n{table(rows)}\n\n</details>",
+        "Counts in K and M are instructions; times in µs and ms are wall clock. "
         "Instruction counts come from Valgrind and repeat within 1%, and an increase above "
         f"{args.threshold:g}% fails this check. Wall-clock times are the fastest median of two runs on a shared "
         f"runner and are only reported. See `tests/benchmarks/README.md`.",
