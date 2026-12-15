@@ -23,7 +23,12 @@ from pathlib import Path
 MARKER = "<!-- dspy-benchmarks -->"
 
 
-def run_pytest(cmd: list[str], env: dict[str, str], allow_failures: bool) -> None:
+def run_pytest(python: str, suite: Path, args: list[str], env: dict[str, str], allow_failures: bool, prefix=()) -> None:
+    # suite is <copy>/tests/benchmarks. Rooting pytest at <copy> loads tests/conftest.py, which defines
+    # --deno and the settings fixtures; without --rootdir, pytest picks a root from the working directory.
+    root = suite.parents[1]
+    cmd = [*prefix, python, "-P", "-m", "pytest", str(suite), f"--rootdir={root}", "--continue-on-collection-errors"]
+    cmd += ["-p", "no:cacheprovider", "-q", *args]
     result = subprocess.run(cmd, env={**os.environ, **env})
     if result.returncode != 0 and not (allow_failures and result.returncode == 1):
         sys.exit(f"Benchmarks failed (exit status {result.returncode}): {' '.join(cmd)}")
@@ -32,11 +37,9 @@ def run_pytest(cmd: list[str], env: dict[str, str], allow_failures: bool) -> Non
 def measure_instructions(python: str, suite: Path, work: Path, allow_failures: bool) -> dict[str, int]:
     # pytest-codspeed switches Valgrind's counting on only inside each benchmark and writes one
     # callgrind dump per benchmark, labeled with the test's URI.
-    cmd = [
-        "valgrind", "--tool=callgrind", "--instr-atstart=no", f"--callgrind-out-file={work}/callgrind.%p",
-        python, "-P", "-m", "pytest", str(suite), "--codspeed", "-m", "not walltime", "--continue-on-collection-errors", "-p", "no:cacheprovider", "-q",
-    ]  # fmt: skip
-    run_pytest(cmd, {"CODSPEED_ENV": "1", "PYTHONHASHSEED": "0"}, allow_failures)
+    valgrind = ("valgrind", "--tool=callgrind", "--instr-atstart=no", f"--callgrind-out-file={work}/callgrind.%p")
+    env = {"CODSPEED_ENV": "1", "PYTHONHASHSEED": "0"}
+    run_pytest(python, suite, ["--codspeed", "-m", "not walltime"], env, allow_failures, prefix=valgrind)
     results = {}
     for dump in work.glob("callgrind.*.*"):
         text = dump.read_text(errors="replace")
@@ -50,11 +53,8 @@ def measure_instructions(python: str, suite: Path, work: Path, allow_failures: b
 
 
 def measure_walltime(python: str, suite: Path, work: Path, allow_failures: bool) -> dict[str, float]:
-    cmd = [
-        python, "-P", "-m", "pytest", str(suite), "--codspeed", "--codspeed-mode=walltime",
-        "--codspeed-max-time=5", "-m", "walltime", "--deno", "--continue-on-collection-errors", "-p", "no:cacheprovider", "-q",
-    ]  # fmt: skip
-    run_pytest(cmd, {"CODSPEED_PROFILE_FOLDER": str(work)}, allow_failures)
+    args = ["--codspeed", "--codspeed-mode=walltime", "--codspeed-max-time=5", "-m", "walltime", "--deno"]
+    run_pytest(python, suite, args, {"CODSPEED_PROFILE_FOLDER": str(work)}, allow_failures)
     results = {}
     for path in (work / "results").glob("*.json"):
         for bench in json.loads(path.read_text())["benchmarks"]:
@@ -64,8 +64,7 @@ def measure_walltime(python: str, suite: Path, work: Path, allow_failures: bool)
 
 def check(python: str, suite: Path, work: Path, allow_failures: bool) -> None:
     # Runs every benchmark once as a plain test, which also builds the Deno sandbox cache.
-    cmd = [python, "-P", "-m", "pytest", str(suite), "--deno", "--continue-on-collection-errors", "-p", "no:cacheprovider", "-q"]
-    run_pytest(cmd, {}, allow_failures)
+    run_pytest(python, suite, ["--deno"], {}, allow_failures)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -95,7 +94,7 @@ def load(paths: list[str]) -> dict[str, dict[str, float]]:
 
 def fmt(mode: str, value: float | None) -> str:
     if value is None:
-        return "–"
+        return "-"
     if mode == "instructions":
         return f"{value / 1e6:,.2f}M" if value >= 1e6 else f"{value / 1e3:,.1f}K"
     return f"{value / 1e6:,.1f} ms" if value >= 1e6 else f"{value / 1e3:,.1f} µs"
