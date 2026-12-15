@@ -247,9 +247,10 @@ class Evaluate:
     ):
         return [
             (
-                merge_dicts(example, prediction) | {metric_name: score}
+                merge_dicts(example, prediction, reserved_keys=(metric_name,)) | {metric_name: score}
                 if prediction_is_dictlike(prediction)
-                else example.toDict() | {"prediction": prediction, metric_name: score}
+                else merge_dicts(example, {}, reserved_keys=("prediction", metric_name))
+                | {"prediction": prediction, metric_name: score}
             )
             for example, prediction, score in results
         ]
@@ -320,25 +321,54 @@ def prediction_is_dictlike(prediction):
     return hasattr(prediction, "items") and callable(prediction.items)
 
 
-def merge_dicts(d1, d2) -> dict:
-    # Convert to dict if objects have toDict method (e.g., Example objects)
-    if hasattr(d1, "toDict"):
-        d1 = d1.toDict()
-    if hasattr(d2, "toDict"):
-        d2 = d2.toDict()
+def _allocate_non_colliding_key(base_key: str, claimed_keys: set[str]) -> str:
+    if base_key not in claimed_keys:
+        claimed_keys.add(base_key)
+        return base_key
+
+    suffix = 2
+    while f"{base_key}_{suffix}" in claimed_keys:
+        suffix += 1
+    output_key = f"{base_key}_{suffix}"
+    claimed_keys.add(output_key)
+    return output_key
+
+
+def merge_dicts(d1, d2, *, reserved_keys: tuple[str, ...] | set[str] = ()) -> dict:
+    # Convert to dict if objects have toDict method (e.g., Example objects), or via items()
+    # for custom dictlike predictions that may not define keys().
+    d1 = d1.toDict() if hasattr(d1, "toDict") else dict(d1.items())
+    d2 = d2.toDict() if hasattr(d2, "toDict") else dict(d2.items())
+
+    reserved = set(reserved_keys)
+    shared_keys = d1.keys() & d2.keys()
+    unprefixed_keys = d1.keys() ^ d2.keys()
+    sources = (("example", d1), ("pred", d2))
+
+    # Reserve unprefixed, explicit reserved, and non-colliding prefixed names before
+    # allocating suffixes so field insertion order never decides which value keeps a name.
+    unmovable_keys = unprefixed_keys | reserved
+    claimed_keys = set(unmovable_keys)
+    for prefix, _ in sources:
+        for key in shared_keys:
+            prefixed = f"{prefix}_{key}"
+            if prefixed not in unmovable_keys:
+                claimed_keys.add(prefixed)
 
     merged = {}
-    for k, v in d1.items():
-        if k in d2:
-            merged[f"example_{k}"] = v
-        else:
-            merged[k] = v
-
-    for k, v in d2.items():
-        if k in d1:
-            merged[f"pred_{k}"] = v
-        else:
-            merged[k] = v
+    for prefix, fields in sources:
+        for key, value in fields.items():
+            if key in shared_keys:
+                candidate = f"{prefix}_{key}"
+                if candidate in unmovable_keys:
+                    output_key = _allocate_non_colliding_key(candidate, claimed_keys)
+                else:
+                    output_key = candidate
+            elif key in reserved:
+                output_key = _allocate_non_colliding_key(key, claimed_keys)
+            else:
+                output_key = key
+            merged[output_key] = value
 
     return merged
 
