@@ -59,7 +59,7 @@ jobs:
       - name: Create an environment for each build
         run: |
           for build in base head; do
-            (cd "$build" && UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/$build-venv" uv sync --frozen -p 3.12 --extra dev --extra deno)
+            (cd "$build" && UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/$build-venv" uv sync --frozen -p 3.12 --extra dev --extra deno --extra optuna)
             # The base predates pytest-codspeed in the dev extra when this workflow is first added.
             uv pip install -p "$RUNNER_TEMP/$build-venv" "pytest-codspeed>=5.1,<6"
           done

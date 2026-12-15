@@ -1,6 +1,6 @@
 # Benchmarks
 
-These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, `Evaluate`, `RLM`, and the code interpreters. A fake LM stands in for the model, so nothing touches the network.
+These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, retrieval, batching, `Evaluate`, the optimizers, `RLM`, and the code interpreters. A fake LM stands in for the model, so nothing touches the network. Optimizers call internal signatures a scripted fake can't anticipate, so their benchmarks use `utils.PlaceholderAdapter`, which formats each prompt for real and answers every output field with a placeholder of its type.
 
 Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch on the same runner. The result appears in three places:
 
@@ -33,10 +33,10 @@ Only the call passed to `benchmark` is measured, so build inputs and fakes outsi
 Run them as tests:
 
 ```sh
-uv run pytest tests/benchmarks            # add --deno for the PythonInterpreter benchmarks
+uv run pytest tests/benchmarks            # add --deno for the PythonInterpreter benchmarks, --extra for MIPROv2 (needs optuna)
 ```
 
-Measure and compare two environments the way CI does. This needs Valgrind (`apt install valgrind`) and an environment per build with DSPy, its `dev` and `deno` extras, and pytest-codspeed:
+Measure and compare two environments the way CI does. This needs Valgrind (`apt install valgrind`) and an environment per build with DSPy, its `dev`, `deno`, and `optuna` extras, and pytest-codspeed:
 
 ```sh
 python .github/workflow_scripts/benchmarks.py run --python BASE_ENV/bin/python --tests tests --mode instructions --out base.json

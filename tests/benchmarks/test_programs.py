@@ -60,7 +60,8 @@ def test_construct_module(benchmark, build):
 @pytest.mark.parametrize("module", [dspy.Predict, dspy.ChainOfThought])
 def test_call_with_fake_lm(benchmark, module, n_demos):
     program = module("question -> answer")
-    program.demos = make_demos(n_demos)
+    for predictor in program.predictors():  # ChainOfThought keeps its demos on the inner Predict
+        predictor.demos = make_demos(n_demos)
     lm = cycling_lm([{"plan": "Recall the capital.", "answer": "Paris"}])
 
     def call():
@@ -68,6 +69,7 @@ def test_call_with_fake_lm(benchmark, module, n_demos):
             return program(question="What is the capital of France?")
 
     assert benchmark(call).answer == "Paris"
+    assert len(lm.history[-1]["messages"]) == 2 + 2 * n_demos  # system, demos as turns, question
 
 
 def test_react_three_steps(benchmark):
@@ -108,3 +110,23 @@ def test_call_through_lm_client(benchmark, cached):
     with patch("dspy._vendor.lm15.providers.base.BaseProviderLM._send", return_value=reply):
         call()  # primes the cache for the cache-hit case
         assert benchmark(call).answer == "Paris"
+
+
+TOOL_CALL_BODY = b"""{"id": "r", "model": "gpt-4o-mini", "status": "completed", "output": [{"type": "function_call",
+"call_id": "c1", "name": "lookup", "arguments": "{\\"city\\": \\"Paris\\"}"}]}"""
+
+
+def test_native_tool_call_through_lm_client(benchmark):
+    # Tools go to the provider as function schemas and come back as structured calls, not prompt text.
+    program = dspy.Predict("question, tools: list[dspy.Tool] -> answer, tool_calls: dspy.ToolCalls")
+    lm = dspy.LM("openai/gpt-4o-mini", api_key="[REDACTED:api-key]", cache=False)
+    adapter = dspy.ChatAdapter(use_native_function_calling=True)
+    tools = [dspy.Tool(fn) for fn in (lookup, add, search)]
+    reply = HttpResponse(200, "OK", [], TOOL_CALL_BODY)
+
+    def call():
+        with dspy.context(lm=lm, adapter=adapter):
+            return program(question="What is the capital of France?", tools=tools)
+
+    with patch("dspy._vendor.lm15.providers.base.BaseProviderLM._send", return_value=reply):
+        assert benchmark(call).tool_calls.tool_calls[0].args == {"city": "Paris"}

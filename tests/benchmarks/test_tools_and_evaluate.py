@@ -1,8 +1,10 @@
 """Tools, callbacks, and the Evaluate loop."""
 
 import pydantic
+import pytest
 
 import dspy
+from dspy.evaluate.metrics import F1, answer_exact_match
 from dspy.utils.callback import BaseCallback
 from tests.benchmarks.utils import cycling_lm
 
@@ -57,6 +59,19 @@ def test_call_with_five_callbacks(benchmark):
             return program(question="What is the capital of France?")
 
     assert benchmark(call).answer == "Paris"
+
+
+def token_f1(example, prediction):
+    return F1(prediction.answer, example.answer)
+
+
+@pytest.mark.parametrize("metric", [answer_exact_match, token_f1], ids=["exact-match", "token-f1"])
+def test_builtin_metric_100_examples(benchmark, metric):
+    # Both normalize Unicode, case, punctuation, and articles before comparing against every reference.
+    examples = [dspy.Example(question="Q?", answer=[f"The Eiffel Tower in Paris, {i}", "Paris"]) for i in range(100)]
+    predictions = [dspy.Prediction(answer=f"the Eiffel tower in Paris {i}.") for i in range(100)]
+    scores = benchmark(lambda: [metric(e, p) for e, p in zip(examples, predictions, strict=True)])
+    assert all(scores)
 
 
 def test_evaluate_100_examples(benchmark):

@@ -39,7 +39,7 @@ def measure_instructions(python: str, suite: Path, work: Path, allow_failures: b
     # callgrind dump per benchmark, labeled with the test's URI.
     valgrind = ("valgrind", "--tool=callgrind", "--instr-atstart=no", f"--callgrind-out-file={work}/callgrind.%p")
     env = {"CODSPEED_ENV": "1", "PYTHONHASHSEED": "0"}
-    run_pytest(python, suite, ["--codspeed", "-m", "not walltime"], env, allow_failures, prefix=valgrind)
+    run_pytest(python, suite, ["--codspeed", "--extra", "-m", "not walltime"], env, allow_failures, prefix=valgrind)
     results = {}
     for dump in work.glob("callgrind.*.*"):
         text = dump.read_text(errors="replace")
@@ -64,7 +64,7 @@ def measure_walltime(python: str, suite: Path, work: Path, allow_failures: bool)
 
 def check(python: str, suite: Path, work: Path, allow_failures: bool) -> None:
     # Runs every benchmark once as a plain test, which also builds the Deno sandbox cache.
-    run_pytest(python, suite, ["--deno"], {}, allow_failures)
+    run_pytest(python, suite, ["--deno", "--extra"], {}, allow_failures)
 
 
 def run(args: argparse.Namespace) -> None:

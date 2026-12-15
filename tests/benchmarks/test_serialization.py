@@ -45,3 +45,14 @@ def test_load_json(benchmark, tmp_path, n_demos):
 def test_dump_state(benchmark):
     program = program_with_demos(500)
     assert len(benchmark(program.dump_state)["predict"]["demos"]) == 500
+
+
+def test_save_and_load_whole_program(benchmark, tmp_path):
+    # save_program=True pickles the program itself with cloudpickle, and dspy.load unpickles it.
+    program = program_with_demos(16)
+
+    def round_trip():
+        program.save(tmp_path / "program", save_program=True)
+        return dspy.load(tmp_path / "program", allow_pickle=True)
+
+    assert len(benchmark(round_trip).predict.demos) == 16
