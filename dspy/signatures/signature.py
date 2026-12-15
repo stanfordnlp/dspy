@@ -628,17 +628,17 @@ def make_signature(
             raise ValueError(f"Field values must be Field instances, but received: {field}.")
         fixed_fields[name] = (type_, field)
 
-    # Default prompt when no instructions are provided
-    if instructions is None:
-        sig = Signature(signature, "", custom_types=custom_types)  # Simple way to parse input/output fields
-        instructions = _default_instructions(sig)
-
-    return create_model(
+    sig = create_model(
         signature_name,
         __base__=Signature,
         __doc__=instructions,
         **fixed_fields,
     )
+    # Pydantic's create_model ignores falsy __doc__ (such as ""), causing
+    # SignatureMeta.__new__ to fall back to _default_instructions.
+    if instructions is not None:
+        sig.__doc__ = instructions
+    return sig
 
 
 def _parse_signature(signature: str, names=None) -> dict[str, tuple[type, Any]]:
