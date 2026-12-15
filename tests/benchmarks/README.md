@@ -1,0 +1,49 @@
+# Benchmarks
+
+These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, `Evaluate`, `RLM`, and the code interpreters. A fake LM stands in for the model, so nothing touches the network.
+
+Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch on the same runner. The result appears in three places:
+
+- a comment on the pull request, updated on every push, listing what changed;
+- the **Benchmarks** check, which fails when a benchmark uses more than 10% more instructions than the base;
+- the workflow run's summary page, with the full table.
+
+Each push to `main` also saves its results as a `benchmark-results` workflow artifact, for comparing any two commits later.
+
+## Two kinds of measurement
+
+Most benchmarks count CPU instructions under Valgrind instead of timing them. Counts repeat within 1% from run to run, even on a busy shared runner, so a 10% threshold catches real regressions without flaky failures.
+
+Instruction counting only sees the benchmark's own process. `test_processes.py` covers work that runs in another process: importing DSPy in a fresh interpreter, and the `LocalInterpreter` and Deno `PythonInterpreter` sandboxes. These are marked `walltime` and measured in wall-clock time: the workflow runs the base and the pull request twice each, alternating, and keeps each benchmark's fastest median. Wall-clock changes are reported but don't fail the check.
+
+## Writing a benchmark
+
+A benchmark is an ordinary pytest test that passes the code to measure to the `benchmark` fixture from [pytest-codspeed](https://github.com/CodSpeedHQ/pytest-codspeed):
+
+```python
+def test_parse_string_signature(benchmark):
+    signature = benchmark(dspy.Signature, "question: str -> answer: str")
+    assert list(signature.output_fields) == ["answer"]
+```
+
+Only the call passed to `benchmark` is measured, so build inputs and fakes outside it. The measured call can run more than once, so it must not depend on state a previous run used up. `utils.cycling_lm` replays a `DummyLM` script in a loop for this reason. Assert on the result: the regular test suite runs every benchmark once as a correctness check. Mark a benchmark `walltime` when its work happens in another process.
+
+## Running locally
+
+Run them as tests:
+
+```sh
+uv run pytest tests/benchmarks            # add --deno for the PythonInterpreter benchmarks
+```
+
+Measure and compare two environments the way CI does. This needs Valgrind (`apt install valgrind`) and an environment per build with DSPy, its `dev` and `deno` extras, and pytest-codspeed:
+
+```sh
+python .github/workflow_scripts/benchmarks.py run --python BASE_ENV/bin/python --tests tests --mode instructions --out base.json
+python .github/workflow_scripts/benchmarks.py run --python HEAD_ENV/bin/python --tests tests --mode instructions --out head.json
+python .github/workflow_scripts/benchmarks.py compare --base base.json --head head.json --markdown report.md
+```
+
+## Why not CodSpeed
+
+These are standard pytest-codspeed benchmarks, and [CodSpeed](https://codspeed.io) would run them as they are. CodSpeed needs its GitHub App installed on the `stanfordnlp` organization, so the workflow runs them under stock Valgrind itself. pytest-codspeed switches Valgrind's counting on only inside each benchmark and writes one count per benchmark, which `.github/workflow_scripts/benchmarks.py` reads.
