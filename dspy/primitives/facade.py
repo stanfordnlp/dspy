@@ -425,11 +425,14 @@ class SandboxSession:
         self,
         tools: dict[str, Any],
         *,
+        named_lms: dict[str, BaseLM] | None = None,
         custom_types: dict[str, type] | None = None,
         lm: Any = None,
         reserve: Callable[[int], None] | None = None,
         interpreter_factory: Callable[[], Any] | None = None,
     ) -> None:
+        if named_lms:
+            tools = {**tools, **{name: self._lm_tool(name, model) for name, model in named_lms.items()}}
         self._tools = tools
         self._custom_types = custom_types or {}
         self._values = HostValues(tools)
@@ -442,9 +445,33 @@ class SandboxSession:
         self._calls = itertools.count(1)
         self._built: list[dict[str, Any]] = []  # see SandboxLM
         self._sealed: list[dict[str, Any]] = []  # see _seal
-        self.lm_error: tuple[LMError, str] | None = None
+        self.lm_error: tuple[Exception, str] | None = None
         self.in_host = False
         self.id: str | None = None  # the session's id in the interpreter, once installed
+
+    def _record_lm_error(self, error: Exception) -> str:
+        """Retain the original on the host so an escaping sandbox error can be matched to it."""
+        tag = f"[dspy bridge lm-error #{next(self._calls)}]"
+        self.lm_error = (error, tag)
+        return tag
+
+    def _lm_tool(self, name: str, lm: BaseLM) -> Tool:
+        from dspy.clients.requests import build_request
+
+        def query(prompt: str) -> str:
+            if self._reserve is not None:
+                self._reserve(1)
+            try:
+                text = lm(build_request(lm, prompt)).text
+            except Exception as error:
+                # Direct and nested tool calls send exception text to the guest, including for non-DSPy errors.
+                tag = self._record_lm_error(error)
+                raise CodeInterpreterError(f"{tag} Named LM call failed") from None
+            if text is None:
+                raise TypeError(f"LM tool {name!r} returned no text")
+            return text
+
+        return Tool(query, name=name, desc=f"Ask {lm.model} for a text response.")
 
     def install(self, interpreter: Any, *, import_dspy: bool) -> None:
         """Bootstrap the bridge in ``interpreter``; with ``import_dspy``, import dspy there right away."""
@@ -624,7 +651,6 @@ class SandboxSession:
         """The ``LM_TOOL`` host tool: build a request (``op="request"``) or run a call (``op="call"``) on the host's
         LM, or run a predictor's whole adapter call (``op="adapter"``, see ``_run_adapter``). Every call runs the
         sync path, an async one in the sandbox too (see ``HostLM.acall``)."""
-        call = next(self._calls)
         lm = None
         try:
             lm = self._resolve_lm()
@@ -647,8 +673,7 @@ class SandboxSession:
             raise CodeInterpreterError(f"Unknown sandbox LM operation {op!r}")
         except LMError as e:
             # The sandbox raises this as the matching dspy error; the caller re-raises the original.
-            tag = f"[dspy bridge lm-error #{call}]"
-            self.lm_error = (e, tag)
+            tag = self._record_lm_error(e)
             return {LM_ERROR_KEY: {"type": type(e).__name__, "message": _redact(f"{tag} {e}", lm)}}
 
     def _run_adapter(self, call: dict[str, Any], options: dict[str, Any], lm: SandboxLM) -> Any:

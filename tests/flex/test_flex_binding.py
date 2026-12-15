@@ -301,6 +301,17 @@ def test_save_program_roundtrips_via_cloudpickle(tmp_path) -> None:
     assert loaded.flex._bridge._module_src == ECHO_MODULE
 
 
+def test_load_program_saved_before_named_lms(tmp_path) -> None:
+    program = Flex(Echo, interpreter_factory=dspy.LocalInterpreter)
+    del program._flex_ctx.lms  # Older whole-program pickles lack this field.
+    program.save(tmp_path, save_program=True)
+
+    loaded = dspy.load(tmp_path, allow_pickle=True)
+    assert loaded.dump_state()["required_lms"] == []
+    with dspy.context(lm=DummyLM([{"a": "echoed-back"}])):
+        assert loaded(q="hello").a == "echoed-back"
+
+
 @deno_required
 def test_save_program_end_to_end_forward(tmp_path) -> None:
     """save_program=True with a live Deno session: reload elsewhere and run it."""

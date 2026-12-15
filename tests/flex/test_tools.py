@@ -1,9 +1,8 @@
 """dspy.Flex accepts tools, hands them to the underlying RLM baseline, exposes them to the
 GEPA code proposer, and round-trips them through save/load.
 
-Tools are callables/dspy.Tool objects — they are NOT serialized. Like the signature, they are
-re-provided at construction; the saved ``module_src`` references them by name and resolves
-against the reconstructed Flex's context at bind time.
+State saves the names of tools and named LMs. Loading checks those names against the
+implementations supplied at construction before binding the saved source.
 
 Flex runs its code through an interpreter (no in-process mode), so tests that only inspect
 ``module_src`` / context use a MockInterpreter (Deno-free), while tests that bind-and-run
@@ -25,7 +24,9 @@ from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.gepa.gepa_flex_utils import CodeProposalSignature
 from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
 from dspy.utils.dummies import DummyLM
+from dspy.utils.exceptions import LMProviderError
 from tests.mock_interpreter import MockInterpreter
+from tests.test_utils.engines import failing_lm
 
 deno_required = pytest.mark.skipif(shutil.which("deno") is None, reason="Deno is not installed")
 
@@ -63,13 +64,36 @@ def test_baseline_is_rlm_with_tools() -> None:
     assert "dspy.Predict(" not in src
 
 
-def test_reserved_bridge_tool_names_are_rejected() -> None:
-    # The sandbox bridge registers its own host tool (__dspy_lm__) alongside user tools, and owns
-    # `dspy`/`_dspy*` in the sandbox namespace; a user tool with a reserved name would silently
-    # replace or be shadowed by them.
-    for reserved in ("__dspy_lm__", "_dspy_host", "dspy"):
-        with pytest.raises(ValueError, match="reserved"):
-            Flex(Echo, tools=[dspy.Tool(shout, name=reserved)], interpreter_factory=lambda: MockInterpreter())
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bad-name",
+        "class",
+        "__dspy_lm__",
+        "_dspy_host",
+        "dspy",
+        "llm_query",
+        "q",
+        "__critic",
+        "EchoModule",
+        "self",
+        "super",
+    ],
+)
+def test_tools_and_lms_require_available_baseline_names(name) -> None:
+    with pytest.raises(ValueError, match=re.escape(name)):
+        Flex(Echo, tools=[dspy.Tool(shout, name=name)])
+    with pytest.raises(ValueError, match=re.escape(name)):
+        Flex(Echo, lms={name: DummyLM([])})
+
+
+def test_tool_cannot_shadow_generated_signature() -> None:
+    class Review(dspy.Signature):
+        q: str = dspy.InputField(desc="Question to review")
+        a: str = dspy.OutputField()
+
+    with pytest.raises(ValueError, match="Review"):
+        Flex(Review, tools=[dspy.Tool(shout, name="Review")])
 
 
 def test_baseline_is_predict_without_tools() -> None:
@@ -78,6 +102,65 @@ def test_baseline_is_predict_without_tools() -> None:
     assert "dspy.Predict(" in src
     assert "dspy.RLM(" not in src
     assert "tools=[" not in src
+
+
+def test_baseline_can_consult_multiple_named_lms() -> None:
+    draft = DummyLM([{"answer": "first draft"}])
+    critic = DummyLM([{"answer": "approved"}])
+    code = "```python\nSUBMIT(a=critic(prompt=draft(prompt=q)))\n```"
+    default = DummyLM([{"plan": "draft and review", "code": code}])
+    program = Flex(Echo, lms={"draft": draft, "critic": critic}, interpreter_factory=dspy.LocalInterpreter)
+    program.set_lm(default)
+
+    assert "critic(prompt: str)" in program._flex_ctx.render_context_blurb()
+    assert "approved" in program(q="hello").a
+    assert len(default.history) == 1
+    assert "hello" in str(draft.history[0]["messages"])
+    assert "first draft" in str(critic.history[0]["messages"])
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_named_lm_error_details_stay_on_host(factory) -> None:
+    error = LMProviderError("provider detail CANARY", model="dummy")
+    program = Flex(Echo, lms={"critic": failing_lm(error)}, interpreter_factory=factory)
+    program._bind_code(TOOL_MODULE.replace("shout(q)", "critic(prompt=q)"))
+
+    with pytest.raises(LMProviderError) as exc:
+        program(q="hello")
+    assert exc.value is error
+    assert "Named LM call failed" in str(exc.value.__cause__)
+    assert "CANARY" not in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_nested_rlm_gets_generic_named_lm_failure(factory) -> None:
+    code = "```python\ntry:\n    critic(prompt=q)\nexcept Exception as e:\n    SUBMIT(a=str(e))\n```"
+    critic = failing_lm(RuntimeError("unexpected provider detail CANARY"))
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=factory)
+    with dspy.context(lm=DummyLM([{"plan": "consult critic", "code": code}])):
+        answer = program(q="hello").a
+    assert "Named LM call failed" in answer
+    assert "CANARY" not in answer
+
+
+def test_named_lm_shares_predictor_budget() -> None:
+    critic = DummyLM([{"answer": "unused"}])
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=dspy.LocalInterpreter, max_predictor_calls=1)
+    program._bind_code(textwrap.dedent("""
+        class Review(dspy.Module):
+            def forward(self, q):
+                draft = dspy.Predict("q -> a")(q=q).a
+                return dspy.Prediction(a=critic(prompt=draft))
+    """))
+    with dspy.context(lm=DummyLM([{"a": "draft"}])):
+        with pytest.raises(CodeInterpreterError, match="budget"):
+            program(q="hello")
+    assert not critic.history
+
+
+def test_named_lm_cannot_replace_an_existing_tool() -> None:
+    with pytest.raises(ValueError, match="shout"):
+        Flex(Echo, tools=[shout], lms={"shout": DummyLM([])})
 
 
 @deno_required
@@ -103,19 +186,37 @@ def test_save_load_roundtrips_tool_using_code(tmp_path) -> None:
     assert reloaded(q="hi").a == "HI"
 
 
-@deno_required
-def test_load_without_tools_cannot_resolve_them(tmp_path) -> None:
-    # The baseline RLM is built with tools=[shout] in __init__; reconstructing without the
-    # tool can't resolve the name in the sandbox. Loading succeeds (binding is a host-side
-    # syntax check) — the failure surfaces when the code first runs (tools must be re-provided).
+def test_load_reports_all_missing_dependencies_before_binding(tmp_path) -> None:
     path = tmp_path / "program.json"
-    program = Flex(Echo, tools=[shout], interpreter_factory=lambda: dspy.PythonInterpreter())
+    program = Flex(Echo, tools=[shout], lms={"critic": DummyLM([])})
+    program._bind_code(TOOL_MODULE)
     program.save(path)
 
-    reloaded = Flex(Echo, interpreter_factory=lambda: dspy.PythonInterpreter())  # tools NOT re-provided
+    # A tool and an LM with swapped names cannot satisfy each other's requirements.
+    reloaded = Flex(Echo, tools=[dspy.Tool(shout, name="critic")], lms={"shout": DummyLM([])})
+    original_src = reloaded.module_src
+    with pytest.raises(ValueError, match=r"tools=\['shout'\], lms=\['critic'\]"):
+        reloaded.load(path)
+    assert reloaded.module_src == original_src
+
+
+def test_manifest_allows_replacements_and_extra_dependencies(tmp_path) -> None:
+    path = tmp_path / "program.json"
+    program = Flex(Echo, tools=[dspy.Tool(shout, name="format_answer")], lms={"critic": DummyLM([])})
+    program._bind_code(TOOL_MODULE.replace("shout(q)", "format_answer(text=critic(prompt=q))"))
+    state = program.dump_state()
+    assert state["required_tools"] == ["format_answer"]
+    assert state["required_lms"] == ["critic"]
+    program.save(path)
+
+    reloaded = Flex(
+        Echo,
+        tools=[shout, dspy.Tool(shout, name="format_answer")],
+        lms={"critic": DummyLM([{"answer": "new model"}]), "extra": DummyLM([])},
+        interpreter_factory=dspy.LocalInterpreter,
+    )
     reloaded.load(path)
-    with pytest.raises(CodeInterpreterError):
-        reloaded(q="hi")
+    assert "NEW MODEL" in reloaded(q="hi").a
 
 
 # The primitives catalog offers the proposer `dspy.Tool(func)`; wrapping a provided tool again must

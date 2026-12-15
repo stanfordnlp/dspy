@@ -8,6 +8,7 @@ from dspy.predict.flex.bridge import BridgeRuntime
 from dspy.predict.flex.ctx import FlexContext
 from dspy.predict.parameter import Parameter
 from dspy.predict.predict import _sanitize_lm_state
+from dspy.predict.rlm import validate_rlm_tool_names
 from dspy.primitives.code_interpreter import CodeInterpreter, _validate_interpreter_factory
 from dspy.primitives.module import Module
 from dspy.primitives.python_interpreter import PythonInterpreter
@@ -18,7 +19,7 @@ class Flex(Module, Parameter):
     """A module whose implementation is optimizable code, not just a prompt.
 
     Construct it like any module (``dspy.Flex(MySignature)``). It starts as a baseline that delegates
-    to a single ``dspy.Predict`` over the signature — or ``dspy.RLM`` when ``tools`` are given, so the
+    to a single ``dspy.Predict`` over the signature — or ``dspy.RLM`` when ``tools`` or ``lms`` are given, so the
     baseline can call them. ``dspy.GEPA`` recognizes ``Flex`` instances by type and rewrites their
     source — a single ``dspy.Module`` subclass, exposed as ``module_src`` — into decomposed predictors
     plus plain Python instead of only tuning instructions.
@@ -32,9 +33,17 @@ class Flex(Module, Parameter):
     The optimizer-authored code runs isolated; only provided-tool calls and LM calls go back to the
     host, which makes the real LM calls.
 
+    State-only saves record the names of all supplied tools and named LMs, even if the optimized
+    code doesn't call them. When loading, provide at least those names in their original categories.
+    The implementations can differ.
+
     Args:
         signature: A ``dspy.Signature`` class or string declaring inputs/outputs.
         tools: ``dspy.Tool`` instances or named callables.
+        lms: Extra models exposed as named tools. For example, ``lms={"critic": review_lm}``
+            lets the baseline and optimized code call ``critic(prompt="...")`` for a text answer.
+            The configured LM or ``set_lm`` still drives the baseline and ordinary predictors.
+            Calls share ``max_predictor_calls``. Like tools, supply these models again when loading state.
         interpreter_factory: Zero-argument callable returning a fresh ``CodeInterpreter`` for each
             interpreter session. Defaults to ``dspy.PythonInterpreter`` (sandbox, requires Deno).
             ``dspy.configure(interpreter_factory=...)`` replaces the default.
@@ -47,6 +56,7 @@ class Flex(Module, Parameter):
         signature: Any,
         *,
         tools: list[Any] | None = None,
+        lms: dict[str, BaseLM] | None = None,
         interpreter_factory: Callable[[], CodeInterpreter] = PythonInterpreter,
         max_predictor_calls: int | None = 100,
     ):
@@ -54,7 +64,10 @@ class Flex(Module, Parameter):
 
         self._signature_cls = ensure_signature(signature)
         self._name = getattr(self._signature_cls, "__name__", None) or "Flex"
-        self._flex_ctx = FlexContext(signature_cls=self._signature_cls, tools=list(tools or []))
+        self._flex_ctx = FlexContext(signature_cls=self._signature_cls, tools=list(tools or []), lms=dict(lms or {}))
+        for name, lm in self._flex_ctx.lms.items():
+            if not isinstance(lm, BaseLM):
+                raise TypeError(f"Expected a dspy.BaseLM for {name!r}")
 
         self._module_src: str | None = None
         self.lm = None
@@ -76,6 +89,8 @@ class Flex(Module, Parameter):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
+        if not hasattr(self._flex_ctx, "lms"):  # Whole programs saved before named LMs.
+            self._flex_ctx.lms = {}
         self._rebuild_bridge()
         if self._module_src is not None:
             self._bridge.bind(self._module_src)
@@ -92,9 +107,19 @@ class Flex(Module, Parameter):
         return {
             "module_src": self._module_src,
             "lm": self.lm.dump_state() if self.lm else None,
+            "required_tools": sorted(self._flex_ctx.tools_by_name()),
+            "required_lms": sorted(self._flex_ctx.lms),
         }
 
     def load_state(self, state: dict[str, Any], *, allow_unsafe_lm_state: bool = False) -> None:
+        missing = []
+        if tools := sorted(set(state.get("required_tools", [])) - self._flex_ctx.tools_by_name().keys()):
+            missing.append(f"tools={tools}")
+        if lms := sorted(set(state.get("required_lms", [])) - self._flex_ctx.lms.keys()):
+            missing.append(f"lms={lms}")
+        if missing:
+            raise ValueError(f"Missing Flex dependencies: {', '.join(missing)}. Supply them by name when constructing Flex.")
+
         module_src = state.get("module_src")
         if module_src:
             self._bind_code(module_src)
@@ -145,8 +170,16 @@ class Flex(Module, Parameter):
                 sig_arg = f"dspy.Signature({sig_str!r}, {instructions!r}, custom_types={{{bindings}}})"
             else:
                 sig_arg = f"dspy.Signature({sig_str!r}, {instructions!r})" if instructions else repr(sig_str)
-        tool_names = list(self._flex_ctx.context_names())
+        tool_names = [*self._flex_ctx.tools_by_name(), *self._flex_ctx.lms]
         if tool_names:
+            validate_rlm_tool_names(tool_names, set(cls.input_fields))
+            reserved = {"self", "super", self._class_name(), *self._flex_ctx.custom_types()}
+            if preamble:
+                reserved.add(sig_arg)
+            for name in tool_names:
+                # Python mangles private names inside the generated class.
+                if name in reserved or (name.startswith("__") and not name.endswith("__")):
+                    raise ValueError(f"Tool name {name!r} is reserved by the generated Flex module")
             attr, ctor = "rlm", f"dspy.RLM({sig_arg}, tools=[{', '.join(tool_names)}])"
         else:
             attr, ctor = "predict", f"dspy.Predict({sig_arg})"
