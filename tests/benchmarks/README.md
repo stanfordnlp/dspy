@@ -1,6 +1,6 @@
 # Benchmarks
 
-These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, retrieval, batching, `Evaluate`, the optimizers, `RLM`, and the code interpreters. A fake LM stands in for the model, so nothing touches the network. Optimizers call internal signatures a scripted fake can't anticipate, so their benchmarks use `utils.PlaceholderAdapter`, which formats each prompt for real and answers every output field with a placeholder of its type.
+These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, retrieval, batching, `Evaluate`, the optimizers, `RLM`, `Flex`, and the code interpreters and `InterpreterPool`. A fake LM stands in for the model, so nothing touches the network. Optimizers call internal signatures a scripted fake can't anticipate, so their benchmarks use `utils.PlaceholderAdapter`, which formats each prompt for real and answers every output field with a placeholder of its type.
 
 Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch on the same runner. The result appears in three places:
 
@@ -14,7 +14,7 @@ Each push to `main` also saves its results as a `benchmark-results` workflow art
 
 Most benchmarks count CPU instructions under Valgrind instead of timing them. Counts repeat within 1% from run to run, even on a busy shared runner, so a 10% threshold catches real regressions without flaky failures.
 
-Instruction counting only sees the benchmark's own process. `test_processes.py` covers work that runs in another process: importing DSPy in a fresh interpreter, and the `LocalInterpreter` and Deno `PythonInterpreter` sandboxes. These are marked `walltime` and measured in wall-clock time: the workflow runs the base and the pull request twice each, alternating, and keeps each benchmark's fastest median. Wall-clock changes are reported but don't fail the check.
+Instruction counting only sees the benchmark's own process. `test_processes.py` covers work that runs in another process: importing DSPy in a fresh interpreter, the `LocalInterpreter` and Deno `PythonInterpreter` sandboxes, and `Flex`, which runs its program in one. These are marked `walltime` and measured in wall-clock time: the workflow runs the base and the pull request twice each, alternating, and keeps each benchmark's fastest median. Wall-clock changes are reported but don't fail the check. A benchmark whose rounds need untimed preparation, such as waiting for `InterpreterPool` to refill, uses `benchmark.pedantic(..., setup=...)`.
 
 ## Writing a benchmark
 

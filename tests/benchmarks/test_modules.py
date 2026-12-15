@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 import dspy
 from dspy.utils.dummies import DummyVectorizer
 from tests.benchmarks.utils import PlaceholderAdapter, cycling_lm
@@ -9,8 +11,8 @@ from tests.benchmarks.utils import PlaceholderAdapter, cycling_lm
 CORPUS = [f"Passage {i} about the city number {i % 37} and its {i % 11} rivers." for i in range(500)]
 
 
-def build_retriever(embedder):
-    retriever = dspy.retrievers.Embeddings(corpus=CORPUS, embedder=embedder, k=5)
+def build_retriever(embedder, retriever_cls=dspy.retrievers.Embeddings):
+    retriever = retriever_cls(corpus=CORPUS, embedder=embedder, k=5)
     # Each retriever starts an Unbatchify thread that polls on a timer. Valgrind counts every
     # thread, so stop it; searches then call the batch function directly (see conftest.py).
     retriever.search_fn.close()
@@ -24,8 +26,9 @@ def test_build_embeddings_index_500(benchmark):
     assert len(benchmark(build_retriever, embedder).corpus) == 500
 
 
-def test_embeddings_search_500(benchmark):
-    retriever = build_retriever(DummyVectorizer(256))
+@pytest.mark.parametrize("retriever_cls", [dspy.Embeddings, dspy.EmbeddingsWithScores], ids=lambda cls: cls.__name__)
+def test_embeddings_search_500(benchmark, retriever_cls):
+    retriever = build_retriever(DummyVectorizer(256), retriever_cls)
     assert len(benchmark(retriever, "rivers of city number 7").passages) == 5
 
 
@@ -50,6 +53,27 @@ def test_acall_10_concurrent(benchmark):
             return await asyncio.gather(*(program.acall(question=f"Question {i}?") for i in range(10)))
 
     assert len(benchmark(lambda: asyncio.run(gather()))) == 10
+
+
+class AsyncAnswer(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.predict = dspy.Predict("question -> answer")
+
+    async def aforward(self, question):
+        return await self.predict.acall(question=question)
+
+
+def test_syncify_call(benchmark):
+    # syncify runs the module's aforward on an event loop for each synchronous call.
+    program = dspy.syncify(AsyncAnswer())
+    lm = cycling_lm([{"answer": "Paris"}])
+
+    def call():
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+            return program(question="What is the capital of France?")
+
+    assert benchmark(call).answer == "Paris"
 
 
 def test_best_of_3(benchmark):

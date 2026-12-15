@@ -6,6 +6,7 @@ time instead (see README.md).
 
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -70,6 +71,36 @@ def test_inject_1mb_variable(benchmark, interpreter):
 def test_20_tool_calls(benchmark, interpreter):
     code = "for _ in range(20):\n    echo(text='hi')\n'ok'"
     assert benchmark(interpreter.execute, code) == "ok"
+
+
+def flex_call(flex, lm):
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        return flex(value=2)
+
+
+@pytest.mark.parametrize("interpreter_cls", INTERPRETERS)
+def test_flex_forward(benchmark, interpreter_cls):
+    # Flex's default program runs one Predict inside a fresh interpreter on every call.
+    flex = dspy.Flex("value: int -> result: int", interpreter_factory=interpreter_cls)
+    assert benchmark(flex_call, flex, cycling_lm([{"result": "4"}])).result == 4
+
+
+@pytest.mark.deno
+def test_flex_forward_from_interpreter_pool(benchmark):
+    # The pool starts interpreters ahead of need. Each round first waits, untimed, for one to be ready,
+    # so this measures a pool hit; back-to-back calls would outrun the refills and measure boots.
+    with dspy.InterpreterPool(PythonInterpreter, size=1) as pool:
+        flex = dspy.Flex("value: int -> result: int", interpreter_factory=pool)
+        lm = cycling_lm([{"result": "4"}])
+
+        def wait_for_ready_interpreter(*_):  # receives the target's args
+            deadline = time.monotonic() + 60
+            while pool._ready.empty():
+                assert time.monotonic() < deadline, "the pool never started an interpreter"
+                time.sleep(0.01)
+
+        result = benchmark.pedantic(flex_call, args=(flex, lm), setup=wait_for_ready_interpreter, rounds=10)
+        assert result.result == 4
 
 
 @pytest.mark.parametrize("interpreter_cls", INTERPRETERS)

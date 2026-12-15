@@ -12,7 +12,9 @@ from dspy.teleprompt import (
     GEPA,
     SIMBA,
     BootstrapFewShot,
+    BootstrapFewShotWithOptuna,
     BootstrapFewShotWithRandomSearch,
+    InferRules,
     KNNFewShot,
     MIPROv2,
 )
@@ -67,6 +69,34 @@ def test_knn_fewshot_compile_and_call(benchmark):
             return program(question="Question 7?")
 
     assert benchmark(compile_and_call).answer == "Paris"
+
+
+@pytest.mark.extra  # needs optuna
+def test_bootstrap_optuna(benchmark):
+    trainset, valset = make_set(8), make_set(8)
+    lm = cycling_lm([{"answer": "Paris"}])
+
+    def compile_program():
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+            optimizer = BootstrapFewShotWithOptuna(
+                metric=exact_match, max_bootstrapped_demos=2, max_labeled_demos=2, num_candidate_programs=3, num_threads=1
+            )
+            return optimizer.compile(dspy.Predict("question -> answer"), trainset=trainset, valset=valset, max_demos=2)
+
+    assert len(benchmark(compile_program).demos) == 1
+
+
+def test_infer_rules(benchmark):
+    # Bootstraps demos, asks the LM for natural-language rules from them, and evaluates each candidate.
+    trainset, valset = make_set(8), make_set(8)
+    lm = cycling_lm([{"answer": "Paris"}])
+
+    def compile_program():
+        with dspy.context(lm=lm, adapter=PlaceholderAdapter()):
+            optimizer = InferRules(metric=exact_match, num_candidates=2, num_rules=3, num_threads=1)
+            return optimizer.compile(dspy.Predict("question -> answer"), trainset=trainset, valset=valset)
+
+    assert "Paris" in benchmark(compile_program).signature.instructions
 
 
 @pytest.mark.extra  # needs optuna
