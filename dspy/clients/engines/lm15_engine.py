@@ -8,6 +8,13 @@ from dataclasses import replace
 from dspy._vendor.lm15.registry import canonical_provider
 from dspy._vendor.lm15.router import LITELLM_PROVIDER_PREFIXES
 from dspy._vendor.lm15.types import StreamEvent
+from dspy.clients.engines._source_evidence import (
+    _begin_replay_dispatch,
+    _check_replay_target,
+    _invalidate_source,
+    _publish_source,
+    _target_facts,
+)
 from dspy.clients.engines.base import validate_request
 from dspy.clients.engines.lifecycle import aclosing_stream, closing_stream
 from dspy.clients.engines.stream_guard import achecked_stream, checked_stream
@@ -80,6 +87,29 @@ def _model_string(model: str, model_type: str, providers=()) -> str:
     return model
 
 
+def _resolve_model(router, model_type, model, providers):
+    routed = _model_string(model, model_type, providers)
+    if model_type == "chat":
+        return router.resolve_openai_chat(routed)
+    resolution = router.resolve(routed)
+    if model_type == "auto":
+        return resolution
+    from dspy._vendor.lm15.registry import lookup
+
+    declared = {d.id: d for d in providers}
+    definition = declared.get(resolution.provider) or lookup(resolution.provider)
+    if definition is None or definition.dialect != "openai-responses":
+        raise UnsupportedFeatureError(f"{model!r} does not select a Responses API endpoint.")
+    return resolution
+
+
+def _resolve_offline(config, model_type, model):
+    """Use the same resolver without allocating a dispatch engine or transport."""
+    if model_type not in {"auto", "chat", "responses"}:
+        raise UnsupportedFeatureError("lm15 engines support chat and Responses APIs, not text completions.")
+    return _resolve_model(LMRouter(config), model_type, model, config.providers)
+
+
 class _Routing:
     def _init_routing(self, config, model_type):
         if model_type not in {"auto", "chat", "responses"}:
@@ -92,19 +122,7 @@ class _Routing:
 
     def resolve(self, model: str):
         """Offline routing. Callers inspect canonical errors, not a wrapped cause."""
-        routed = _model_string(model, self.model_type, self.config.providers)
-        if self.model_type == "chat":
-            return self.router.resolve_openai_chat(routed)
-        resolution = self.router.resolve(routed)
-        if self.model_type == "auto":
-            return resolution
-        from dspy._vendor.lm15.registry import lookup
-
-        declared = {d.id: d for d in self.config.providers}
-        definition = declared.get(resolution.provider) or lookup(resolution.provider)
-        if definition is None or definition.dialect != "openai-responses":
-            raise UnsupportedFeatureError(f"{model!r} does not select a Responses API endpoint.")
-        return resolution
+        return _resolve_model(self.router, self.model_type, model, self.config.providers)
 
     def _target(self, request, *, streaming=False):
         validate_request(request)
@@ -143,6 +161,21 @@ class _Routing:
             return self.router.plan(replace(request, model=f"{resolution.provider}:{resolution.model}"))
 
 
+def _observe_target(backend, request, provider, routed):
+    try:
+        return _target_facts(backend, request, provider, routed)
+    except Exception:
+        _invalidate_source(backend, request)
+        return None
+
+
+def _observe_result(backend, request, result, facts):
+    try:
+        _publish_source(backend, request, result, facts)
+    except Exception:
+        _invalidate_source(backend, request)
+
+
 class LM15Engine(_Routing):
     """One synchronous native attempt. Close after its active calls finish."""
 
@@ -151,16 +184,33 @@ class LM15Engine(_Routing):
         self.router = LMRouter(self.config)
 
     def complete(self, request: Request) -> Response:
+        return self._complete(request, None)
+
+    def _complete(self, request, replay):
         from dspy.clients.lm15_boundary import repair_tool_arguments
 
+        _begin_replay_dispatch(self, request, replay, streaming=False, asynchronous=False)
         provider, routed = self._target(request)
-        return repair_tool_arguments(provider.complete(routed))
+        facts = _observe_target(self, request, provider, routed)
+        _check_replay_target(self, request, replay, provider, routed)
+        response = repair_tool_arguments(provider.complete(routed))
+        _observe_result(self, request, response, facts)
+        return response
 
     def stream(self, request: Request) -> Iterator[StreamEvent]:
+        yield from self._stream(request, None)
+
+    def _stream(self, request, replay):
+        _begin_replay_dispatch(self, request, replay, streaming=True, asynchronous=False)
         provider, routed = self._target(request, streaming=True)
+        facts = _observe_target(self, request, provider, routed)
+        _check_replay_target(self, request, replay, provider, routed)
         events = checked_stream(provider.stream(routed), provider=provider.provider)
         with closing_stream(events):
-            yield from events
+            for event in events:
+                if event.type == "end":
+                    _observe_result(self, request, event, facts)
+                yield event
 
     def close(self):
         with self._lock:
@@ -182,21 +232,40 @@ class AsyncLM15Engine(_Routing):
         self.router = AsyncLMRouter(self.config)
 
     async def complete(self, request: Request) -> Response:
+        return await self._complete(request, None)
+
+    async def _complete(self, request, replay):
         import asyncio
 
         from dspy.clients.lm15_boundary import repair_tool_arguments
 
         # Construction may load or refresh credentials synchronously.
+        _begin_replay_dispatch(self, request, replay, streaming=False, asynchronous=True)
         provider, routed = await asyncio.to_thread(self._target, request)
-        return repair_tool_arguments(await provider.complete(routed))
+        facts = _observe_target(self, request, provider, routed)
+        _check_replay_target(self, request, replay, provider, routed)
+        response = repair_tool_arguments(await provider.complete(routed))
+        _observe_result(self, request, response, facts)
+        return response
 
     async def stream(self, request: Request) -> AsyncIterator[StreamEvent]:
+        events = self._stream(request, None)
+        async with aclosing_stream(events):
+            async for event in events:
+                yield event
+
+    async def _stream(self, request, replay):
         import asyncio
 
+        _begin_replay_dispatch(self, request, replay, streaming=True, asynchronous=True)
         provider, routed = await asyncio.to_thread(self._target, request, streaming=True)
+        facts = _observe_target(self, request, provider, routed)
+        _check_replay_target(self, request, replay, provider, routed)
         events = achecked_stream(provider.stream(routed), provider=provider.provider)
         async with aclosing_stream(events):
             async for event in events:
+                if event.type == "end":
+                    _observe_result(self, request, event, facts)
                 yield event
 
     async def aclose(self):

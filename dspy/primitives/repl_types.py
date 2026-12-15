@@ -16,7 +16,7 @@ import pydantic
 from pydantic import Field
 
 from dspy.adapters.types.base_type import _MARKER_PATTERN, CUSTOM_TYPE_END_IDENTIFIER, CUSTOM_TYPE_START_IDENTIFIER
-from dspy.adapters.utils import serialize_for_json
+from dspy.adapters.utils import _serialize_for_prompt
 
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
@@ -63,7 +63,7 @@ class REPLVariable(pydantic.BaseModel):
             field_info: Optional pydantic FieldInfo with desc/constraints metadata
             preview_chars: Max characters for preview
         """
-        jsonable = serialize_for_json(value)
+        jsonable = _serialize_for_prompt(value)
         if isinstance(jsonable, (dict, list)):
             value_str = json.dumps(jsonable, indent=2)
         else:

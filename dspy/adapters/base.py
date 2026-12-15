@@ -12,13 +12,29 @@ from dspy.adapters.types.base_type import CUSTOM_TYPE_START_IDENTIFIER, parts_fr
 from dspy.adapters.types.citation import Citations
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import Tool, ToolCalls
-from dspy.adapters.utils import apply_output_field_defaults, serialize_for_json
+from dspy.adapters.utils import _serialize_for_prompt, apply_output_field_defaults
 from dspy.clients.base_lm import BaseLM
 from dspy.clients.call_result import response_text
 from dspy.clients.capabilities import tool_result_media, with_capability_planning
 from dspy.clients.requests import build_request
 from dspy.dsp.utils.settings import settings
 from dspy.lm15 import Message, Request, Response, TextPart
+from dspy.primitives._native_history import (
+    _bind_request_history,
+    _candidate_history,
+    _claim_history_format,
+    _history_format_scope,
+    _publish_prompt_history,
+    _rebase_associations,
+    _take_prompt_history,
+)
+from dspy.primitives.native_record import (
+    _NATIVE_RECORD_KEY,
+    _active_attempt,
+    _message_key,
+    _record_adapter_attempt,
+    _stage_native,
+)
 from dspy.signatures.signature import Signature
 from dspy.utils.callback import BaseCallback, with_callbacks
 from dspy.utils.exceptions import AdapterParseError
@@ -26,6 +42,20 @@ from dspy.utils.exceptions import AdapterParseError
 logger = logging.getLogger(__name__)
 
 _DEFAULT_NATIVE_RESPONSE_TYPES = [Citations, Reasoning]
+
+_HISTORY_HOOKS = (
+    "format", "_call_preprocess", "format_conversation_history", "_get_history_field_name",
+    "_get_tool_call_input_field_name", "_get_tool_call_output_field_name", "_prepare_response_format",
+    "format_user_message_content", "format_assistant_message_content", "format_demos",
+    "format_system_message", "format_field_description", "format_field_structure",
+    "format_task_description", "format_field_with_value", "user_message_output_requirements",
+)
+_BUILTIN_HISTORY_METHODS = {}
+_BUILTIN_HISTORY_TYPES = {
+    ("dspy.adapters.chat_adapter", "ChatAdapter"),
+    ("dspy.adapters.json_adapter", "JSONAdapter"),
+    ("dspy.adapters.xml_adapter", "XMLAdapter"),
+}
 
 
 @dataclass(frozen=True)
@@ -109,6 +139,10 @@ class Adapter:
         # Decorate format() and parse() method with with_callbacks
         cls.format = with_callbacks(cls.format)
         cls.parse = with_callbacks(cls.parse)
+        if (cls.__module__, cls.__name__) in _BUILTIN_HISTORY_TYPES:
+            _BUILTIN_HISTORY_METHODS[cls] = {
+                name: getattr(cls, name) for name in _HISTORY_HOOKS if hasattr(cls, name)
+            }
 
     def _call_preprocess(
         self,
@@ -150,6 +184,7 @@ class Adapter:
 
                 signature = signature.delete(tool_call_output_field_name)
                 signature = signature.delete(tool_call_input_field_name)
+                Adapter._note_native_tool_input(self, tool_call_input_field_name)
             elif tool_call_output_field_name:
                 for key in ("tools", "tool_choice", "parallel_tool_calls"):
                     lm_kwargs.pop(key, None)
@@ -183,6 +218,14 @@ class Adapter:
     ) -> list[dict[str, Any]]:
         """Parse each `Response` into the output fields of the original signature."""
         values = []
+        attempt = _active_attempt(self)
+        records = []
+        tool_field = attempt.request_tool_field if attempt is not None else None
+        if tool_field in processed_signature.input_fields:
+            tool_field = None
+        verified_history = attempt is not None and _verified_history_classification(
+            self, original_signature, processed_signature,
+        )
 
         tool_call_output_field_name = self._get_tool_call_output_field_name(original_signature)
 
@@ -257,9 +300,30 @@ class Adapter:
                 value["logprobs"] = response.logprobs
 
             values.append(value)
+            if attempt is not None:
+                records.append(
+                    attempt.recorder.capture(response, value, request_tool_field=tool_field)
+                    if verified_history else None
+                )
 
+        _stage_native(attempt, responses, values, records)
         return values
 
+    def _note_native_tool_input(self, name: str) -> None:
+        attempt = _active_attempt(self)
+        if attempt is None:
+            return
+        from dspy.adapters.chat_adapter import ChatAdapter
+        from dspy.adapters.json_adapter import JSONAdapter
+        from dspy.adapters.xml_adapter import XMLAdapter
+
+        # Only these known renderers treat the consumed field as request-only.
+        if type(self) in (ChatAdapter, JSONAdapter, XMLAdapter) and not {
+            "_call_preprocess", "format", "format_user_message_content",
+        }.intersection(vars(self)):
+            attempt.request_tool_field = name
+
+    @_record_adapter_attempt
     @with_capability_planning
     def __call__(
         self,
@@ -286,15 +350,20 @@ class Adapter:
             signature's output field names. For multiple generations (n > 1), returns multiple dictionaries.
         """
         processed_signature = self._call_preprocess(lm, lm_kwargs, signature, inputs)
-        prompt = self.format(processed_signature, demos, inputs)
-        request = _place_tool_result_media(build_request(lm, prompt, lm_kwargs), lm, lm_kwargs)
+        prompt, association = _format_for_request(self, signature, processed_signature, demos, inputs)
+        request = build_request(lm, prompt, lm_kwargs)
+        request, association = _request_with_history_media(prompt, association, request, lm, lm_kwargs)
         if settings.send_stream and settings.stream_listeners:
             from dspy.streaming.messages import _StreamSignature, sync_send_to_stream
 
             sync_send_to_stream(settings.send_stream, _StreamSignature(id(settings.caller_predict), processed_signature))
-        responses = [lm(candidate, **options) for candidate, options in _candidate_calls(lm, lm_kwargs, request)]
+        responses = []
+        for candidate, options in _candidate_calls(lm, lm_kwargs, request):
+            with _bind_request_history(lm, candidate, _candidate_history(association, candidate)):
+                responses.append(lm(candidate, **options))
         return self._call_postprocess(processed_signature, signature, responses)
 
+    @_record_adapter_attempt
     @with_capability_planning
     async def acall(
         self,
@@ -305,13 +374,17 @@ class Adapter:
         inputs: dict[str, Any],
     ) -> list[dict[str, Any]]:
         processed_signature = self._call_preprocess(lm, lm_kwargs, signature, inputs)
-        prompt = self.format(processed_signature, demos, inputs)
-        request = _place_tool_result_media(build_request(lm, prompt, lm_kwargs), lm, lm_kwargs)
+        prompt, association = _format_for_request(self, signature, processed_signature, demos, inputs)
+        request = build_request(lm, prompt, lm_kwargs)
+        request, association = _request_with_history_media(prompt, association, request, lm, lm_kwargs)
         if settings.send_stream and settings.stream_listeners:
             from dspy.streaming.messages import _StreamSignature
 
             await settings.send_stream.send(_StreamSignature(id(settings.caller_predict), processed_signature))
-        responses = [await lm.acall(candidate, **options) for candidate, options in _candidate_calls(lm, lm_kwargs, request)]
+        responses = []
+        for candidate, options in _candidate_calls(lm, lm_kwargs, request):
+            with _bind_request_history(lm, candidate, _candidate_history(association, candidate)):
+                responses.append(await lm.acall(candidate, **options))
         return self._call_postprocess(processed_signature, signature, responses)
 
     def format(
@@ -354,6 +427,7 @@ class Adapter:
         Returns:
             The rendered `Prompt`.
         """
+        witness = _claim_history_format(self, signature, demos, inputs)
         inputs_copy = dict(inputs)
         fallback_names = {
             field.json_schema_extra["__dspy_reasoning_field"]: name
@@ -372,14 +446,22 @@ class Adapter:
         # If the signature and inputs have conversation history, we need to format the conversation history and
         # remove the history field from the signature.
         history_field_name = self._get_history_field_name(signature)
+        alternatives = ()
         if history_field_name:
             # In order to format the conversation history, we need to remove the history field from the signature.
             signature_without_history = signature.delete(history_field_name)
-            conversation_history = self.format_conversation_history(
-                signature_without_history,
-                history_field_name,
-                inputs_copy,
-            )
+            validation = _history_validation_signature(witness, history_field_name, fallback_names)
+            if (
+                validation is not None and type(inputs_copy.get(history_field_name)) is History
+                and History.format is _STANDARD_HISTORY_ENTRY_FORMAT
+            ):
+                conversation_history, alternatives = _format_conversation_history_impl(
+                    self, signature_without_history, history_field_name, inputs_copy, validation_signature=validation,
+                )
+            else:
+                conversation_history = self.format_conversation_history(
+                    signature_without_history, history_field_name, inputs_copy,
+                )
 
         messages = []
         system_message = self.format_system_message(signature)
@@ -387,12 +469,16 @@ class Adapter:
         content = self.format_user_message_content(
             signature_without_history if history_field_name else signature, inputs_copy, main_request=True
         )
+        history_offset = len(messages)
         if history_field_name:
             messages.extend(conversation_history)
         if content:
             messages.append(user_message(content))
 
-        return Prompt(system=system_message or None, messages=tuple(messages))
+        prompt = Prompt(system=system_message or None, messages=tuple(messages))
+        if alternatives:
+            _publish_offset_history(witness, prompt, conversation_history, alternatives, history_offset)
+        return prompt
 
     def format_system_message(self, signature: type[Signature]) -> str:
         """Format the system message for the LM call.
@@ -540,10 +626,7 @@ class Adapter:
         return messages
 
     def _get_history_field_name(self, signature: type[Signature]) -> str | None:
-        for name, field in signature.input_fields.items():
-            if field.annotation == History:
-                return name
-        return None
+        return _history_field_name(signature)
 
     def _get_tool_call_input_field_name(self, signature: type[Signature]) -> str | None:
         for name, field in signature.input_fields.items():
@@ -579,11 +662,7 @@ class Adapter:
         Returns:
             A list of multiturn lm15 messages.
         """
-        if history_field_name not in inputs:
-            return []
-
-        messages = inputs[history_field_name].format(self, signature)
-        del inputs[history_field_name]
+        messages, _ = _format_conversation_history_impl(self, signature, history_field_name, inputs)
         return messages
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
@@ -633,6 +712,12 @@ def _candidate_calls(lm: BaseLM, lm_kwargs: dict[str, Any], request: Request) ->
 
 
 def _place_tool_result_media(request: Request, lm: BaseLM, lm_kwargs: dict[str, Any]) -> Request:
+    return _place_tool_result_media_with_boundaries(request, lm, lm_kwargs)[0]
+
+
+def _place_tool_result_media_with_boundaries(
+    request: Request, lm: BaseLM, lm_kwargs: dict[str, Any],
+) -> tuple[Request, tuple[int, ...]]:
     """Move tool-result media the backend running ``request`` cannot carry into a user message after the results.
 
     Chat Completions tool rows, for example, take text only. Each moved part leaves a placeholder in its tool
@@ -640,9 +725,10 @@ def _place_tool_result_media(request: Request, lm: BaseLM, lm_kwargs: dict[str, 
     """
     tool_results = [part for message in request.messages if message.role == "tool" for part in message.parts]
     if not any(item.type in MEDIA_KINDS for part in tool_results for item in getattr(part, "content", ())):
-        return request
+        return request, tuple(range(len(request.messages) + 1))
     unsupported = MEDIA_KINDS - tool_result_media(lm, lm_kwargs, request)
     messages = []
+    boundaries = [0]
     for message in request.messages:
         results, attachments = [], []
         for part in message.parts if message.role == "tool" else ():
@@ -661,14 +747,16 @@ def _place_tool_result_media(request: Request, lm: BaseLM, lm_kwargs: dict[str, 
             messages.extend([replace(message, parts=tuple(results)), Message.user(tuple(attachments))])
         else:
             messages.append(message)
-    return replace(request, messages=tuple(messages)) if len(messages) != len(request.messages) else request
+        boundaries.append(len(messages))
+    result = replace(request, messages=tuple(messages)) if len(messages) != len(request.messages) else request
+    return result, tuple(boundaries)
 
 
 def _tool_result_content(value: Any) -> str | tuple[Part, ...]:
     if isinstance(value, str):
         content = value
     else:
-        serialized = serialize_for_json(value)
+        serialized = _serialize_for_prompt(value)
         # A bare custom type that formats to text renders as that text, as in `format_field_value`, not as a
         # JSON string; one that serializes to structured data (e.g. `Score`) is JSON-encoded like any value.
         is_text = isinstance(value, Type) and isinstance(serialized, str)
@@ -679,3 +767,173 @@ def _tool_result_content(value: Any) -> str | tuple[Part, ...]:
     # Custom types such as `dspy.Image` serialize to marker-wrapped content parts; send the parts so the
     # provider receives the image itself rather than its encoding as text.
     return parts_from_text(content)
+
+
+_STANDARD_HISTORY_SELECTOR = Adapter._get_history_field_name
+_STANDARD_FORMAT = Adapter.format
+_STANDARD_HISTORY_FORMAT = Adapter.format_conversation_history
+_STANDARD_HISTORY_ENTRY_FORMAT = History.format
+
+
+def _history_field_name(signature):
+    return next((name for name, field in signature.input_fields.items() if field.annotation == History), None)
+
+
+def _verified_history_classification(adapter, original, processed):
+    try:
+        original_history = _history_field_name(original)
+        if _history_field_name(processed) != original_history:
+            return False
+        if getattr(adapter._get_history_field_name, "__func__", None) is not _STANDARD_HISTORY_SELECTOR:
+            return False
+        if original_history is None:
+            return True
+
+        from dspy.adapters.chat_adapter import ChatAdapter
+        from dspy.adapters.json_adapter import JSONAdapter
+        from dspy.adapters.xml_adapter import XMLAdapter
+
+        return (
+            getattr(adapter.format, "__func__", None) in (_STANDARD_FORMAT, ChatAdapter.format, XMLAdapter.format)
+            and getattr(adapter.format_conversation_history, "__func__", None) is _STANDARD_HISTORY_FORMAT
+            and getattr(adapter._call_preprocess, "__func__", None) in (Adapter._call_preprocess, JSONAdapter._call_preprocess)
+            and getattr(adapter.format_user_message_content, "__func__", None) in (
+                Adapter.format_user_message_content, ChatAdapter.format_user_message_content,
+                XMLAdapter.format_user_message_content,
+            )
+        )
+    except Exception:
+        return False
+
+_STANDARD_BUILD_REQUEST = build_request
+_STANDARD_PREPROCESS = Adapter._call_preprocess
+
+
+
+def _trusted_history_format(adapter, original, processed):
+    from dspy.adapters.chat_adapter import ChatAdapter
+    from dspy.adapters.json_adapter import JSONAdapter
+    from dspy.adapters.xml_adapter import XMLAdapter
+
+    try:
+        kind = type(adapter)
+        field = _history_field_name(original)
+        if (
+            kind not in (ChatAdapter, JSONAdapter, XMLAdapter) or field is None
+            or _NATIVE_RECORD_KEY in original.fields or _NATIVE_RECORD_KEY in processed.fields
+            or any(annotation not in (Reasoning, Citations, ToolCalls) for annotation in adapter.native_response_types)
+            or vars(adapter).keys() & set(_HISTORY_HOOKS)
+            or not _verified_history_classification(adapter, original, processed)
+        ):
+            return False
+        formatter = adapter.format.__func__
+        if formatter is not _STANDARD_FORMAT and getattr(formatter, "__wrapped__", None) is not _STANDARD_FORMAT:
+            return False
+        if kind is not JSONAdapter and adapter._call_preprocess.__func__ is not _STANDARD_PREPROCESS:
+            return False
+        methods = _BUILTIN_HISTORY_METHODS.get(kind)
+        return methods is not None and all(
+            getattr(getattr(adapter, name), "__func__", None) is method for name, method in methods.items()
+        )
+    except Exception:
+        return False
+
+
+def _format_for_request(adapter, original, processed, demos, inputs):
+    enabled = _trusted_history_format(adapter, original, processed)
+    with _history_format_scope(adapter, original, processed, demos, inputs, enabled=enabled) as witness:
+        prompt = adapter.format(processed, demos, inputs)
+        return prompt, _take_prompt_history(witness, prompt)
+
+
+def _history_validation_signature(witness, history_field, fallback):
+    if witness is None:
+        return None
+    try:
+        original, processed = witness.original_signature, witness.processed_signature
+        if _history_field_name(original) != history_field or _history_field_name(processed) != history_field:
+            return None
+        fields = {}
+        for name, field in processed.input_fields.items():
+            if name != history_field:
+                if name not in original.input_fields or original.input_fields[name].annotation != field.annotation:
+                    return None
+                fields[name] = field
+        actual_outputs = processed.output_fields
+        seen = set()
+        for name, field in original.output_fields.items():
+            current = fallback.get(name, name)
+            if current in fields or current in seen or current == _NATIVE_RECORD_KEY:
+                return None
+            if name in fallback and (
+                field.annotation is not Reasoning or current not in actual_outputs
+                or Reasoning._fallback_field_name(original, name) != current
+            ):
+                return None
+            if current in actual_outputs:
+                if actual_outputs[current].annotation != field.annotation:
+                    return None
+                seen.add(current)
+            elif not (
+                (field.annotation is ToolCalls and witness.adapter.use_native_function_calling)
+                or (field.annotation in (Reasoning, Citations) and field.annotation in witness.adapter.native_response_types)
+            ):
+                return None
+            fields[current] = field
+        if seen != actual_outputs.keys() or not fallback.keys() <= original.output_fields.keys():
+            return None
+        return Signature(fields, original.instructions)
+    except Exception:
+        return None
+
+
+def _format_conversation_history_impl(adapter, signature, name, inputs, *, validation_signature=None):
+    if name not in inputs:
+        return [], ()
+    history = inputs[name]
+    if validation_signature is None:
+        messages, alternatives = history.format(adapter, signature), ()
+    else:
+        messages, alternatives = history._format_with_native(adapter, signature, validation_signature=validation_signature)
+    del inputs[name]
+    return messages, alternatives
+
+
+def _publish_offset_history(witness, prompt, history, alternatives, offset):
+    try:
+        if all(prompt.messages[offset + i] is message for i, message in enumerate(history)):
+            positioned = tuple(replace(alt, start=alt.start + offset, stop=alt.stop + offset) for alt in alternatives)
+            _publish_prompt_history(witness, prompt, positioned)
+    except Exception:
+        pass
+
+
+def _request_history_handoff(prompt, association, request, lm):
+    try:
+        if (
+            association is None or build_request is not _STANDARD_BUILD_REQUEST
+            or getattr(lm, "_build_adapter_request", None) is not None
+            or len(association.messages) != len(prompt.messages)
+            or any(a is not b for a, b in zip(association.messages, prompt.messages, strict=True))
+        ):
+            return None
+        prefix = len(request.messages) - len(prompt.messages)
+        if prefix != 0 and not (
+            prefix == 1 and getattr(lm, "use_developer_role", False)
+            and isinstance(prompt.system, str) and request.system is None
+            and _message_key(request.messages[0]) == _message_key(Message.developer(prompt.system))
+        ):
+            return None
+        if any(a is not b for a, b in zip(request.messages[prefix:], prompt.messages, strict=True)):
+            return None
+        return _rebase_associations(association, request.messages, tuple(range(prefix, len(request.messages) + 1)))
+    except Exception:
+        return None
+
+
+def _request_with_history_media(prompt, association, request, lm, options):
+    association = _request_history_handoff(prompt, association, request, lm)
+    if association is None:
+        return _place_tool_result_media(request, lm, options), None
+    request, boundaries = _place_tool_result_media_with_boundaries(request, lm, options)
+    return request, _rebase_associations(association, request.messages, boundaries)

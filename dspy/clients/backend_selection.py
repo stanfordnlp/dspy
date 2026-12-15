@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass, field
 
 from dspy._vendor.lm15.registry import lookup
-from dspy.clients.engines.lm15_engine import LM15Engine, timeouts_for
+from dspy.clients.engines.lm15_engine import _resolve_offline, timeouts_for
 from dspy.lm15 import RouterConfig, UnknownModelError, UnsupportedFeatureError, _definitions
 
 CLIENT_KEYS = {"api_key", "api_base", "base_url", "headers", "extra_headers", "timeout", "api_version",
@@ -61,7 +61,7 @@ def select_backend(lm, options=None, request=None):
     # from a model-string prefix LiteLLM may read as another service.
     if native or lm.model_type == "auto" or (providers and lm.model_type != "text"):
         try:
-            resolution = LM15Engine(RouterConfig(env={}, providers=providers), model_type=lm.model_type).resolve(lm.model)
+            resolution = _resolve_offline(RouterConfig(env={}, providers=providers), lm.model_type, lm.model)
         except (UnknownModelError, UnsupportedFeatureError):
             if spec == "lm15":
                 raise

@@ -8,15 +8,31 @@ usage accounting, history and the public return shapes.
 import asyncio
 import os
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any
 
 from dspy._vendor.lm15.result import StreamAccumulator
 from dspy._vendor.lm15.serde import request_to_dict
 from dspy.clients._http import finite_seconds
+from dspy.clients._native_reuse import (
+    _choose_native_history,
+    _DestinationFacts,
+    _native_replay_available,
+    _request_keys,
+    _selected_positions_match,
+    _selection_key,
+    _SelectionKey,
+)
 from dspy.clients.backend_selection import compatibility_model, select_backend
 from dspy.clients.call_context import stream_emitted
-from dspy.clients.call_result import CACHE_FORMAT, CallResult, combine, usage_dict
+from dspy.clients.call_result import CACHE_FORMAT, CallResult, _reported_model, combine, usage_dict
+from dspy.clients.engines._source_evidence import (
+    _invalidate_source,
+    _ReplayConsistencyError,
+    _source_evidence_attempt,
+    _take_source,
+)
 from dspy.clients.engines.base import AsyncEngine, AsyncStreamingEngine, Engine, StreamingEngine, validate_request
 from dspy.clients.engines.lifecycle import aclosing_stream, closing_stream
 from dspy.clients.engines.litellm_engine import AsyncLiteLLMEngine, LiteLLMEngine
@@ -28,6 +44,13 @@ from dspy.clients.lm15_boundary import snapshot_request
 from dspy.clients.requests import CLIENT_KEYS, build_request
 from dspy.dsp.utils.settings import settings
 from dspy.lm15 import ProviderError, Request, Response, RouterConfig, StreamAssemblyError, UnsupportedFeatureError
+from dspy.primitives._native_history import (
+    _prepare_history,
+    _PreparedHistory,
+    _receive_async_request_history,
+    _take_request_history,
+)
+from dspy.primitives.native_record import OriginMetadata, _note_native_origin
 from dspy.utils.exceptions import LMConfigurationError, LMUnsupportedFeatureError, is_retryable_lm_error
 
 IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url"]
@@ -36,6 +59,16 @@ _MESSAGES_REMOVED = (
     "(system text goes in Request.system) and call lm(request); it returns an lm15 Response. "
     "See https://dspy.ai/community/normalized-lm-api-migration/#migrating-openai-style-messages."
 )
+
+
+@dataclass(frozen=True, repr=False)
+class _ValidatedReplayBinding:
+    request: Request
+    request_keys: tuple
+    destination: _DestinationFacts
+    selection_key: _SelectionKey
+    selected: frozenset[int]
+    cache_identity: tuple
 
 
 @dataclass
@@ -47,13 +80,25 @@ class PreparedCall:
     rollout_id: Any
     n: int
     asynchronous: bool
+    _native_history: _PreparedHistory | None = field(default=None, repr=False, compare=False)
+
+    _replay_binding: _ValidatedReplayBinding | None = field(default=None, repr=False, compare=False)
 
     def key(self, lm):
         key = {"_fn_identifier": "dspy.clients.lm15.complete.async" if self.asynchronous else "dspy.clients.lm15.complete",
                "request": request_to_dict(self.request),
                "model_type": lm.model_type, "rollout_id": self.rollout_id,
                **{key: value for key, value in {**lm.kwargs, **self.options}.items() if key in CLIENT_KEYS}}
-        if lm.model_type == "auto" and isinstance(lm.engine, str):
+        binding = self._replay_binding
+        if binding is not None:
+            destination = binding.destination
+            key["_native_replay_route"] = (
+                "v1", destination.provider, destination.resolved_model, destination.route,
+                destination.writer, destination.policy, destination.streaming,
+            )
+            if lm.model_type == "auto":
+                key["route"] = (destination.provider, destination.resolved_model, binding.selection_key.adapter)
+        elif lm.model_type == "auto" and isinstance(lm.engine, str):
             with error_boundary(lm.model):
                 route = select_backend(lm, self.options, request=self.request).resolution
             if route is not None:
@@ -63,6 +108,8 @@ class PreparedCall:
         return key
 
     def candidates(self):
+        if self._replay_binding is not None and self.n != 1:
+            raise _ReplayConsistencyError("fan_out")
         for index in range(self.n):
             if index and self.request.config.seed is not None:
                 config = replace(self.request.config, seed=self.request.config.seed + index)
@@ -91,7 +138,93 @@ def _check_encodable(value, where):
             _check_encodable(item, where)
 
 
-def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=False):
+def _replay_cache_key(lm, call):
+    return {k: v for k, v in call.key(lm).items() if k not in IGNORED_CACHE_KEYS}
+
+
+def _cache_identity(call, key):
+    import dspy
+
+    # Use the same canonicalization as the real response cache.
+    return (call.cache, dspy.cache.cache_key(key, IGNORED_CACHE_KEYS))
+
+
+def _finalize_native_history(lm, ordinary):
+    sidecar = ordinary._native_history
+    if sidecar is None or not _native_replay_available() or ordinary.n != 1:
+        return ordinary
+    if sidecar.request is not ordinary.request:
+        return ordinary
+    try:
+        mode = settings.send_stream is not None
+        baseline_keys = _request_keys(ordinary.request)
+        choices = _choose_native_history(lm, ordinary, streaming=mode)
+        destination = choices.destination
+        if (
+            not choices.selected or choices.baseline is not ordinary.request or destination is None
+            or destination.streaming is not mode or destination.asynchronous is not ordinary.asynchronous
+            or _request_keys(ordinary.request) != baseline_keys or not _selected_positions_match(sidecar, choices)
+        ):
+            return ordinary
+        proposed = choices.request
+        keys = choices.preview_keys
+        if _request_keys(proposed) != keys:
+            return ordinary
+        validate_request(proposed)
+        _check_encodable(request_to_dict(proposed), "request")
+        # Preparation already materialized all ordinary media. Replacing the
+        # previewed object would require fresh positional and writer proof.
+        if snapshot_request(proposed) is not proposed or _request_keys(proposed) != keys:
+            return ordinary
+        selected = replace(ordinary, request=proposed, _native_history=None)
+        selection = select_backend(lm, selected.options, request=proposed)
+        selection_key = _selection_key(lm, proposed, selection, destination)
+        if selection_key is None or selection_key != choices.selection_key or (settings.send_stream is not None) is not mode:
+            return ordinary
+        binding = _ValidatedReplayBinding(proposed, keys, destination, selection_key, choices.selected, ())
+        selected = replace(selected, _replay_binding=binding)
+        selected = replace(selected, _replay_binding=replace(
+            binding, cache_identity=_cache_identity(selected, _replay_cache_key(lm, selected)),
+        ))
+        _verify_replay_binding(lm, selected, asynchronous=ordinary.asynchronous, streaming=mode)
+        return selected
+    except Exception:
+        # Optional preparation only. The untouched ordinary call still goes
+        # through its own validation, routing and error boundary.
+        return ordinary
+
+
+def _verify_replay_binding(lm, call, *, asynchronous, streaming):
+    binding = call._replay_binding
+    if binding is None:
+        return None, None
+    if (
+        call.request is not binding.request or call.n != 1 or call._native_history is not None
+        or asynchronous is not binding.destination.asynchronous or call.asynchronous is not asynchronous
+        or streaming is not binding.destination.streaming
+    ):
+        raise _ReplayConsistencyError("request_or_mode")
+    try:
+        if _request_keys(call.request) != binding.request_keys:
+            raise _ReplayConsistencyError("request_content")
+        selection = select_backend(lm, call.options, request=call.request)
+        if _selection_key(lm, call.request, selection, binding.destination) != binding.selection_key:
+            raise _ReplayConsistencyError("selection")
+        key = _replay_cache_key(lm, call)
+        if _cache_identity(call, key) != binding.cache_identity:
+            raise _ReplayConsistencyError("cache_identity")
+        return selection, key
+    except _ReplayConsistencyError:
+        raise
+    except Exception:
+        raise _ReplayConsistencyError("verification") from None
+
+
+def _checked_replay(lm, call, asynchronous):
+    return _verify_replay_binding(lm, call, asynchronous=asynchronous, streaming=settings.send_stream is not None)
+
+
+def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=False, _history_handoff=None):
     """Consume the private options dict created by BaseLM's public call."""
     if not isinstance(lm.engine, str):
         from dspy.clients.lm import _refuse_client_settings
@@ -116,7 +249,16 @@ def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=Fa
             raise ValueError("Request.model must match LM.model")
         validate_request(prompt)
         _check_encodable(request_to_dict(prompt), "request")
-        return PreparedCall(snapshot_request(prompt), None, options, bool(use_cache), rollout_id, 1, asynchronous)
+        association = (
+            _receive_async_request_history(_history_handoff, lm, prompt)
+            if asynchronous else _take_request_history(lm, prompt)
+        )
+        snapshot = snapshot_request(prompt)
+        ordinary = PreparedCall(
+            snapshot, None, options, bool(use_cache), rollout_id, 1, asynchronous,
+            _native_history=_prepare_history(snapshot, association),
+        )
+        return _finalize_native_history(lm, ordinary)
     if not isinstance(prompt, str):
         raise TypeError("An LM call takes a dspy.lm15.Request or a prompt string")
     count = options.pop("n", options.pop("num_generations", None))
@@ -189,8 +331,9 @@ def _engine(lm, call, asynchronous):
 
 
 def _select_engine(lm, call, asynchronous):
+    verified, _ = _checked_replay(lm, call, asynchronous)
     spec = lm.engine
-    if not isinstance(spec, str):
+    if verified is None and not isinstance(spec, str):
         backend = lm.async_engine if asynchronous else spec
         if backend is None:
             what = "async engine; pass async_engine= with `async complete(Request)`" if asynchronous else (
@@ -200,7 +343,7 @@ def _select_engine(lm, call, asynchronous):
                 "see https://dspy.ai/community/normalized-lm-api-migration/.", model=lm.model,
             )
         return backend, None
-    selection = select_backend(lm, call.options, request=call.request)
+    selection = verified if verified is not None else select_backend(lm, call.options, request=call.request)
     resolution, clients = selection.resolution, selection.clients
     from dspy.lm15 import _binding_for, _definitions
 
@@ -240,7 +383,9 @@ def _select_engine(lm, call, asynchronous):
             cls = AsyncLM15Engine if asynchronous else LM15Engine
             backend = cls(config, model_type=lm.model_type)
             lm._engine_store[key] = backend
-    if spec == "auto" and call.request.config.cache is None:
+    if verified is not None and type(backend) is not (AsyncLM15Engine if asynchronous else LM15Engine):
+        raise _ReplayConsistencyError("backend")
+    if verified is None and spec == "auto" and call.request.config.cache is None:
         # Representational fallback happens before inference, never after a
         # failed provider call. A declared provider's refusal remains final.
         try:
@@ -253,21 +398,30 @@ def _select_engine(lm, call, asynchronous):
 
 
 def _cached(lm, call):
+    _, key = _checked_replay(lm, call, call.asynchronous)
     if not call.cache:
         return None
     import dspy
 
-    record = dspy.cache.get(call.key(lm), IGNORED_CACHE_KEYS)
+    record = dspy.cache.get(call.key(lm) if key is None else key, IGNORED_CACHE_KEYS)
     if isinstance(record, dict) and record.get("_dspy_format") == CACHE_FORMAT:
-        return CallResult.load(record)
+        result = CallResult.load(record)
+        if key is not None:
+            _checked_replay(lm, call, call.asynchronous)
+        return result
     return None
 
 
 def _store(lm, call, result):
+    record = result.dump() if call.cache and call._replay_binding is not None else None
+    _, key = _checked_replay(lm, call, call.asynchronous)
     if call.cache:
         import dspy
 
-        dspy.cache.put(call.key(lm), result.dump(), IGNORED_CACHE_KEYS)
+        if key is None:
+            dspy.cache.put(call.key(lm), result.dump(), IGNORED_CACHE_KEYS)
+        else:
+            dspy.cache.put(key, record, IGNORED_CACHE_KEYS)
 
 
 def _delay(exc, attempt):
@@ -275,12 +429,12 @@ def _delay(exc, attempt):
     return hint if hint is not None else min(2 ** min(attempt, 6), 60)
 
 
-def _result(lm, response, call, provider):
+def _result(lm, response, call, provider, origin=None):
     if not isinstance(response, Response):
         actual = f"{type(response).__module__}.{type(response).__qualname__}"
         raise TypeError(f"Engine.complete must return dspy.lm15.Response, got {actual}")
     result = CallResult.native(response, model_type=lm.model_type,
-                               logprobs=call.request.config.logprobs is not None, provider=provider)
+                               logprobs=call.request.config.logprobs is not None, provider=provider, origin=origin)
     if response.finish_reason == "length":
         import logging
 
@@ -333,14 +487,36 @@ def _retain_response_usage(state, results, response, provider):
         results.append(state.result)
 
 
-def _accept_response(lm, call, state, results, response, provider):
+def _source_origin(backend, response, provider, facts):
+    if (
+        facts is None or type(backend) not in (LM15Engine, AsyncLM15Engine)
+        or not isinstance(response, Response) or facts.provider != provider
+    ):
+        return None
+    return OriginMetadata(facts.provider, _reported_model(response, facts.provider), facts.route, facts.resolved_model)
+
+
+def _consume_source(witness, backend, request, observed):
+    try:
+        return _take_source(witness, backend, request, observed)
+    except Exception:
+        _invalidate_source(backend, request)
+        return None
+
+
+def _accept_response(lm, call, state, results, response, provider, backend, facts=None):
     state.retry_blocked = True
     _retain_response_usage(state, results, response, provider)
-    state.result = _result(lm, response, call, provider)
+    try:
+        origin = _source_origin(backend, response, provider, facts)
+    except Exception:
+        # Optional evidence must not affect an accepted response.
+        origin = None
+    state.result = _result(lm, response, call, provider, origin)
     results[-1] = state.result
 
 
-def _accept_end(lm, call, state, results, accumulator, provider):
+def _accept_end(lm, call, state, results, accumulator, provider, backend, facts=None):
     from dspy.clients.lm15_boundary import repair_tool_arguments
 
     state.retry_blocked = True
@@ -354,7 +530,7 @@ def _accept_end(lm, call, state, results, accumulator, provider):
         for index, raw in accumulator.tool_call_raw.items()
         if (meta := accumulator.tool_call_meta.get(index)) and meta.get("name")
     ))
-    _accept_response(lm, call, state, results, response, provider)
+    _accept_response(lm, call, state, results, response, provider, backend, facts)
 
 
 def _partial(accumulator):
@@ -405,22 +581,34 @@ def _retryable(state, exc, attempt, retries):
     return not state.retry_blocked and attempt < retries and is_retryable_lm_error(exc)
 
 
+def _attempt_scope(lm, call, backend, asynchronous):
+    binding = call._replay_binding
+    verify = partial(_checked_replay, lm, call, asynchronous) if binding is not None else None
+    return _source_evidence_attempt(backend, call.request, replay=binding, verify=verify)
+
+
 def _bridge(lm):
     return ListenerBridge(lm.model, id(settings.caller_predict) if settings.caller_predict else None)
 
 
-def _attempt(lm, call, backend: Engine, provider, state, results):
+def _attempt(lm, call, backend: Engine, provider, state, results, witness):
     stream = settings.send_stream
+    binding = call._replay_binding
+    if binding is not None:
+        _verify_replay_binding(lm, call, asynchronous=False, streaming=stream is not None)
+        if type(backend) is not LM15Engine:
+            raise _ReplayConsistencyError("backend")
     request = call.request
     # Program-level streaming must allow non-streaming helper predictions.
     # These compatibility endpoints complete without token chunks.
     if stream is None or (isinstance(backend, LiteLLMEngine) and backend.model_type != "chat"):
         try:
-            response = backend.complete(request)
+            response = backend.complete(request) if binding is None else backend._complete(request, binding)
         except (ProviderError, StreamAssemblyError) as exc:
             _retain_response_usage(state, results, getattr(exc, "partial", None), provider)
             raise
-        _accept_response(lm, call, state, results, response, provider)
+        facts = _consume_source(witness, backend, request, response)
+        _accept_response(lm, call, state, results, response, provider, backend, facts)
         return
     if not isinstance(backend, StreamingEngine) or not callable(backend.stream):
         raise LMUnsupportedFeatureError(
@@ -430,12 +618,14 @@ def _attempt(lm, call, backend: Engine, provider, state, results):
     accumulator = StreamAccumulator(request)
     bridge = _bridge(lm)
     try:
-        events = checked_stream(backend.stream(request), provider=provider)
+        events = backend.stream(request) if binding is None else backend._stream(request, binding)
+        events = checked_stream(events, provider=provider)
         with closing_stream(events):
             for event in events:
                 accumulator.push(event)
                 if event.type == "end":
-                    _accept_end(lm, call, state, results, accumulator, provider)
+                    facts = _consume_source(witness, backend, request, event)
+                    _accept_end(lm, call, state, results, accumulator, provider, backend, facts)
                 if chunk := bridge.chunk(event):
                     state.retry_blocked = True
                     stream_emitted()
@@ -449,16 +639,22 @@ def _attempt(lm, call, backend: Engine, provider, state, results):
         raise
 
 
-async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results):
+async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results, witness):
     stream = settings.send_stream
+    binding = call._replay_binding
+    if binding is not None:
+        _verify_replay_binding(lm, call, asynchronous=True, streaming=stream is not None)
+        if type(backend) is not AsyncLM15Engine:
+            raise _ReplayConsistencyError("backend")
     request = call.request
     if stream is None or (isinstance(backend, AsyncLiteLLMEngine) and backend.model_type != "chat"):
         try:
-            response = await backend.complete(request)
+            response = await (backend.complete(request) if binding is None else backend._complete(request, binding))
         except (ProviderError, StreamAssemblyError) as exc:
             _retain_response_usage(state, results, getattr(exc, "partial", None), provider)
             raise
-        _accept_response(lm, call, state, results, response, provider)
+        facts = _consume_source(witness, backend, request, response)
+        _accept_response(lm, call, state, results, response, provider, backend, facts)
         return
     if not isinstance(backend, AsyncStreamingEngine) or not callable(backend.stream):
         raise LMUnsupportedFeatureError(
@@ -468,12 +664,14 @@ async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results):
     accumulator = StreamAccumulator(request)
     bridge = _bridge(lm)
     try:
-        events = achecked_stream(backend.stream(request), provider=provider)
+        events = backend.stream(request) if binding is None else backend._stream(request, binding)
+        events = achecked_stream(events, provider=provider)
         async with aclosing_stream(events):
             async for event in events:
                 accumulator.push(event)
                 if event.type == "end":
-                    _accept_end(lm, call, state, results, accumulator, provider)
+                    facts = _consume_source(witness, backend, request, event)
+                    _accept_end(lm, call, state, results, accumulator, provider, backend, facts)
                 if chunk := bridge.chunk(event):
                     state.retry_blocked = True
                     stream_emitted()
@@ -486,6 +684,8 @@ async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results):
 
 
 def execute(lm, call):
+    if call._replay_binding is not None and call.asynchronous:
+        raise _ReplayConsistencyError("request_or_mode")
     if result := _cached(lm, call):
         return result
     backend, provider = _engine(lm, call, False)
@@ -499,7 +699,8 @@ def execute(lm, call):
                 state = _Attempt()
                 try:
                     with error_boundary(lm.model, provider=provider, unexpected=True):
-                        _attempt(lm, candidate, backend, provider, state, results)
+                        with _attempt_scope(lm, candidate, backend, call.asynchronous) as witness:
+                            _attempt(lm, candidate, backend, provider, state, results, witness)
                     break
                 except Exception as exc:
                     if not _retryable(state, exc, attempt, lm.num_retries):
@@ -517,6 +718,8 @@ def execute(lm, call):
 
 
 async def aexecute(lm, call):
+    if call._replay_binding is not None and not call.asynchronous:
+        raise _ReplayConsistencyError("request_or_mode")
     if call.cache:
         if result := await asyncio.to_thread(_cached, lm, call):
             return result
@@ -528,7 +731,8 @@ async def aexecute(lm, call):
                 state = _Attempt()
                 try:
                     with error_boundary(lm.model, provider=provider, unexpected=True):
-                        await _aattempt(lm, candidate, backend, provider, state, results)
+                        with _attempt_scope(lm, candidate, backend, call.asynchronous) as witness:
+                            await _aattempt(lm, candidate, backend, provider, state, results, witness)
                     break
                 except Exception as exc:
                     if not _retryable(state, exc, attempt, lm.num_retries):
@@ -536,7 +740,7 @@ async def aexecute(lm, call):
                     await asyncio.sleep(_delay(exc, attempt))
             await asyncio.to_thread(_price_result, lm, state.result, provider, candidate.request)
         result = results[0] if len(results) == 1 else combine(results, model_type=lm.model_type)
-        if call.cache:
+        if call.cache or call._replay_binding is not None:
             # Cancellation may leave this worker writing a complete result,
             # never a partial one. Usage still belongs to this public call.
             await asyncio.to_thread(_store, lm, call, result)
@@ -570,4 +774,9 @@ def finalize(lm, call, result):
         lm.update_history(entry)
     if call.prompt is not None:
         return result.outputs
-    return result.responses[0]
+    response = result.responses[0]
+    try:
+        _note_native_origin(response, result.response_origins()[0])
+    except Exception:
+        pass
+    return response
