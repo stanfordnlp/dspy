@@ -215,6 +215,7 @@ def test_failed_item_does_not_block_straggler_completion():
     straggler finishing must end the run instead of waiting on the hung original."""
     attempts = collections.Counter()
     lock = threading.Lock()
+    release = threading.Event()
 
     def task(item):
         with lock:
@@ -222,14 +223,19 @@ def test_failed_item_does_not_block_straggler_completion():
         if item == "fail":
             raise ValueError("parse error")
         if item == "slow" and attempts[item] == 1:
-            time.sleep(30)
+            # Bounded wait rather than a fixed sleep: the hung call returns as soon
+            # as the run is over, so the process does not wait on it at exit.
+            release.wait(timeout=30)
         return item
 
     data = ["ok", "slow", "fail"]
     executor = ParallelExecutor(num_threads=3, max_errors=10, timeout=0.2, straggler_limit=1, disable_progress_bar=True)
     start = time.time()
-    results = executor.execute(task, data)
-    elapsed = time.time() - start
+    try:
+        results = executor.execute(task, data)
+        elapsed = time.time() - start
+    finally:
+        release.set()
 
     assert elapsed < 10, f"run took {elapsed:.0f}s, it kept waiting on the hung original call"
     assert results == ["ok", "slow", None]
