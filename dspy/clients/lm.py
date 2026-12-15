@@ -7,6 +7,7 @@ from typing import Any, Literal
 from dspy.clients.engines.base import AsyncEngine, Engine, validate_engines
 from dspy.clients.openai import OpenAIProvider
 from dspy.clients.provider import Provider, ReinforceJob, TrainingJob
+from dspy.clients.requests import reject_raw_stream
 from dspy.clients.utils_finetune import TrainDataFormat
 from dspy.lm15 import CacheConfig
 from dspy.utils.callback import BaseCallback
@@ -217,6 +218,7 @@ class LM(BaseLM):
         _refuse_client_settings(engine, kwargs)
         if not isinstance(model, str) or not model:
             raise ValueError("model must be a non-empty string")
+        reject_raw_stream(kwargs.get("stream"), model=model)
         _, separator, rest = model.partition("/")
         if separator and not rest:
             # "openai/" selected LiteLLM silently and failed at call time.

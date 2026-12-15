@@ -36,7 +36,7 @@ from dspy.lm15 import (
     UnsupportedFeatureError,
     request_from_openai_chat,
 )
-from dspy.utils.exceptions import LMUnsupportedFeatureError
+from dspy.utils.exceptions import LMConfigurationError, LMUnsupportedFeatureError
 
 EXECUTION_KEYS = frozenset({"cache", "rollout_id", "n", "num_generations"})
 __all__ = ["CLIENT_KEYS", "EXECUTION_KEYS", "build_request", "generation_options", "passthrough_keys"]
@@ -113,6 +113,15 @@ def generation_options(lm, options: dict | None = None) -> dict[str, Any]:
     }
 
 
+def reject_raw_stream(stream: Any, *, model: str) -> None:
+    """Keep the provider's call mode under DSPy's streaming control."""
+    if stream:
+        raise LMConfigurationError(
+            "`stream=True` is not supported as a direct `dspy.LM` kwarg. Use `dspy.streamify(...)` for streaming.",
+            model=model,
+        )
+
+
 def build_request(lm, prompt, options: dict | None = None) -> Request:
     """Turn a rendered prompt and OpenAI-style options into the canonical Request for `lm`.
 
@@ -121,6 +130,8 @@ def build_request(lm, prompt, options: dict | None = None) -> Request:
         prompt: A `dspy.adapters.Prompt`, or a string rendered as one user message.
         options: Call-time generation options in the OpenAI vocabulary.
     """
+    generation = generation_options(lm, options)
+    reject_raw_stream(generation.get("stream"), model=lm.model)
     # Proxies validate call options before merging them with trusted defaults.
     if (build := getattr(lm, "_build_adapter_request", None)) is not None:
         return build(prompt, options)
@@ -128,7 +139,7 @@ def build_request(lm, prompt, options: dict | None = None) -> Request:
         system, messages = None, (Message.user(prompt),)
     else:
         system, messages = prompt.system, tuple(prompt.messages)
-    body = {"model": lm.model, "messages": _STUB_MESSAGES, **generation_options(lm, options)}
+    body = {"model": lm.model, "messages": _STUB_MESSAGES, **generation}
     if getattr(lm, "model_type", None) == "text" and type(body.get("logprobs")) is int:
         # Text endpoints encode the alternative count in logprobs itself.
         count = body["logprobs"]

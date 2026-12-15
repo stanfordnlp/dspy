@@ -15,6 +15,28 @@ from tests.test_utils.engines import make_response as make_lm_response
 from tests.test_utils.engines import recording_lm
 
 
+def test_lm_rejects_raw_stream_at_construction():
+    with pytest.raises(dspy.LMConfigurationError, match="streamify"):
+        dspy.LM("openai/gpt-4o-mini", stream=True)
+    dspy.LM("openai/gpt-4o-mini", stream=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("engine", ["lm15", "litellm"])
+async def test_lm_rejects_raw_stream_before_execution(engine, asynchronous, monkeypatch):
+    lm = dspy.LM("openai/gpt-4o-mini", engine=engine)
+    method = "aexecute" if asynchronous else "execute"
+    execution = mock.Mock(side_effect=AssertionError("LM execution started"))
+    monkeypatch.setattr(f"dspy.clients.execution.{method}", execution)
+    with pytest.raises(dspy.LMConfigurationError, match="streamify"):
+        if asynchronous:
+            await lm.acall("hello", stream=True)
+        else:
+            lm("hello", stream=True)
+    execution.assert_not_called()
+
+
 def responses_wire(output=None, usage=True):
     return DualResponse(status=200, body=json.dumps({
         "id": "r", "model": "gpt-4o-mini", "status": "completed",
