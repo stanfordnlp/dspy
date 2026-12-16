@@ -33,6 +33,8 @@ Note that this teleprompter takes in the following parameters:
 
 
 class SignatureOptimizer(COPRO):
+    _supports_freezing = True
+
     def __init__(
         self,
         prompt_model=None,
