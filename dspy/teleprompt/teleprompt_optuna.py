@@ -1,8 +1,10 @@
+import warnings
+
 from dspy.evaluate.evaluate import Evaluate
 from dspy.teleprompt.teleprompt import Teleprompter
 
 from .bootstrap import BootstrapFewShot
-from .vanilla import without_demos
+from .teleprompt import without_demos
 
 
 def _import_optuna():
@@ -31,6 +33,14 @@ class BootstrapFewShotWithOptuna(Teleprompter):
         num_candidate_programs=16,
         num_threads=None,
     ):
+        warnings.warn(
+            "BootstrapFewShotWithOptuna is deprecated in DSPy 3.6 and will be removed in DSPy 4.0. "
+            "Use BootstrapFewShotWithRandomSearch for demo search, or MIPROv2 for Optuna-backed "
+            "instruction and demo-set tuning; neither reproduces choosing one demo per predictor "
+            "from a single bootstrapped program.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.metric = metric
         self.teacher_settings = teacher_settings or {}
         self.max_rounds = max_rounds
@@ -50,8 +60,8 @@ class BootstrapFewShotWithOptuna(Teleprompter):
 
     def objective(self, trial):
         program2 = without_demos(self.student)
-        compiled = dict(self.compiled_teleprompter._trainable_predictors())
-        for name, program2_predictor in program2._trainable_predictors():
+        compiled = dict(self.compiled_teleprompter.named_trainable_predictors())
+        for name, program2_predictor in program2.named_trainable_predictors():
             all_demos = compiled[name].demos
             demo_index = trial.suggest_int(f"demo_index_for_{name}", 0, len(all_demos) - 1)
             selected_demo = dict(all_demos[demo_index])

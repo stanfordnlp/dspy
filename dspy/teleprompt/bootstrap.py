@@ -5,9 +5,9 @@ import threading
 import tqdm
 
 import dspy
-from dspy.teleprompt.teleprompt import Teleprompter
+from dspy.teleprompt.teleprompt import Teleprompter, without_demos
 
-from .vanilla import LabeledFewShot, without_demos
+from .vanilla import LabeledFewShot
 
 # TODO: metrics should return an object with __bool__ basically, but fine if they're more complex.
 # They can also be sortable.
@@ -104,7 +104,7 @@ class BootstrapFewShot(Teleprompter):
         # NOTE: behavior change on Oct 28, 2024. Deep copy instead of reset copy for the student-as-teacher.
         self.teacher = teacher.deepcopy() if teacher is not None else student.deepcopy()
 
-        if self.max_labeled_demos and not self.teacher._compiled and self.teacher._trainable_predictors():
+        if self.max_labeled_demos and not self.teacher._compiled and self.teacher.named_trainable_predictors():
             teleprompter = LabeledFewShot(k=self.max_labeled_demos)
             self.teacher = teleprompter.compile(self.teacher, trainset=self.trainset)
 
@@ -113,7 +113,7 @@ class BootstrapFewShot(Teleprompter):
         student, teacher = self.student, self.teacher
 
         teachers = dict(teacher._state_parameters()) | dict(teacher.named_predictors())
-        for name1, predictor1 in student._trainable_predictors():
+        for name1, predictor1 in student.named_trainable_predictors():
             assert name1 in teachers, "Student and teacher must have the same program structure."
             predictor2 = teachers[name1]
             if id(predictor2) in predictor2name:
@@ -188,14 +188,14 @@ class BootstrapFewShot(Teleprompter):
                 new_settings = {"lm": lm} if round_idx > 0 else {}
 
                 with dspy.context(**new_settings):
-                    for name, predictor in teacher._trainable_predictors():
+                    for name, predictor in teacher.named_trainable_predictors():
                         predictor_cache[name] = predictor.demos
                         predictor.demos = [x for x in predictor.demos if x != example]
 
                     prediction = teacher(**example.inputs())
                     trace = dspy.settings.trace
 
-                    for name, predictor in teacher._trainable_predictors():
+                    for name, predictor in teacher.named_trainable_predictors():
                         predictor.demos = predictor_cache[name]
 
                 if self.metric:
@@ -255,7 +255,7 @@ class BootstrapFewShot(Teleprompter):
         rng = random.Random(0)
         raw_demos = self.validation
 
-        for name, predictor in self.student._trainable_predictors():
+        for name, predictor in self.student.named_trainable_predictors():
             augmented_demos = self.name2traces[name][: self.max_bootstrapped_demos]
 
             sample_size = min(self.max_labeled_demos - len(augmented_demos), len(raw_demos))

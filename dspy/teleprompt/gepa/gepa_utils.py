@@ -217,7 +217,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         # Apply instruction updates. Code components are keyed by a Flex's parameter path, which
         # never names a predictor, and predictors inside a Flex were excluded from the candidate,
         # so both are left untouched.
-        for name, pred in new_prog._trainable_predictors():
+        for name, pred in new_prog.named_trainable_predictors():
             if name in candidate:
                 pred.signature = pred.signature.with_instructions(candidate[name])
 

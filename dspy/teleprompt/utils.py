@@ -14,7 +14,7 @@ except ImportError:
 
 import dspy
 from dspy.teleprompt.bootstrap import BootstrapFewShot, LabeledFewShot
-from dspy.teleprompt.vanilla import without_demos
+from dspy.teleprompt.teleprompt import without_demos
 
 """
 This file consists of helper functions for our variety of optimizers.
@@ -351,7 +351,7 @@ def create_n_fewshot_demo_sets(
     num_candidate_sets -= 3
 
     # Initialize demo_candidates dictionary
-    for i, _ in enumerate(student._predictor_targets()):
+    for i, _ in enumerate(student.trainable_predictors()):
         demo_candidates[i] = []
 
     rng = rng or random.Random(seed)
@@ -409,8 +409,8 @@ def create_n_fewshot_demo_sets(
                 trainset=trainset_copy,
             )
 
-        for i, _ in enumerate(student._predictor_targets()):
-            demo_candidates[i].append(program2._predictor_targets()[i].demos)
+        for i, _ in enumerate(student.trainable_predictors()):
+            demo_candidates[i].append(program2.trainable_predictors()[i].demos)
 
     return demo_candidates
 

@@ -5,8 +5,7 @@ from dspy.clients import Embedder
 from dspy.predict.knn import KNN
 from dspy.primitives import Example
 from dspy.teleprompt import BootstrapFewShot
-from dspy.teleprompt.teleprompt import Teleprompter
-from dspy.teleprompt.vanilla import without_demos
+from dspy.teleprompt.teleprompt import Teleprompter, without_demos
 
 
 class KNNFewShot(Teleprompter):

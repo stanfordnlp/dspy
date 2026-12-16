@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 class GRPO(FinetuneTeleprompter):
+    _supports_freezing = True
+
     def __init__(
         self,
         metric: Callable | None = None,
@@ -270,7 +272,7 @@ class GRPO(FinetuneTeleprompter):
                 "are not supported yet. Please set multitask=True."
             )
 
-        targets = student._predictor_targets()
+        targets = student.trainable_predictors()
         student_lms = {id(pred.lm) for pred in targets}
         assert len(student_lms) == 1, (
             f"Student program has multiple LMs: {student_lms}. "
@@ -607,7 +609,7 @@ class GRPO(FinetuneTeleprompter):
 
 def disable_lm_cache(program: Module, lm_cache_dict: dict):
     """Disable the LM cache for all predictors in the program."""
-    for pred in program._predictor_targets():
+    for pred in program.trainable_predictors():
         if not pred.lm:
             raise ValueError(f"Cannot disable cache: predictor {pred} does not have an LM set.")
         if pred.lm not in lm_cache_dict:  # Check to avoid overwriting the cache
@@ -617,7 +619,7 @@ def disable_lm_cache(program: Module, lm_cache_dict: dict):
 
 def recover_lm_cache(program: Module, lm_cache_dict: dict):
     """Recover the LM caches for all predictors in the program to their original state."""
-    for pred in program._predictor_targets():
+    for pred in program.trainable_predictors():
         if pred.lm in lm_cache_dict:
             pred.lm.cache = lm_cache_dict[pred.lm]
         else:

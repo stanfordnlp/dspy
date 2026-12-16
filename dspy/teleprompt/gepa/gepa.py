@@ -134,7 +134,7 @@ class DspyGEPAResult:
         the full `module_src` of each `dspy.Flex` submodule under its parameter path."""
         from dspy.teleprompt.gepa.gepa_flex_utils import enumerate_flex_submodules
 
-        components = {name: pred.signature.instructions for name, pred in cand._trainable_predictors()}
+        components = {name: pred.signature.instructions for name, pred in cand.named_trainable_predictors()}
         for path, flex in enumerate_flex_submodules(cand).items():
             components[path] = flex.module_src
         return components
@@ -569,7 +569,7 @@ class GEPA(Teleprompter):
 
         # dspy.Flex submodules get their code optimized, not just their instructions.
         flex_submodules = enumerate_flex_submodules(student)
-        instruction_predictors = student._trainable_predictors()
+        instruction_predictors = student.named_trainable_predictors()
 
         num_components = len(instruction_predictors) + len(flex_submodules)
         if self.auto is not None:

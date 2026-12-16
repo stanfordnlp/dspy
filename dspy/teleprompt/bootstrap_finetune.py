@@ -11,17 +11,15 @@ from dspy.predict.predict import Predict
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.teleprompt.bootstrap_trace import bootstrap_trace_data
-from dspy.teleprompt.teleprompt import Teleprompter
+from dspy.teleprompt.teleprompt import Teleprompter, copy_program_with_lms  # noqa: F401 (public import path)
 
 logger = logging.getLogger(__name__)
 
 
 class FinetuneTeleprompter(Teleprompter):
-    _supports_freezing = True
-
     @staticmethod
     def _training_owners(student, teachers):
-        targets = dict(student._trainable_predictors())
+        targets = dict(student.named_trainable_predictors())
         lms = {id(p.lm) for p in targets.values() if p.lm is not None}
         owners = {}
         for program in [student, *teachers]:
@@ -50,6 +48,8 @@ class FinetuneTeleprompter(Teleprompter):
 
 
 class BootstrapFinetune(FinetuneTeleprompter):
+    _supports_freezing = True
+
     def __init__(
         self,
         metric: Callable | None = None,
@@ -88,7 +88,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
         owners = self._training_owners(student, teachers)
-        targets = student._predictor_targets()
+        targets = student.trainable_predictors()
         num_threads = self.num_threads or dspy.settings.num_threads
         for t in teachers:
             trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
@@ -292,14 +292,6 @@ def assert_all_predictors_have_lms(program: Module, role: str = "program") -> No
             f"Assign an LM to them; `{role}.set_lm(lm)` sets every predictor and "
             f"overwrites LMs that are already set."
         )
-
-
-def copy_program_with_lms(program: Module) -> Module:
-    pred_lms = [pred.lm for pred in program.predictors()]
-    program = program.deepcopy()
-    for ind, pred in enumerate(program.predictors()):
-        pred.lm = pred_lms[ind]
-    return program
 
 
 def prepare_teacher(student: Module, teacher: Module | None = None) -> Module:

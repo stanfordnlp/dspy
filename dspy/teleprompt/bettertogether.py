@@ -542,7 +542,7 @@ class BetterTogether(Teleprompter):
             lms_relaunched: Whether LMs were relaunched (for flag tracking)
         """
         # Save LMs before optimization
-        pred_lms_before = [pred.lm for pred in student._predictor_targets()]
+        pred_lms_before = [pred.lm for pred in student.trainable_predictors()]
 
         # Run optimizer
         logger.info(f"{BLUE}Running {optimizer.__class__.__name__} with {len(trainset)} training examples...{ENDC}")
@@ -561,7 +561,7 @@ class BetterTogether(Teleprompter):
                 f"{YELLOW}Warning: {optimizer.__class__.__name__} incorrectly reset predictor LMs. "
                 f"Restoring to original LMs.{ENDC}"
             )
-            for pred, lm in zip(student._predictor_targets(), pred_lms_before, strict=False):
+            for pred, lm in zip(student.trainable_predictors(), pred_lms_before, strict=False):
                 pred.lm = lm
 
         # Relaunch LMs if models changed (e.g., after fine-tuning)
@@ -587,7 +587,7 @@ class BetterTogether(Teleprompter):
 
     def _models_changed(self, student: Module, pred_lms_before: list) -> bool:
         """Check if model names changed after optimization (e.g., fine-tuning)."""
-        pred_lms_after = [pred.lm for pred in student._predictor_targets()]
+        pred_lms_after = [pred.lm for pred in student.trainable_predictors()]
         model_names_before = [lm.model if lm else None for lm in pred_lms_before]
         model_names_after = [lm.model if lm else None for lm in pred_lms_after]
         return model_names_before != model_names_after

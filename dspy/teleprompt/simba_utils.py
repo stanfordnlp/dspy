@@ -3,11 +3,10 @@ import logging
 import textwrap
 from typing import Callable
 
-import orjson
-
 import dspy
 from dspy.adapters.utils import get_field_description_string
 from dspy.signatures import InputField, OutputField
+from dspy.utils.json_utils import dumps
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +111,7 @@ def append_a_rule(bucket, system, **kwargs):
     batch_10p_score, batch_90p_score = kwargs["batch_10p_score"], kwargs["batch_90p_score"]
     prompt_model = kwargs["prompt_model"] or dspy.settings.lm
 
-    module_names = [name for name, _ in system._trainable_predictors()]
+    module_names = [name for name, _ in system.named_trainable_predictors()]
     good, bad = bucket[0], bucket[-1]
     example = good["example"]
 
@@ -158,14 +157,14 @@ def append_a_rule(bucket, system, **kwargs):
         "module_names": module_names,
     }
 
-    kwargs = {k: v if isinstance(v, str) else orjson.dumps(recursive_mask(v), option=orjson.OPT_INDENT_2).decode()
+    kwargs = {k: v if isinstance(v, str) else dumps(recursive_mask(v), indent=2)
               for k, v in kwargs.items()}
 
     with dspy.context(trace=[], lm=prompt_model):
         advice_program = dspy.Predict(OfferFeedback)
         advice = advice_program(**kwargs).module_advice
 
-    for name, predictor in system._trainable_predictors():
+    for name, predictor in system.named_trainable_predictors():
         if name in advice:
             logger.info(f"Advice for {name}: {advice[name]}")
             instructions = predictor.signature.instructions + "\n\n" + advice[name]
@@ -217,7 +216,7 @@ def inspect_modules(program):
     separator = "-" * 80
     output = [separator]
 
-    for name, predictor in program._trainable_predictors():
+    for name, predictor in program.named_trainable_predictors():
         signature = predictor.signature
         instructions = textwrap.dedent(signature.instructions)
         instructions = ("\n" + "\t" * 2).join([""] + instructions.splitlines())
@@ -236,9 +235,9 @@ def inspect_modules(program):
 def recursive_mask(o):
     # If the object is already serializable, return it.
     try:
-        orjson.dumps(o)
+        dumps(o)
         return o
-    except (TypeError, orjson.JSONEncodeError):
+    except (TypeError, ValueError):
         pass
 
     # If it's a dictionary, apply recursively to its values.
