@@ -470,8 +470,14 @@ class GRPO(FinetuneTeleprompter):
                             # dealing with the message formatting ourselves.
                             from dspy.adapters.base import prompt_to_openai_messages
 
+                            effective_signature = (
+                                trace_instance[2].signature
+                                if isinstance(trace_instance[2], FailedPrediction)
+                                and trace_instance[2].signature is not None
+                                else trace_instance[0].signature
+                            )
                             inp_messages = prompt_to_openai_messages(adapter.format(
-                                signature=trace_instance[0].signature,
+                                signature=effective_signature,
                                 inputs=trace_instance[1],
                                 demos=[] # TODO: Add support for demos
                             ))

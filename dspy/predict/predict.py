@@ -2,7 +2,7 @@ import copy
 import logging
 import random
 import types
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
@@ -19,6 +19,7 @@ from dspy.primitives.prediction import Prediction
 from dspy.signatures.signature import Signature, ensure_signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.constants import IS_TYPE_UNDEFINED
+from dspy.utils.exceptions import AdapterParseError
 
 logger = logging.getLogger(__name__)
 
@@ -257,15 +258,27 @@ class Predict(Module, Parameter):
             return settings.context(send_stream=None)
         return settings.context(caller_predict=self)
 
+    @contextmanager
+    def _adapter_context(self, inputs):
+        with self._stream_context():
+            try:
+                yield
+            except AdapterParseError as error:
+                if inputs.get("_trace", True) and settings.trace is not None and error._predict_call is None:
+                    recorded = inputs.copy()
+                    recorded.pop("_trace", None)
+                    error._predict_call = (self, recorded)
+                raise
+
     def forward(self, **kwargs):
         adapter, lm, config, signature, demos = self._forward_preprocess(kwargs)
-        with self._stream_context():
+        with self._adapter_context(kwargs):
             completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
         return self._forward_postprocess(completions, signature, kwargs)
 
     async def aforward(self, **kwargs):
         adapter, lm, config, signature, demos = self._forward_preprocess(kwargs)
-        with self._stream_context():
+        with self._adapter_context(kwargs):
             completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
         return self._forward_postprocess(completions, signature, kwargs)
 
