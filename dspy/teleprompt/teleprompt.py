@@ -68,7 +68,7 @@ class Teleprompter:
         if not self._supports_freezing:
             if any(m._frozen for _, m in student.named_sub_modules(type_=Module)):
                 raise ValueError(f"{type(self).__name__} does not support frozen submodules.")
-        elif not student._trainable_predictors() and student._state_parameters():
+        elif not student.named_trainable_predictors() and student._state_parameters():
             if not self._optimizes_flex:
                 raise ValueError("No trainable Predict targets.")
             from dspy.predict.flex import Flex
@@ -84,6 +84,9 @@ class Teleprompter:
         # Cover conventional class-body overrides while preserving inherited wrapped methods.
         # Replacing compile after class creation is not a supported instrumentation path.
         if "compile" in cls.__dict__:
+            # A new compile body may write any predictor, so freezing support is not inherited.
+            if "_supports_freezing" not in cls.__dict__:
+                cls._supports_freezing = False
             cls.compile = _with_compile_callbacks(cls.compile)
 
     def compile(self, student: Module, *, trainset: list[Example], teacher: Module | None = None, valset: list[Example] | None = None, **kwargs) -> Module:

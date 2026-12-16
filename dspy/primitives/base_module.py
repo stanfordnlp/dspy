@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 
 class BaseModule:
+    _frozen = None  # Legacy programs used _compiled to protect nested modules.
+
     def __init__(self):
         pass
 
