@@ -66,6 +66,24 @@ async def test_streamify_flushes_buffered_text_before_non_prediction_result(retu
 
 
 @pytest.mark.anyio
+async def test_streamify_passes_through_intermediate_prediction():
+    intermediate = dspy.Prediction(answer="draft")
+    final = dspy.Prediction(answer="final")
+
+    class MultiStep(dspy.Module):
+        async def aforward(self):
+            await dspy.settings.send_stream.send(intermediate)
+            await dspy.settings.send_stream.send({"progress": "done"})
+            return final
+
+    program = dspy.streamify(MultiStep(), is_async_program=True)
+    with anyio.fail_after(2):
+        values = [value async for value in program()]
+
+    assert values == [intermediate, {"progress": "done"}, final]
+
+
+@pytest.mark.anyio
 async def test_streamify_yields_expected_response_chunks(openai_test_server):
     api_base, _ = openai_test_server
     lm = dspy.LM(
