@@ -1,4 +1,5 @@
-# Measures tests/benchmarks for this change and for its base on the same runner, and compares them.
+# Measures tests/benchmarks for this change and for its base, and compares them. Instruction counts and
+# wall-clock times are measured in parallel jobs; within each job, base and head share one runner.
 # Pull requests fail when a benchmark uses more than 10% more instructions than the base. The
 # comparison goes to the run summary, and "Benchmark comment" posts it on the pull request.
 # See tests/benchmarks/README.md.
@@ -14,21 +15,25 @@ on:
 
 permissions: {}
 
+env:
+  # Pull requests compare with their base commit, pushes with the previous head of main.
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+  SCRIPT: head/.github/workflow_scripts/benchmarks.py
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  benchmarks:
-    name: Benchmarks
+  measure:
+    name: Measure ${{ matrix.mode }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     permissions:
       contents: read
-    env:
-      # Pull requests compare with their base commit, pushes with the previous head of main.
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
-      SCRIPT: head/.github/workflow_scripts/benchmarks.py
+    strategy:
+      matrix:
+        mode: [instructions, walltime]
     steps:
       - name: Check out this change
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -42,6 +47,7 @@ jobs:
           ref: ${{ env.BASE_SHA }}
           persist-credentials: false
       - name: Install Valgrind
+        if: matrix.mode == 'instructions'
         run: |
           sudo apt-get update
           sudo apt-get install -y valgrind
@@ -63,12 +69,8 @@ jobs:
             # The base predates pytest-codspeed in the dev extra when this workflow is first added.
             uv pip install -p "$RUNNER_TEMP/$build-venv" "pytest-codspeed>=5.1,<6"
           done
-      - name: Check the benchmarks pass
-        # Also builds each build's Deno sandbox cache before anything is timed.
-        run: |
-          python "$SCRIPT" run --python "$RUNNER_TEMP/head-venv/bin/python" --tests head/tests --mode check
-          python "$SCRIPT" run --python "$RUNNER_TEMP/base-venv/bin/python" --tests head/tests --mode check --allow-failures
       - name: Count instructions
+        if: matrix.mode == 'instructions'
         run: |
           mkdir results
           python "$SCRIPT" run --python "$RUNNER_TEMP/base-venv/bin/python" --tests head/tests \
@@ -80,14 +82,47 @@ jobs:
           wait "$base"
           wait "$head"
       - name: Time the process benchmarks
-        # Alternate the builds so a slow stretch on the runner affects both.
+        if: matrix.mode == 'walltime'
+        # Boot the Deno sandbox once per build first, so building its cache isn't timed. Then alternate
+        # the builds, so a slow stretch on the runner affects both.
         run: |
+          mkdir results
+          for build in base head; do
+            (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/$build-venv/bin/python" -P -c \
+              "from dspy import PythonInterpreter as P; i = P(); i.execute('1'); i.shutdown()")
+          done
           for round in 1 2; do
             python "$SCRIPT" run --python "$RUNNER_TEMP/base-venv/bin/python" --tests head/tests \
               --mode walltime --out "results/base-walltime-$round.json" --allow-failures
             python "$SCRIPT" run --python "$RUNNER_TEMP/head-venv/bin/python" --tests head/tests \
               --mode walltime --out "results/head-walltime-$round.json"
           done
+      - name: Save the measurements
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-measurements-${{ matrix.mode }}
+          path: results/
+          retention-days: 1
+
+  report:
+    name: Benchmarks
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out this change
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: head
+          persist-credentials: false
+      - name: Download the measurements
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: benchmark-measurements-*
+          path: results
+          merge-multiple: true
       - name: Compare
         id: compare
         env:

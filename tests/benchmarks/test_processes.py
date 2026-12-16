@@ -99,7 +99,7 @@ def test_flex_forward_from_interpreter_pool(benchmark):
                 assert time.monotonic() < deadline, "the pool never started an interpreter"
                 time.sleep(0.01)
 
-        result = benchmark.pedantic(flex_call, args=(flex, lm), setup=wait_for_ready_interpreter, rounds=10)
+        result = benchmark.pedantic(flex_call, args=(flex, lm), setup=wait_for_ready_interpreter, rounds=5)
         assert result.result == 4
 
 

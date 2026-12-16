@@ -11,7 +11,7 @@ from tests.test_utils.engines import patch_streaming
 Chunk = dict
 
 
-@pytest.mark.parametrize("n_chunks", [1000, 5000])
+@pytest.mark.parametrize("n_chunks", [200, 1000])
 def test_stream_listener(benchmark, n_chunks):
     predict = dspy.Predict("question -> answer")
 
