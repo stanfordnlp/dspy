@@ -284,12 +284,14 @@ class BetterTogether(Teleprompter):
         trainset, valset = self._prepare_trainset_and_valset(trainset, valset, valset_ratio)
         effective_max_errors = max_errors if max_errors is not None else dspy.settings.max_errors
         parsed_strategy = self._prepare_strategy(strategy)
+        optimizer_compile_args = self._prepare_optimizer_compile_args(optimizer_compile_args, teacher)
         for step in parsed_strategy:
             optimizer = self.optimizers[step]
             optimizer._check_student(student)
             if isinstance(optimizer, FinetuneTeleprompter):
-                optimizer._training_owners(student, teacher or [])
-        optimizer_compile_args = self._prepare_optimizer_compile_args(optimizer_compile_args, teacher)
+                # Check the teacher this stage will receive, which its compile args may override.
+                stage_teacher = optimizer_compile_args.get(step, {}).get("teacher", teacher) or []
+                optimizer._training_owners(student, stage_teacher if isinstance(stage_teacher, list) else [stage_teacher])
 
         student = self._run_strategies(
             student,
