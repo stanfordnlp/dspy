@@ -78,7 +78,7 @@ class COPRO(Teleprompter):
         self.track_stats = track_stats
 
     def _check_candidates_equal(self, candidate1, candidate2):
-        for p1, p2 in zip(candidate1["program"]._predictor_targets(), candidate2["program"]._predictor_targets(), strict=False):
+        for p1, p2 in zip(candidate1["program"].trainable_predictors(), candidate2["program"].trainable_predictors(), strict=False):
             if self._get_signature(p1).instructions != self._get_signature(p2).instructions:
                 return False
             *_, p1_last_field = self._get_signature(p1).fields.values()
@@ -140,17 +140,17 @@ class COPRO(Teleprompter):
         evaluate = Evaluate(devset=trainset, metric=self.metric, **eval_kwargs)
         total_calls = 0
         results_best = {
-            id(p): {"depth": [], "max": [], "average": [], "min": [], "std": []} for p in module._predictor_targets()
+            id(p): {"depth": [], "max": [], "average": [], "min": [], "std": []} for p in module.trainable_predictors()
         }
         results_latest = {
-            id(p): {"depth": [], "max": [], "average": [], "min": [], "std": []} for p in module._predictor_targets()
+            id(p): {"depth": [], "max": [], "average": [], "min": [], "std": []} for p in module.trainable_predictors()
         }
 
         candidates = {}
         evaluated_candidates = defaultdict(dict)
 
         # Seed the prompt optimizer zero shot with just the instruction, generate BREADTH new prompts
-        for predictor in module._predictor_targets():
+        for predictor in module.trainable_predictors():
             basic_instruction = None
             basic_prefix = None
             *_, last_key = self._get_signature(predictor).fields.keys()
@@ -192,9 +192,9 @@ class COPRO(Teleprompter):
             latest_scores = []
 
             # Go through our module's predictors
-            for p_i, (p_old, p_new) in enumerate(zip(module._predictor_targets(), module_clone._predictor_targets(), strict=False)):
+            for p_i, (p_old, p_new) in enumerate(zip(module.trainable_predictors(), module_clone.trainable_predictors(), strict=False)):
                 candidates_ = latest_candidates[id(p_old)]  # Use the most recently generated candidates for evaluation
-                if len(module._predictor_targets()) > 1:
+                if len(module.trainable_predictors()) > 1:
                     # Unless our program has multiple predictors, in which case we need to reevaluate all prompts with
                     # the new prompt(s) for the other predictor(s).
                     candidates_ = all_candidates[
@@ -219,12 +219,12 @@ class COPRO(Teleprompter):
                     self._set_signature(p_new, updated_signature)
 
                     # Score the instruction / prefix
-                    for i, predictor in enumerate(module_clone._predictor_targets()):
+                    for i, predictor in enumerate(module_clone.trainable_predictors()):
                         logger.debug(f"Predictor {i+1}")
                         self._print_signature(predictor)
                     logger.info(
                         f"At Depth {d+1}/{self.depth}, Evaluating Prompt Candidate #{c_i+1}/{len(candidates_)} for "
-                        f"Predictor {p_i+1} of {len(module._predictor_targets())}.",
+                        f"Predictor {p_i+1} of {len(module.trainable_predictors())}.",
                     )
                     score = evaluate(module_clone, devset=trainset, **eval_kwargs).score
                     if self.prompt_model:
@@ -273,7 +273,7 @@ class COPRO(Teleprompter):
                     f"p: {best_candidate['prefix']}",
                 )
                 logger.debug("Full predictor with update: ")
-                for i, predictor in enumerate(module_clone._predictor_targets()):
+                for i, predictor in enumerate(module_clone.trainable_predictors()):
                     logger.debug(f"Predictor {i}")
                     self._print_signature(predictor)
 
@@ -281,7 +281,7 @@ class COPRO(Teleprompter):
                 break
 
             new_candidates = {}
-            for p_base in module._predictor_targets():
+            for p_base in module.trainable_predictors():
                 # Build Few-Shot Example of Optimized Prompts
                 attempts = []
                 shortest_len = self.breadth
@@ -330,7 +330,7 @@ class COPRO(Teleprompter):
             latest_candidates = new_candidates
 
         candidates = []
-        for predictor in module._predictor_targets():
+        for predictor in module.trainable_predictors():
             candidates.extend(list(evaluated_candidates[id(predictor)].values()))
 
             if self.track_stats:

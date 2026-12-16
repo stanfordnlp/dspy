@@ -201,7 +201,7 @@ class SIMBA(Teleprompter):
                     for _, component in candidate_system._trainable_parameters():
                         if isinstance(component, dspy.Module):
                             component.lm = model
-                    for name, predictor in candidate_system._trainable_predictors():
+                    for name, predictor in candidate_system.named_trainable_predictors():
                         predictor2name[id(predictor)] = name
 
                     # Use the special wrap that includes the 'example' in the output
@@ -264,7 +264,7 @@ class SIMBA(Teleprompter):
 
                 max_demos_tmp = self.max_demos if self.max_demos > 0 else 3
 
-                for name, predictor in system_candidate._trainable_predictors():
+                for name, predictor in system_candidate.named_trainable_predictors():
                     name2predictor[name] = predictor
                     num_demos_list.append(len(predictor.demos))
 

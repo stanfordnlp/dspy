@@ -11,7 +11,7 @@ from dspy.predict.predict import Predict
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.teleprompt.bootstrap_trace import bootstrap_trace_data
-from dspy.teleprompt.teleprompt import Teleprompter
+from dspy.teleprompt.teleprompt import Teleprompter, copy_program_with_lms  # noqa: F401 (public import path)
 
 logger = logging.getLogger(__name__)
 
@@ -269,14 +269,6 @@ def assert_all_predictors_have_lms(program: Module, role: str = "program") -> No
             f"Assign an LM to them; `{role}.set_lm(lm)` sets every predictor and "
             f"overwrites LMs that are already set."
         )
-
-
-def copy_program_with_lms(program: Module) -> Module:
-    pred_lms = [pred.lm for pred in program.predictors()]
-    program = program.deepcopy()
-    for ind, pred in enumerate(program.predictors()):
-        pred.lm = pred_lms[ind]
-    return program
 
 
 def prepare_student(student: Module) -> Module:

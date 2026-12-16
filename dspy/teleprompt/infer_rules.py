@@ -32,7 +32,7 @@ class InferRules(BootstrapFewShot):
 
         for candidate_idx in range(self.num_candidates):
             candidate_program = self.student.deepcopy()
-            for predictor in candidate_program._predictor_targets():
+            for predictor in candidate_program.trainable_predictors():
                 rules = self.induce_natural_language_rules(predictor, trainset)
                 self.update_program_instructions(predictor, rules)
 

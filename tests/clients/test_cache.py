@@ -1,3 +1,4 @@
+import enum
 import os
 import subprocess
 import sys
@@ -137,6 +138,32 @@ def test_cache_key_generation(cache):
     request_with_model_class = {"model_class": TestModel}
     key_with_model_class = cache.cache_key(request_with_model_class)
     assert isinstance(key_with_model_class, str)
+
+
+def test_cache_key_is_stable_across_releases(cache):
+    # Changing how requests are serialized invalidates every existing disk cache entry. The expected
+    # hash is what DSPy produced when it serialized cache keys with orjson, which kept dataclass
+    # fields in declaration order, skipped private fields, and sorted dicts held in enum values.
+    @dataclass
+    class SamplingConfig:
+        top_k: int
+        min_p: float
+        _api_key: str
+
+    class Format(enum.Enum):
+        JSON = {"type": "json_object", "schema": {"required": ["b", "a"], "properties": {"b": {}, "a": {}}}}
+
+    request = {
+        "model": "openai/gpt-4o-mini",
+        "temperature": 0.7,
+        "messages": [{"role": "user", "content": "Café ✓"}],
+        "stop": ["\n"],
+        "n": None,
+        "extra": {"b": 1, "a": True},
+        "sampling": SamplingConfig(top_k=5, min_p=0.1, _api_key="sk-secret"),
+        "format": Format.JSON,
+    }
+    assert cache.cache_key(request) == "1e939ae4006a21667815d6d02b00bef4965f2b048baac5ff65d39d5eff8f4645"
 
 
 def test_put_and_get(cache):

@@ -131,8 +131,6 @@ class Module(BaseModule, metaclass=ProgramMeta):
 
             return await self.aforward(*args, **kwargs)
 
-    _frozen = None  # Legacy programs used _compiled to protect nested modules.
-
     def freeze(self) -> None:
         """Protect this module and its descendants from optimization until unfreeze().
 
@@ -158,13 +156,19 @@ class Module(BaseModule, metaclass=ProgramMeta):
         }
         return [(name, p) for name, p in self.named_parameters() if id(p) not in protected]
 
-    def _trainable_predictors(self):
+    def named_trainable_predictors(self):
+        """Return the named Predict modules that optimizers may change.
+
+        Like ``named_predictors()``, but without predictors protected by ``freeze()``,
+        including shared predictors reachable through a frozen module.
+        """
         from dspy.predict.predict import Predict
 
         return [(name, p) for name, p in self._trainable_parameters() if isinstance(p, Predict)]
 
-    def _predictor_targets(self):
-        return [p for _, p in self._trainable_predictors()]
+    def trainable_predictors(self):
+        """Return the Predict modules that optimizers may change, in ``predictors()`` order."""
+        return [p for _, p in self.named_trainable_predictors()]
 
     def named_predictors(self):
         """Return all named Predict modules in this module.

@@ -4,6 +4,7 @@ import json
 import os
 from typing import Any
 
+from dspy.utils.callback import with_callbacks
 from dspy.utils.lazy_import import require
 from dspy.utils.unbatchify import Unbatchify
 
@@ -31,6 +32,7 @@ class Embeddings:
         assert cache is False, "Caching is not supported for embeddings-based retrievers"
 
         self.embedder = embedder
+        self.callbacks = callbacks or []
         self.k = k
         self.corpus = corpus
         self.normalize = normalize
@@ -41,6 +43,7 @@ class Embeddings:
         self.index = self._build_faiss() if len(corpus) >= brute_force_threshold else None
         self.search_fn = Unbatchify(self._batch_forward)
 
+    @with_callbacks
     def __call__(self, query: str):
         return self.forward(query)
 
