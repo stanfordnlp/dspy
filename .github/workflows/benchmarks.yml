@@ -111,6 +111,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      pull-requests: read # check for the benchmark-regression-ok label
     steps:
       - name: Check out this change
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -151,6 +152,16 @@ jobs:
           retention-days: 90
       - name: Fail on instruction regressions
         if: steps.compare.outputs.regressed == 'true' && github.event_name == 'pull_request'
+        # Reads the labels now rather than from the event, so adding the label and re-running this job
+        # accepts an intended regression without measuring again.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          echo "::error::A benchmark uses more than 10% more instructions than the base. See the run summary."
+          if gh api "repos/$REPO/issues/$PR_NUMBER/labels" --jq '.[].name' | grep -qx benchmark-regression-ok; then
+            echo "::warning::A benchmark uses more than 10% more instructions than the base, accepted by the benchmark-regression-ok label."
+            exit 0
+          fi
+          echo "::error::A benchmark uses more than 10% more instructions than the base. See the run summary. If the extra work is intended, add the benchmark-regression-ok label and re-run this job."
           exit 1

@@ -21,6 +21,7 @@ import tempfile
 from pathlib import Path
 
 MARKER = "<!-- dspy-benchmarks -->"
+OVERRIDE_LABEL = "benchmark-regression-ok"  # also named in .github/workflows/benchmarks.yml
 
 
 def pytest_command(python: str, suite: Path, targets: list[str], args: list[str], prefix=()) -> list[str]:
@@ -138,7 +139,11 @@ def compare(args: argparse.Namespace) -> None:
         return "\n".join(lines)
 
     if regressions:
-        headline = f"**{len(regressions)} benchmark(s) use more than {args.threshold:g}% more instructions than the base.**"
+        headline = (
+            f"**{len(regressions)} benchmark(s) use more than {args.threshold:g}% more instructions than the base.** "
+            f"If the extra work is intended, add the `{OVERRIDE_LABEL}` label and re-run the failed job; "
+            "don't change the benchmarks to make the check pass."
+        )
     elif flagged:
         headline = f"No instruction count grew by more than {args.threshold:g}%; {len(flagged)} benchmark(s) changed noticeably."
     else:

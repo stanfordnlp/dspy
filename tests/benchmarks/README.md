@@ -5,7 +5,7 @@ These benchmarks measure the overhead DSPy adds around LM calls: building progra
 Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch. Instruction counts and wall-clock times are measured in parallel jobs, with the base and the pull request on the same runner within each job, so results arrive in under four minutes. The result appears in three places:
 
 - a comment on the pull request, updated on every push, listing what changed;
-- the **Benchmarks** check, which fails when a benchmark uses more than 10% more instructions than the base;
+- the **Benchmarks** check, which fails when a benchmark uses more than 10% more instructions than the base. When the extra work is intended, such as a feature that does more per call, add the `benchmark-regression-ok` label and re-run the failed job. Don't shrink or delete a benchmark to make the check pass;
 - the workflow run's summary page, with the full table.
 
 Each push to `main` also saves its results as a `benchmark-results` workflow artifact, for comparing any two commits later.
