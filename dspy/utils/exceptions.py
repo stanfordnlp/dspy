@@ -311,7 +311,6 @@ class AdapterParseError(DSPyError):
     """
 
     default_code = "adapter_parse_error"
-    _predictor_id: int | None = None
 
     def __init__(
         self,
