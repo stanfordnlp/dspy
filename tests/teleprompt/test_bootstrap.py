@@ -57,6 +57,23 @@ def test_unfreeze_reopens_legacy_child_without_unfreezing_descendants():
     assert dspy.LabeledFewShot().compile(program, trainset=trainset).branch.predict.demos == trainset
 
 
+def test_later_rounds_use_fresh_rollouts_of_assigned_lms():
+    copies = []
+
+    class RecordingLM(DummyLM):
+        def copy(self, **kwargs):
+            copies.append(kwargs)
+            return super().copy(**kwargs)
+
+    student = Predict("input -> output")
+    student.lm = RecordingLM([{"output": "wrong"}] * 3)
+    BootstrapFewShot(metric=lambda example, prediction, trace=None: False, max_rounds=3, max_labeled_demos=0).compile(
+        student, trainset=trainset[:1]
+    )
+    assert copies == [{"rollout_id": 1, "temperature": 1.0}, {"rollout_id": 2, "temperature": 1.0}]
+    assert type(student.lm) is RecordingLM
+
+
 def test_bootstrap_initialization():
     # Initialize BootstrapFewShot with a dummy metric and minimal setup
     bootstrap = BootstrapFewShot(metric=simple_metric, max_bootstrapped_demos=1, max_labeled_demos=1)
