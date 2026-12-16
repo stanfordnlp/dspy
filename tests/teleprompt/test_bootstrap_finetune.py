@@ -111,6 +111,19 @@ def test_only_repeated_calls_to_editable_predictor_train(multitask):
     assert result.fixed.lm is original and result.edit.lm is trained
 
 
+@pytest.mark.parametrize("multitask", [True, False])
+def test_calls_from_per_attempt_copies_train_their_original(multitask):
+    student = dspy.BestOfN(Predict("input -> output"), N=2, reward_fn=lambda args, pred: 1.0, threshold=1.0)
+    lm = DummyLM([{"output": "blue"}] * 2)
+    student.set_lm(lm)
+    optimizer = BootstrapFinetune(adapter=TraceIdentityAdapter(), multitask=multitask, exclude_demos=True)
+    key = (lm, None if multitask else 0)
+    with patch.object(optimizer, "finetune_lms", return_value={key: lm}) as train:
+        optimizer.compile(student, trainset=trainset)
+    rows = train.call_args.args[0][key]["train_data"]
+    assert [row["inputs"]["input"] for row in rows] == [trainset[0].input]
+
+
 def test_error_handling_missing_lm():
     """Test error handling when predictor doesn't have an LM assigned."""
 
@@ -138,7 +151,7 @@ def test_prepare_finetune_data_filters_to_requested_predictor():
     data, _ = bootstrap._prepare_finetune_data(
         trace_data=traces,
         lm=DummyLM([]),
-        owner_ids={id(traces[0]["trace"][1][0])},
+        include=lambda predictor: predictor is traces[0]["trace"][1][0],
     )
 
     assert data == [{"inputs": {"input": "predictor-1"}, "outputs": {"output": "one"}}]

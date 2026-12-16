@@ -292,7 +292,7 @@ class GRPO(FinetuneTeleprompter):
         if (isinstance(teacher, list) and len(teacher) == 0) or teacher is None:
             teacher = student
         teachers = teacher if isinstance(teacher, list) else [teacher]
-        owners = self._training_owners(student, teachers)
+        owner_of = self._training_owners(student, teachers)
         for t in teachers:
             assert_structural_equivalency(student, t)
             all_predictors_have_lms(t)
@@ -415,7 +415,7 @@ class GRPO(FinetuneTeleprompter):
                             assert sample["example_ind"] == example_ind, f"Example index {sample['example_ind']} does not match the expected index {example_ind}"
 
                             trace_instances_for_current_pred = [
-                                (*t, sample["score"]) for t in sample["trace"] if owners.get(id(t[0])) is targets[pred_id]
+                                (*t, sample["score"]) for t in sample["trace"] if owner_of(t[0]) is targets[pred_id]
                             ]
 
                             predictor_example_invocations.append(trace_instances_for_current_pred)
