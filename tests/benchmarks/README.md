@@ -2,10 +2,10 @@
 
 These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, retrieval, batching, `Evaluate`, the optimizers, `RLM`, `Flex`, and the code interpreters and `InterpreterPool`. A fake LM stands in for the model, so nothing touches the network. Optimizers call internal signatures a scripted fake can't anticipate, so their benchmarks use `utils.PlaceholderAdapter`, which formats each prompt for real and answers every output field with a placeholder of its type.
 
-Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch on the same runner. The result appears in three places:
+Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch. Instruction counts and wall-clock times are measured in parallel jobs, with the base and the pull request on the same runner within each job, so results arrive in under four minutes. The result appears in three places:
 
 - a comment on the pull request, updated on every push, listing what changed;
-- the **Benchmarks** check, which fails when a benchmark uses more than 10% more instructions than the base;
+- the **Benchmarks** check, which fails when a benchmark uses more than 10% more instructions than the base. When the extra work is intended, such as a feature that does more per call, add the `benchmark-regression-ok` label and re-run the failed job. Don't shrink or delete a benchmark to make the check pass;
 - the workflow run's summary page, with the full table.
 
 Each push to `main` also saves its results as a `benchmark-results` workflow artifact, for comparing any two commits later.
@@ -39,8 +39,8 @@ uv run pytest tests/benchmarks            # add --deno for the PythonInterpreter
 Measure and compare two environments the way CI does. This needs Valgrind (`apt install valgrind`) and an environment per build with DSPy, its `dev`, `deno`, and `optuna` extras, and pytest-codspeed:
 
 ```sh
-python .github/workflow_scripts/benchmarks.py run --python BASE_ENV/bin/python --tests tests --mode instructions --out base.json
-python .github/workflow_scripts/benchmarks.py run --python HEAD_ENV/bin/python --tests tests --mode instructions --out head.json
+python .github/workflow_scripts/benchmarks.py run --python BASE_ENV/bin/python --tests tests --mode instructions --shards 2 --out base.json
+python .github/workflow_scripts/benchmarks.py run --python HEAD_ENV/bin/python --tests tests --mode instructions --shards 2 --out head.json
 python .github/workflow_scripts/benchmarks.py compare --base base.json --head head.json --markdown report.md
 ```
 

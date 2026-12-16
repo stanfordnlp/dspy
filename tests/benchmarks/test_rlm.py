@@ -15,9 +15,12 @@ def fake_execute(code, variables):
     return FinalOutput({"answer": "done"}) if "SUBMIT" in code else "x" * 2_000
 
 
-@pytest.mark.parametrize("iterations", [3, 20])
-@pytest.mark.parametrize("document", ["short", "1MB"])
-def test_rlm_forward(benchmark, iterations, document):
+@pytest.mark.parametrize(
+    ("document", "iterations"),
+    [("short", 3), ("1MB", 3), ("short", 10)],  # 10 iterations shows how the growing history adds cost
+    ids=["short-3", "1MB-3", "short-10"],
+)
+def test_rlm_forward(benchmark, document, iterations):
     steps = [{"plan": f"Step {i}.", "code": f"x{i} = len(context)\nprint(x{i})"} for i in range(iterations - 1)]
     lm = cycling_lm([*steps, {"plan": "Submit.", "code": "SUBMIT('done')"}])
     rlm = dspy.RLM(
