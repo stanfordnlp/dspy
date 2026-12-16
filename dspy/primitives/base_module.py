@@ -18,6 +18,18 @@ from dspy.utils.saving import get_dependency_versions
 logger = logging.getLogger(__name__)
 
 
+def _with_copied_modules(value, memo):
+    if isinstance(value, BaseModule):
+        return memo.get(id(value), value)
+    if type(value) is list:
+        return [_with_copied_modules(item, memo) for item in value]
+    if type(value) is tuple:
+        return tuple(_with_copied_modules(item, memo) for item in value)
+    if type(value) is dict:
+        return {key: _with_copied_modules(item, memo) for key, item in value.items()}
+    return value
+
+
 class BaseModule:
     _frozen = None  # Legacy programs used _compiled to protect nested modules.
 
@@ -144,6 +156,10 @@ class BaseModule:
                         f"Failed to deep copy attribute '{attr}' of {self.__class__.__name__}, "
                         "falling back to shallow copy or reference copy."
                     )
+                    if type(value) in (list, tuple, dict):
+                        # Rebuild containers so they hold the module copies made above.
+                        setattr(new_instance, attr, _with_copied_modules(value, memo))
+                        continue
                     try:
                         # Fallback to shallow copy if deep copy fails
                         setattr(new_instance, attr, copy.copy(value))
