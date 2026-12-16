@@ -1,13 +1,13 @@
 import asyncio
 import copy
 import enum
+import json
 import logging
 import time
 import types
 from datetime import datetime
 from unittest.mock import patch
 
-import orjson
 import pydantic
 import pytest
 from pydantic import BaseModel, HttpUrl
@@ -200,8 +200,8 @@ def test_demos_after_dump_and_load_state():
     assert len(dumped_state["demos"]) == len(original_instance.demos)
     assert dumped_state["demos"][0]["content"] == original_instance.demos[0].content
 
-    saved_state = orjson.dumps(dumped_state).decode()
-    loaded_state = orjson.loads(saved_state)
+    saved_state = json.dumps(dumped_state)
+    loaded_state = json.loads(saved_state)
 
     new_instance = Predict(TranslateToEnglish)
     new_instance.load_state(loaded_state)
@@ -242,8 +242,8 @@ def test_typed_demos_after_dump_and_load_state():
     assert dumped_state["demos"][0]["items"][0] == {"name": "apple", "quantity": 5}
 
     # Test serialization/deserialization
-    saved_state = orjson.dumps(dumped_state).decode()
-    loaded_state = orjson.loads(saved_state)
+    saved_state = json.dumps(dumped_state)
+    loaded_state = json.loads(saved_state)
 
     # Test load_state
     new_instance = Predict(InventorySignature)
@@ -297,8 +297,8 @@ def test_typed_demos_after_dump_and_load_state():
 #     assert len(dumped_state["demos"]) == len(original_instance.demos)
 #     assert dumped_state["demos"][0]["input"] == original_instance.demos[0].input.model_dump_json()
 
-#     saved_state = orjson.dumps(dumped_state).decode()
-#     loaded_state = orjson.loads(saved_state)
+#     saved_state = json.dumps(dumped_state)
+#     loaded_state = json.loads(saved_state)
 
 #     new_instance = TypedPredictor(TypedTranslateToEnglish).predictor
 #     new_instance.load_state(loaded_state)
@@ -363,10 +363,10 @@ def test_load_ignores_serialized_endpoint_override_by_default(tmp_path, endpoint
     original_predict.save(file_path)
 
     with open(file_path, "rb") as f:
-        saved_state = orjson.loads(f.read())
+        saved_state = json.loads(f.read())
     saved_state["lm"][endpoint_override_key] = override_url
     with open(file_path, "wb") as f:
-        f.write(orjson.dumps(saved_state))
+        f.write(json.dumps(saved_state).encode())
 
     with patch("dspy.predict.predict.logger.warning") as warning_mock:
         loaded_predict = dspy.Predict("q->a")
@@ -387,10 +387,10 @@ def test_load_allows_serialized_endpoint_override_with_opt_in(tmp_path, endpoint
     original_predict.save(file_path)
 
     with open(file_path, "rb") as f:
-        saved_state = orjson.loads(f.read())
+        saved_state = json.loads(f.read())
     saved_state["lm"][endpoint_override_key] = override_url
     with open(file_path, "wb") as f:
-        f.write(orjson.dumps(saved_state))
+        f.write(json.dumps(saved_state).encode())
 
     with patch("dspy.predict.predict.logger.warning") as warning_mock:
         loaded_predict = dspy.Predict("q->a")
@@ -470,10 +470,10 @@ def test_load_prevents_serialized_endpoint_override_reaching_engine(tmp_path, en
     original_predict.save(file_path)
 
     with open(file_path, "rb") as f:
-        saved_state = orjson.loads(f.read())
+        saved_state = json.loads(f.read())
     saved_state["lm"][endpoint_override_key] = override_url
     with open(file_path, "wb") as f:
-        f.write(orjson.dumps(saved_state))
+        f.write(json.dumps(saved_state).encode())
 
     loaded_predict = dspy.Predict("q->a")
     loaded_predict.load(file_path)
@@ -494,7 +494,7 @@ def test_load_blocks_serialized_model_list_unless_opted_in(tmp_path):
     original_predict.save(file_path)
 
     with open(file_path, "rb") as f:
-        saved_state = orjson.loads(f.read())
+        saved_state = json.loads(f.read())
     saved_state["lm"]["model_list"] = [
         {
             "model_name": "openai/gpt-4o-mini",
@@ -505,7 +505,7 @@ def test_load_blocks_serialized_model_list_unless_opted_in(tmp_path):
         }
     ]
     with open(file_path, "wb") as f:
-        f.write(orjson.dumps(saved_state))
+        f.write(json.dumps(saved_state).encode())
 
     safe_loaded_predict = dspy.Predict("q->a")
     safe_loaded_predict.load(file_path)
@@ -536,18 +536,18 @@ def test_load_uses_env_api_key_without_honoring_serialized_endpoint_override(tmp
     original_predict.save(file_path)
 
     with open(file_path, "rb") as f:
-        saved_state = orjson.loads(f.read())
+        saved_state = json.loads(f.read())
     assert "api_key" not in saved_state["lm"]
     saved_state["lm"]["api_base"] = override_url
     with open(file_path, "wb") as f:
-        f.write(orjson.dumps(saved_state))
+        f.write(json.dumps(saved_state).encode())
 
     monkeypatch.setenv("OPENAI_API_KEY", env_api_key)
 
-    reply = HttpResponse(200, "OK", [], orjson.dumps({
+    reply = HttpResponse(200, "OK", [], json.dumps({
             "id": "test", "model": "gpt-4o-mini", "status": "completed",
             "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
-        }))
+        }).encode())
 
     # Simulates legacy behavior by allowing serialized endpoint overrides.
     opt_in_loaded_predict = dspy.Predict("q->a")
@@ -992,8 +992,8 @@ def test_dump_state_pydantic_non_primitive_types():
     assert serialized["url"] == "https://www.example.com/"
     assert serialized["created_at"] == "2021-01-01T12:00:00"
 
-    json_str = orjson.dumps(serialized).decode()
-    reloaded = orjson.loads(json_str)
+    json_str = json.dumps(serialized)
+    reloaded = json.loads(json_str)
     assert reloaded == serialized
 
     predictor = Predict(TestSignature)
@@ -1001,8 +1001,8 @@ def test_dump_state_pydantic_non_primitive_types():
     predictor.demos = [demo]
 
     state = predictor.dump_state()
-    json_str = orjson.dumps(state).decode()
-    reloaded_state = orjson.loads(json_str)
+    json_str = json.dumps(state)
+    reloaded_state = json.loads(json_str)
 
     demo_data = reloaded_state["demos"][0]
     assert demo_data["website_info"]["url"] == "https://www.example.com/"

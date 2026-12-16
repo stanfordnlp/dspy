@@ -204,6 +204,7 @@ Sometimes, you may want to implement a custom logging solution. For instance, yo
 |`on_adapter_format_start` / `on_adapter_format_end`| Triggered when a `dspy.Adapter` subclass formats the input prompt. |
 |`on_adapter_parse_start` / `on_adapter_parse_end`| Triggered when a `dspy.Adapter` subclass postprocess the output text from an LM. |
 |`on_tool_start` / `on_tool_end` | Triggered when a `dspy.Tool` subclass is invoked. |
+|`on_embedding_start` / `on_embedding_end` | Triggered when a `dspy.Embedder` is called. |
 |`on_evaluate_start` / `on_evaluate_end` | Triggered when a `dspy.Evaluate` instance is invoked. |
 |`on_compile_start` / `on_compile_end` | Triggered when a DSPy optimizer's `compile()` method is invoked. |
 
@@ -242,6 +243,8 @@ dspy.configure(callbacks=[AgentLoggingCallback()])
 
 ...
 ```
+
+`dspy.configure` and `dspy.context` replace `callbacks`, so a later call can drop yours. For instrumentation libraries (such as OpenTelemetry) that must observe every call in the process, register a callback with `dspy.utils.register_callback(callback)` instead and remove it with `dspy.utils.unregister_callback(callback)`. Registered callbacks run before global and local callbacks, and end handlers run in reverse order of start handlers.
 
 !!! info "Handling Inputs and Outputs in Callbacks"
 

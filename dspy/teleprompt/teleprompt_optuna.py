@@ -1,3 +1,5 @@
+import warnings
+
 from dspy.evaluate.evaluate import Evaluate
 from dspy.teleprompt.teleprompt import Teleprompter
 
@@ -28,6 +30,14 @@ class BootstrapFewShotWithOptuna(Teleprompter):
         num_candidate_programs=16,
         num_threads=None,
     ):
+        warnings.warn(
+            "BootstrapFewShotWithOptuna is deprecated in DSPy 3.6 and will be removed in DSPy 4.0. "
+            "Use BootstrapFewShotWithRandomSearch for demo search, or MIPROv2 for Optuna-backed "
+            "instruction and demo-set tuning; neither reproduces choosing one demo per predictor "
+            "from a single bootstrapped program.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.metric = metric
         self.teacher_settings = teacher_settings or {}
         self.max_rounds = max_rounds
