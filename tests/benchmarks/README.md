@@ -2,7 +2,7 @@
 
 These benchmarks measure the overhead DSPy adds around LM calls: building programs, formatting and parsing prompts, cache keys, saving and loading, streaming, tools, callbacks, retrieval, batching, `Evaluate`, the optimizers, `RLM`, `Flex`, and the code interpreters and `InterpreterPool`. A fake LM stands in for the model, so nothing touches the network. Optimizers call internal signatures a scripted fake can't anticipate, so their benchmarks use `utils.PlaceholderAdapter`, which formats each prompt for real and answers every output field with a placeholder of its type.
 
-Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch. Instruction counts and wall-clock times are measured in parallel jobs, with the base and the pull request on the same runner within each job, so results arrive in about five minutes. The result appears in three places:
+Every pull request runs them in the **Benchmarks** workflow, which compares the pull request with its base branch. Instruction counts and wall-clock times are measured in parallel jobs, with the base and the pull request on the same runner within each job, so results arrive in under four minutes. The result appears in three places:
 
 - a comment on the pull request, updated on every push, listing what changed;
 - the **Benchmarks** check, which fails when a benchmark uses more than 10% more instructions than the base;
