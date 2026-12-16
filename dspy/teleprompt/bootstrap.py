@@ -182,21 +182,27 @@ class BootstrapFewShot(Teleprompter):
 
         try:
             with dspy.context(trace=[], **self.teacher_settings):
-                lm = dspy.settings.lm
-                # Use a fresh rollout with temperature=1.0 to bypass caches.
-                lm = lm.copy(rollout_id=round_idx, temperature=1.0) if round_idx > 0 else lm
-                new_settings = {"lm": lm} if round_idx > 0 else {}
+                # Later rounds use a fresh rollout with temperature=1.0 to bypass caches,
+                # including on LMs assigned to teacher predictors.
+                def fresh(lm):
+                    return lm.copy(rollout_id=round_idx, temperature=1.0) if round_idx > 0 and lm else lm
 
-                with dspy.context(**new_settings):
+                assigned_lms = [(predictor, predictor.lm) for predictor in teacher.predictors()]
+                try:
+                    with dspy.context(lm=fresh(dspy.settings.lm)):
+                        for predictor, lm in assigned_lms:
+                            predictor.lm = fresh(lm)
+                        for name, predictor in teacher.named_trainable_predictors():
+                            predictor_cache[name] = predictor.demos
+                            predictor.demos = [x for x in predictor.demos if x != example]
+
+                        prediction = teacher(**example.inputs())
+                        trace = dspy.settings.trace
+                finally:
                     for name, predictor in teacher.named_trainable_predictors():
-                        predictor_cache[name] = predictor.demos
-                        predictor.demos = [x for x in predictor.demos if x != example]
-
-                    prediction = teacher(**example.inputs())
-                    trace = dspy.settings.trace
-
-                    for name, predictor in teacher.named_trainable_predictors():
-                        predictor.demos = predictor_cache[name]
+                        predictor.demos = predictor_cache.get(name, predictor.demos)
+                    for predictor, lm in assigned_lms:
+                        predictor.lm = lm
 
                 if self.metric:
                     metric_val = self.metric(example, prediction, trace)
