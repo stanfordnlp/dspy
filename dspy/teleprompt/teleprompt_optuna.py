@@ -4,7 +4,7 @@ from dspy.evaluate.evaluate import Evaluate
 from dspy.teleprompt.teleprompt import Teleprompter
 
 from .bootstrap import BootstrapFewShot
-from .vanilla import without_demos
+from .teleprompt import without_demos
 
 
 def _import_optuna():
@@ -60,8 +60,8 @@ class BootstrapFewShotWithOptuna(Teleprompter):
 
     def objective(self, trial):
         program2 = without_demos(self.student)
-        compiled = dict(self.compiled_teleprompter._trainable_predictors())
-        for name, program2_predictor in program2._trainable_predictors():
+        compiled = dict(self.compiled_teleprompter.named_trainable_predictors())
+        for name, program2_predictor in program2.named_trainable_predictors():
             all_demos = compiled[name].demos
             demo_index = trial.suggest_int(f"demo_index_for_{name}", 0, len(all_demos) - 1)
             selected_demo = dict(all_demos[demo_index])
