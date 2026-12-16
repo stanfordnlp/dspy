@@ -99,6 +99,19 @@ async def test_streaming_response_serializes_dates_dataclasses_and_non_ascii_tex
 
 
 @pytest.mark.anyio
+async def test_streaming_response_serializes_non_finite_numbers_as_null():
+    @dataclass
+    class Scores:
+        values: tuple[float, ...]
+
+    async def stream():
+        yield dspy.Prediction(scores=Scores((0.5, float("nan"), float("inf"), float("-inf"))))
+
+    chunks = [chunk async for chunk in streaming_response(stream())]
+    assert chunks == ['data: {"prediction":{"scores":{"values":[0.5,null,null,null]}}}\n\n', "data: [DONE]\n\n"]
+
+
+@pytest.mark.anyio
 async def test_default_status_streaming():
     class MyProgram(dspy.Module):
         def __init__(self):
