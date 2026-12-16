@@ -170,6 +170,15 @@ def test_an_uncached_client_fails_unless_the_cache_is_waived(system_one):
     assert program.fields["match"]["threshold"] == 0.8
 
 
+def test_a_frozen_uncached_predictor_fails_the_cache_check():
+    program = dspy.Module()
+    program.fit = dspy.Predict(Sig)
+    program.fixed = dspy.Predict(Sig, cache=False)
+    program.fixed.freeze()
+    with pytest.raises(ValueError, match=r"\['fixed'\] do not cache"):
+        ReAnchor(metric).compile(program, trainset=examples())
+
+
 def test_a_predictor_config_that_turns_the_cache_off_fails(system_one):
     with pytest.raises(ValueError, match="require_cache=False"):
         ReAnchor(metric).compile(dspy.Predict(Sig, cache=False), trainset=examples())

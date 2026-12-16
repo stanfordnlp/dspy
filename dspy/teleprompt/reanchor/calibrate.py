@@ -56,9 +56,10 @@ def decision_outputs(predict: Predict) -> dict[str, type]:
     return {name: kind for name, kind in kinds.items() if kind is not None}
 
 
-def predictors(program) -> list[tuple[str, Predict]]:
-    """Every Predict with a decision output, by the name `named_parameters` gives it. A bare Predict is `self`."""
-    return [(name, p) for name, p in program._trainable_parameters() if isinstance(p, Predict) and decision_outputs(p)]
+def predictors(program, *, include_frozen: bool = False) -> list[tuple[str, Predict]]:
+    """Every trainable Predict with a decision output, by the name `named_parameters` gives it. A bare Predict is `self`."""
+    params = program.named_parameters() if include_frozen else program._trainable_parameters()
+    return [(name, p) for name, p in params if isinstance(p, Predict) and decision_outputs(p)]
 
 
 def caches(predict: Predict) -> bool:
