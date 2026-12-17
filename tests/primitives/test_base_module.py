@@ -139,6 +139,11 @@ def test_deepcopy_copies_modules_inside_uncopyable_containers():
     assert copied.parts[1]["steps"][0] is copied.solve
     assert copied.parts[1]["lock"] is program.parts[1]["lock"]
 
+    program.parts.append(program.parts)
+    copied = program.deepcopy()
+    assert copied.parts[2] is copied.parts
+    assert copied.parts[0] is copied.solve
+
 
 def test_checkpoint_respects_custom_parameter_names():
     class Program(dspy.Module):
