@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Annotated
 
 import pytest
-from pydantic import Field
+from pydantic import AfterValidator, Field
 
 import dspy
 from dspy.adapters.chat_adapter import ChatAdapter
@@ -697,6 +697,40 @@ def test_span_remapping_pydantic_constraints_and_reflection_parse_errors():
         good = dspy.Predict(ConstrainedSig)(document="doc")
     assert good.count == 2
     assert good.tags == ["ok"]
+
+    # Inner AfterValidator runs exactly once (not twice) for Extracted[Annotated[T, ...]] on native and generative LMs,
+    # while outer constraints on Annotated[Extracted[T], Field(gt=0)] are still enforced.
+    class OnceValidatorSig(dspy.Signature):
+        document: str = dspy.InputField()
+        bumped: Extracted[Annotated[int, AfterValidator(lambda v: v + 1)]] = dspy.OutputField()
+        positive: Annotated[Extracted[int], Field(gt=0)] = dspy.OutputField()
+
+    lm_once_native = dspy.LM(
+        "openrouter-extractions/cloudflare/clairic",
+        engine=StubExtractionEngine(
+            lambda _r: ({"bumped": {"type": "number", "value": 10}, "positive": {"type": "number", "value": 5}}, {})
+        ),
+        cache=False,
+    )
+    with dspy.context(lm=lm_once_native):
+        once_native = dspy.Predict(OnceValidatorSig)(document="doc")
+    assert once_native.bumped.value == 11
+    assert once_native.positive.value == 5
+
+    lm_bad_outer = dspy.LM(
+        "openrouter-extractions/cloudflare/clairic",
+        engine=StubExtractionEngine(
+            lambda _r: ({"bumped": {"type": "number", "value": 10}, "positive": {"type": "number", "value": -1}}, {})
+        ),
+        cache=False,
+    )
+    with dspy.context(lm=lm_bad_outer), pytest.raises(AdapterParseError, match="Failed to parse extraction field"):
+        dspy.Predict(OnceValidatorSig)(document="doc")
+
+    with dspy.context(lm=DummyLM([{"bumped": 10, "positive": 5}]), adapter=JSONAdapter()):
+        once_gen = dspy.Predict(OnceValidatorSig)(document="doc")
+    assert once_gen.bumped.value == 11
+    assert once_gen.positive.value == 5
 
     # 3. Generative AdapterParseError restores original signature and wraps parsed_result for reflection.
     class ReflectionSig(dspy.Signature):
