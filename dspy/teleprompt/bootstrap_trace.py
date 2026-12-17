@@ -10,7 +10,7 @@ from dspy.evaluate.evaluate import Evaluate
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
-from dspy.utils.callback import BaseCallback
+from dspy.utils.callback import ACTIVE_CALL_ID, BaseCallback
 from dspy.utils.exceptions import AdapterParseError, LMError
 
 logger = logging.getLogger(__name__)
@@ -33,11 +33,28 @@ class _ParseFailureRecorder(BaseCallback):
         if isinstance(instance, dspy.Predict):
             self.calls[call_id] = instance, inputs["kwargs"]
 
+    def on_adapter_format_start(self, call_id, instance, inputs):
+        # Refine adds its hint after the predictor starts.
+        parent = ACTIVE_CALL_ID.get()
+        if parent in self.calls and "inputs" in inputs:
+            self.calls[parent] = self.calls[parent][0], inputs["inputs"]
+
     def on_module_end(self, call_id, outputs, exception=None):
         call = self.calls.pop(call_id, None)
         if call is not None and isinstance(exception, AdapterParseError):
-            # The innermost predictor finishes first; outer modules re-raise the same error.
-            self.failures.setdefault(exception, call)
+            predictor, inputs = call
+            # Walk out through retry copies by path. Sibling predictors can share a stage and signature.
+            attempt = predictor
+            for parent in reversed(dspy.settings.caller_modules or []):
+                if isinstance(parent, (dspy.BestOfN, dspy.Refine)):
+                    originals = dict(parent.module.named_predictors())
+                    for name, child in attempt.named_predictors():
+                        # A Refine feedback call is not a copy of the wrapped predictor.
+                        if child is predictor and name in originals and originals[name].stage == child.stage:
+                            predictor = originals[name]
+                            break
+                attempt = parent
+            self.failures.setdefault(exception, (predictor, inputs))
 
 
 class TraceData(TypedDict):
@@ -83,15 +100,22 @@ def bootstrap_trace_data(
     original_forward = object.__getattribute__(program, "forward")
 
     def patched_forward(program_to_use: Module, **kwargs):
-        recorder = _ParseFailureRecorder()
-        with dspy.context(trace=[], callbacks=[*dspy.settings.callbacks, recorder]):
+        # A root Predict calls its saved forward directly, outside the module callbacks.
+        recorder = None if isinstance(program_to_use, dspy.Predict) else _ParseFailureRecorder()
+        callbacks = dspy.settings.callbacks
+        if recorder is not None:
+            callbacks = [*callbacks, recorder]
+        with dspy.context(trace=[], callbacks=callbacks):
             try:
                 return original_forward(**kwargs), dspy.settings.trace.copy()
             except AdapterParseError as e:
                 completion_str = e.lm_response
                 parsed_result = e.parsed_result
                 failed_signature = e.signature
-                failed, inputs = recorder.failures.get(e, (None, kwargs))
+                if recorder is None:
+                    found_pred, inputs = program_to_use, kwargs
+                else:
+                    found_pred, inputs = recorder.failures.get(e, (None, kwargs))
                 failed_inputs = {
                     k: inputs.get(k, field.default)
                     for k, field in failed_signature.input_fields.items()
@@ -101,16 +125,11 @@ def bootstrap_trace_data(
                 present = list(parsed_result.keys()) if parsed_result else None
                 expected = list(failed_signature.output_fields.keys())
 
-                predictors = program_to_use.predictors()
-                found_pred = next((p for p in predictors if p is failed), None)
-                if found_pred is None and failed is not None:
-                    # BestOfN and Refine run copies, which retain the predictor's stage.
-                    matches = [p for p in predictors if p.stage == failed.stage]
+                if found_pred is None:
+                    matches = [p for p in program_to_use.predictors() if p.signature == failed_signature]
                     if len(matches) == 1:
                         found_pred = matches[0]
-                if found_pred is None:
-                    found_pred = next((p for p in predictors if p.signature == failed_signature), None)
-                if found_pred is None:
+                if not any(found_pred is p for p in program_to_use.predictors()):
                     raise ValueError(f"Failed to find the predictor for the failed signature: {failed_signature}")
 
                 trace = dspy.settings.trace.copy()
