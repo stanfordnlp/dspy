@@ -185,25 +185,29 @@ class BootstrapFewShot(Teleprompter):
     def _bootstrap_one_example(self, example, round_idx=0):
         name2traces = {}
         teacher = self.teacher
-        predictor_cache = {}
+        rollouts = {}
+
+        def fresh(lm):
+            # Later rounds bypass the cache, including for explicitly assigned LMs.
+            if not round_idx or lm is None:
+                return lm
+            if id(lm) not in rollouts:
+                rollouts[id(lm)] = lm.copy(rollout_id=round_idx, temperature=1.0)
+            return rollouts[id(lm)]
 
         try:
             with dspy.context(trace=[], **self.teacher_settings):
-                lm = dspy.settings.lm
-                # Use a fresh rollout with temperature=1.0 to bypass caches.
-                lm = lm.copy(rollout_id=round_idx, temperature=1.0) if round_idx > 0 else lm
-                new_settings = {"lm": lm} if round_idx > 0 else {}
-
-                with dspy.context(**new_settings):
-                    for name, predictor in teacher.named_predictors():
-                        predictor_cache[name] = predictor.demos
-                        predictor.demos = [x for x in predictor.demos if x != example]
-
-                    prediction = teacher(**example.inputs())
-                    trace = dspy.settings.trace
-
-                    for name, predictor in teacher.named_predictors():
-                        predictor.demos = predictor_cache[name]
+                saved = [(p, p.lm, p.demos) for p in teacher.predictors()]
+                try:
+                    for predictor, lm, demos in saved:
+                        predictor.lm = fresh(lm)
+                        predictor.demos = [x for x in demos if x != example]
+                    with dspy.context(lm=fresh(dspy.settings.lm)):
+                        prediction = teacher(**example.inputs())
+                        trace = dspy.settings.trace
+                finally:
+                    for predictor, lm, demos in saved:
+                        predictor.lm, predictor.demos = lm, demos
 
                 if self.metric:
                     metric_val = self.metric(example, prediction, trace)

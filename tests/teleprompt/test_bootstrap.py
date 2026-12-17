@@ -21,6 +21,27 @@ trainset = [examples[0]]
 valset = [examples[1]]
 
 
+def test_later_rounds_use_fresh_rollouts_of_assigned_lms():
+    attempts = []
+
+    class Teacher(dspy.Module):
+        def __init__(self):
+            self.first = Predict("input -> output")
+            self.second = Predict("input -> output")
+
+        def forward(self, input):
+            attempts.append(self.get_lm())
+            return self.first(input=input)
+
+    student = Teacher()
+    student.set_lm(DummyLM([{"output": "wrong"}] * 3))
+    optimizer = BootstrapFewShot(metric=simple_metric, max_rounds=3, max_labeled_demos=0)
+    with dspy.context(lm=None):
+        optimizer.compile(student, trainset=trainset)
+    assert [lm.kwargs["rollout_id"] for lm in attempts[1:]] == [1, 2]
+    assert optimizer.teacher.get_lm() is attempts[0]
+
+
 def test_bootstrap_initialization():
     # Initialize BootstrapFewShot with a dummy metric and minimal setup
     bootstrap = BootstrapFewShot(metric=simple_metric, max_bootstrapped_demos=1, max_labeled_demos=1)
