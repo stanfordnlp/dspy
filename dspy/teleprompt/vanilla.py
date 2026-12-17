@@ -1,14 +1,16 @@
 import random
 
-from dspy.teleprompt.teleprompt import Teleprompter
+from dspy.teleprompt.teleprompt import Teleprompter, without_demos
 
 
 class LabeledFewShot(Teleprompter):
+    _supports_freezing = True
+
     def __init__(self, k=16):
         self.k = k
 
     def compile(self, student, *, trainset, sample=True):
-        self.student = student.reset_copy()
+        self.student = without_demos(student)
         self.trainset = trainset
 
         if len(self.trainset) == 0:
@@ -16,7 +18,7 @@ class LabeledFewShot(Teleprompter):
 
         rng = random.Random(0)
 
-        for predictor in self.student.predictors():
+        for _, predictor in self.student.named_trainable_predictors():
             if sample:
                 predictor.demos = rng.sample(self.trainset, min(self.k, len(self.trainset)))
             else:

@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 import dspy
@@ -19,6 +21,57 @@ examples = [
 ]
 trainset = [examples[0]]
 valset = [examples[1]]
+
+
+@pytest.mark.parametrize("alias_first", [True, False])
+def test_frozen_branch_protects_shared_predictor(alias_first):
+    program = dspy.Module()
+    program.lock = threading.Lock()
+    branch = dspy.ChainOfThought("input -> output")
+    branch.predict.demos = valset
+    branch.freeze()
+    if alias_first:
+        program.alias = branch.predict
+    program.branch = branch
+    program.alias = branch.predict
+    program.edit = Predict("input -> output")
+    program.solve = dspy.Flex("input -> output")
+    program.solve.lm = DummyLM([])
+    result = dspy.LabeledFewShot().compile(program, trainset=trainset)
+    assert result.alias is result.branch.predict
+    assert result.alias.demos == valset
+    assert result.edit.demos == trainset
+    assert result.solve.lm is not None
+
+
+def test_unfreeze_reopens_legacy_child_without_unfreezing_descendants():
+    program = dspy.Module()
+    program.branch = dspy.ChainOfThought("input -> output")
+    program.branch._compiled = True
+    program.branch.predict.freeze()
+    program.branch.unfreeze()
+    program.load_state({})  # A legacy checkpoint omitted the compiled branch.
+    with pytest.raises(ValueError, match="No trainable"):
+        dspy.LabeledFewShot().compile(program, trainset=trainset)
+    program.branch.predict.unfreeze()
+    assert dspy.LabeledFewShot().compile(program, trainset=trainset).branch.predict.demos == trainset
+
+
+def test_later_rounds_use_fresh_rollouts_of_assigned_lms():
+    copies = []
+
+    class RecordingLM(DummyLM):
+        def copy(self, **kwargs):
+            copies.append(kwargs)
+            return super().copy(**kwargs)
+
+    student = Predict("input -> output")
+    student.lm = RecordingLM([{"output": "wrong"}] * 3)
+    BootstrapFewShot(metric=lambda example, prediction, trace=None: False, max_rounds=3, max_labeled_demos=0).compile(
+        student, trainset=trainset[:1]
+    )
+    assert copies == [{"rollout_id": 1, "temperature": 1.0}, {"rollout_id": 2, "temperature": 1.0}]
+    assert type(student.lm) is RecordingLM
 
 
 def test_bootstrap_initialization():

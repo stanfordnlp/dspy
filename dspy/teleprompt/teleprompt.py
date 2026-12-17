@@ -58,6 +58,22 @@ def _with_compile_callbacks(fn):
     return wrapper
 
 
+def copy_program_with_lms(program: Module) -> Module:
+    pred_lms = [pred.lm for pred in program.predictors()]
+    program = program.deepcopy()
+    for ind, pred in enumerate(program.predictors()):
+        pred.lm = pred_lms[ind]
+    return program
+
+
+def without_demos(student: Module) -> Module:
+    """Copy the student with its assigned LMs and clear demos only on trainable predictors."""
+    program = copy_program_with_lms(student)
+    for predictor in program.trainable_predictors():
+        predictor.demos = []
+    return program
+
+
 class Teleprompter:
     _supports_freezing = False
     _optimizes_flex = False
