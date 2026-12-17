@@ -812,3 +812,32 @@ def test_empty_valset_handling(student_with_lm):
     # Both should behave the same way
     assert hasattr(result2, "marker"), "Result2 should have marker"
     assert result2.marker == "optimized", "Should return the latest program when valset is None"
+
+
+def test_weight_stage_checks_the_teacher_it_will_receive():
+    lm = DummyLM([])
+    student = SimpleModule("input -> output")
+    student.set_lm(lm)
+
+    def teacher_with(teacher_lm):
+        teacher = SimpleModule("input -> output")
+        teacher.set_lm(teacher_lm)
+        teacher.freeze()
+        return teacher
+
+    optimizer = BetterTogether(metric=simple_metric, w=BootstrapFinetune(metric=simple_metric))
+    student.candidate_programs = [{"score": 1.0, "strategy": "w"}]
+    with patch.object(BetterTogether, "_run_strategies", return_value=student) as run:
+        with pytest.raises(ValueError, match="shared"):
+            optimizer.compile(
+                student, trainset=trainset, strategy="w", optimizer_compile_args={"w": {"teacher": teacher_with(lm)}}
+            )
+        assert not run.called
+        optimizer.compile(
+            student,
+            trainset=trainset,
+            teacher=teacher_with(lm),
+            strategy="w",
+            optimizer_compile_args={"w": {"teacher": teacher_with(DummyLM([]))}},
+        )
+        assert run.called

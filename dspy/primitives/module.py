@@ -131,6 +131,11 @@ class Module(BaseModule, metaclass=ProgramMeta):
 
             return await self.aforward(*args, **kwargs)
 
+    def _mark_compiled(self):
+        self._compiled = True
+        if self._frozen is None:
+            self._frozen = False
+
     def freeze(self) -> None:
         """Protect this module and its descendants from optimization until unfreeze().
 
@@ -150,8 +155,8 @@ class Module(BaseModule, metaclass=ProgramMeta):
     def _trainable_parameters(self):
         protected = {
             id(param)
-            for _, module in self.named_sub_modules(type_=Module)
-            if module._frozen
+            for _, module in self.named_sub_modules()
+            if isinstance(module, Module) and module._frozen
             for _, param in module.named_sub_modules(type_=Module)
         }
         return [(name, p) for name, p in self.named_parameters() if id(p) not in protected]

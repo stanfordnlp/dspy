@@ -12,11 +12,69 @@ from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.teleprompt.bootstrap_trace import bootstrap_trace_data
 from dspy.teleprompt.teleprompt import Teleprompter, copy_program_with_lms  # noqa: F401 (public import path)
+from dspy.utils.callback import BaseCallback
 
 logger = logging.getLogger(__name__)
 
 
+# Tags each teacher Flex during training. Copies made by BestOfN or Refine keep the tag.
+_FLEX_TAG = "_finetune_flex_tag"
+
+
+class _FlexCalls(BaseCallback):
+    """Maps trace entries added while a tagged Flex runs to that Flex's tag.
+
+    A Flex's code runs in a sandbox, and each call it makes reaches the host trace as a new Predict.
+    """
+
+    def __init__(self):
+        self.started = {}
+        self.tags = {}
+
+    def on_module_start(self, call_id, instance, inputs):
+        trace = dspy.settings.trace
+        tag = getattr(instance, _FLEX_TAG, None)
+        if tag is not None and trace is not None:
+            self.started[call_id] = (tag, trace, {id(entry) for entry in trace})
+
+    def on_module_end(self, call_id, outputs, exception=None):
+        if call_id not in self.started:
+            return
+        tag, trace, before = self.started.pop(call_id)
+        for entry in trace:
+            if id(entry) not in before:
+                self.record(entry, tag)
+
+    def record(self, entry, tag):
+        if entry[0] is not None:
+            self.tags.setdefault(id(entry[0]), tag)
+
+
 class FinetuneTeleprompter(Teleprompter):
+    def _training_targets(self, student):
+        targets = dict(student.named_trainable_predictors())
+        if self._optimizes_flex:
+            from dspy.predict.flex import Flex
+
+            # An editable Flex with its own LM trains that LM on the calls its code makes.
+            targets |= {name: p for name, p in student._trainable_parameters() if isinstance(p, Flex) and p.lm}
+        return targets
+
+    def _training_owners(self, student, teachers):
+        targets = self._training_targets(student)
+        lms = {id(p.lm) for p in targets.values() if p.lm is not None}
+        owners = {}
+        for program in [student, *teachers]:
+            editable = {id(p) for _, p in program._trainable_parameters()}
+            for _, p in program.named_sub_modules(type_=Module):
+                # An unbound frozen predictor calls the configured LM, which may be the one being trained.
+                if id(p) not in editable and hasattr(p, "lm") and id(p.lm or dspy.settings.lm) in lms:
+                    raise ValueError("Cannot train an LM shared with a frozen module.")
+            for name, p in program.named_parameters():
+                if name in targets:
+                    owners[id(p)] = targets[name]
+        return owners
+
     def __init__(
         self,
         train_kwargs: dict[str, Any] | dict[LM, dict[str, Any]] | None = None,
@@ -33,6 +91,9 @@ class FinetuneTeleprompter(Teleprompter):
 
 
 class BootstrapFinetune(FinetuneTeleprompter):
+    _supports_freezing = True
+    _optimizes_flex = True
+
     def __init__(
         self,
         metric: Callable | None = None,
@@ -70,13 +131,37 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
+        owners = self._training_owners(student, teachers)
+        targets = list(self._training_targets(student).values())
         num_threads = self.num_threads or dspy.settings.num_threads
-        for t in teachers:
-            trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
+        if not targets:
+            raise ValueError("No trainable Predict, or Flex with an assigned LM, to fine-tune.")
+        # Owned parameters other than predictors are the teachers' Flex modules.
+        flexes = list({id(p): p for t in teachers for _, p in t.named_parameters() if id(p) in owners}.values())
+        flexes = [p for p in flexes if not isinstance(p, Predict)]
+        flex_calls = _FlexCalls()
+        try:
+            for tag, flex in enumerate(flexes):
+                setattr(flex, _FLEX_TAG, tag)
+            with dspy.context(callbacks=[*dspy.settings.callbacks, flex_calls]):
+                for t in teachers:
+                    data = bootstrap_trace_data(
+                        program=t, dataset=trainset, metric=self.metric, num_threads=num_threads
+                    )
+                    # A teacher that is itself a Flex starts before its per-example trace exists.
+                    if getattr(t, _FLEX_TAG, None) is not None:
+                        for item in data:
+                            for entry in item["trace"]:
+                                flex_calls.record(entry, getattr(t, _FLEX_TAG))
+                    trace_data += data
+        finally:
+            for flex in flexes:
+                delattr(flex, _FLEX_TAG)
+        owners |= {key: owners[id(flexes[tag])] for key, tag in flex_calls.tags.items()}
 
         logger.info("Preparing the train data...")
         key_to_data = {}
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, pred in enumerate(targets):
             data_pred_ind = None if self.multitask else pred_ind
             if pred.lm is None:
                 raise ValueError(
@@ -88,7 +173,11 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
             if training_key not in key_to_data:
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind
+                    trace_data=trace_data,
+                    lm=pred.lm,
+                    owner_ids={
+                        key for key, target in owners.items() if target.lm is pred.lm and (self.multitask or target is pred)
+                    },
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -116,7 +205,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         key_to_lm = self.finetune_lms(key_to_data)
 
         logger.info("Updating the student program with the fine-tuned LMs...")
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, pred in enumerate(targets):
             data_pred_ind = None if self.multitask else pred_ind
             training_key = (pred.lm, data_pred_ind)
             finetuned_lm = key_to_lm[training_key]
@@ -126,10 +215,11 @@ class BootstrapFinetune(FinetuneTeleprompter):
             # TODO: What should the correct behavior be here? Should
             # BootstrapFinetune modify the prompt demos according to the
             # train data?
-            pred.demos = [] if self.exclude_demos else pred.demos
+            if isinstance(pred, Predict):
+                pred.demos = [] if self.exclude_demos else pred.demos
 
         logger.info("BootstrapFinetune has finished compiling the student program")
-        student._compiled = True
+        student._mark_compiled()
         return student
 
     @staticmethod
@@ -164,7 +254,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None):
+    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, owner_ids: set[int] | None = None):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
@@ -175,8 +265,8 @@ class BootstrapFinetune(FinetuneTeleprompter):
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
         for item in trace_data:
-            for trace_pred_ind, _ in enumerate(item["trace"]):
-                if pred_ind is None or trace_pred_ind == pred_ind:
+            for trace_pred_ind, (predictor, _, _) in enumerate(item["trace"]):
+                if owner_ids is None or id(predictor) in owner_ids:
                     call_data = build_call_data_from_trace(
                         trace=item["trace"],
                         pred_ind=trace_pred_ind,
@@ -269,18 +359,6 @@ def assert_all_predictors_have_lms(program: Module, role: str = "program") -> No
             f"Assign an LM to them; `{role}.set_lm(lm)` sets every predictor and "
             f"overwrites LMs that are already set."
         )
-
-
-def prepare_student(student: Module) -> Module:
-    if getattr(student, "_compiled", False):
-        raise ValueError("The student program should not be compiled.")
-
-    # TODO: Should we use reset_copy here? How would it affect the student
-    # program's predictor LMs, if they are set?
-
-    # TODO: Should there be a deepcopy here?
-    # student = student.deepcopy()
-    return student
 
 
 def prepare_teacher(student: Module, teacher: Module | None = None) -> Module:

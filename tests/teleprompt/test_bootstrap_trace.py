@@ -135,6 +135,33 @@ def test_chain_of_thought_parse_failure_is_captured(adapter, response, format_fa
     assert result["trace"] == [(program.predict, {"question": "2+2?"}, prediction)]
 
 
+def test_parse_failure_is_attributed_to_the_failing_predictor():
+    class TwoSteps(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            signature = dspy.Signature("question -> answer")
+            self.first = dspy.Predict(signature)
+            self.second = dspy.Predict(signature)
+
+        def forward(self, question):
+            return self.second(question=self.first(question=question).answer)
+
+    program = TwoSteps()
+    adapter = dspy.ChatAdapter(use_json_adapter_fallback=False)
+    lm = DummyLM([{"answer": "4"}, {}], adapter=adapter)
+
+    with dspy.context(lm=lm, adapter=adapter):
+        data = bootstrap_trace_data(
+            program=program,
+            dataset=[Example(question="2+2?", answer="4").with_inputs("question")],
+            num_threads=1,
+            raise_on_error=False,
+            capture_failed_parses=True,
+        )
+
+    assert [predictor for predictor, _, _ in data[0]["trace"]] == [program.first, program.second]
+
+
 def test_bootstrap_trace_data_passes_callback_metadata(monkeypatch):
     from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
 

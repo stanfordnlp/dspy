@@ -9,11 +9,11 @@ from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.teleprompt.bootstrap_finetune import (
     BootstrapFinetune,
+    FinetuneTeleprompter,
     all_predictors_have_lms,
     assert_all_predictors_have_lms,
     kill_lms,
     launch_lms,
-    prepare_student,
     prepare_teacher,
 )
 from dspy.teleprompt.random_search import BootstrapFewShotWithRandomSearch
@@ -139,6 +139,8 @@ class BetterTogether(Teleprompter):
     """
 
     STRAT_SEP = " -> "
+    _supports_freezing = True
+    _optimizes_flex = True
 
     def __init__(
         self,
@@ -283,6 +285,13 @@ class BetterTogether(Teleprompter):
         effective_max_errors = max_errors if max_errors is not None else dspy.settings.max_errors
         parsed_strategy = self._prepare_strategy(strategy)
         optimizer_compile_args = self._prepare_optimizer_compile_args(optimizer_compile_args, teacher)
+        for step in parsed_strategy:
+            optimizer = self.optimizers[step]
+            optimizer._check_student(student)
+            if isinstance(optimizer, FinetuneTeleprompter):
+                # Check the teacher this stage will receive, which its compile args may override.
+                stage_teacher = optimizer_compile_args.get(step, {}).get("teacher", teacher) or []
+                optimizer._training_owners(student, stage_teacher if isinstance(stage_teacher, list) else [stage_teacher])
 
         student = self._run_strategies(
             student,
@@ -302,13 +311,12 @@ class BetterTogether(Teleprompter):
         logger.info(f"{GREEN}Best score achieved:{ENDC} {student.candidate_programs[0]['score']}")
         logger.info(f"{GREEN}Best strategy:{ENDC} {student.candidate_programs[0]['strategy'] or 'original (no optimization)'}")
 
-        student._compiled = True
+        student._mark_compiled()
         return student
 
     def _prepare_student_and_teacher(
         self, student: Module, teacher: Module | list[Module] | None
     ) -> tuple[Module, list[Module] | None]:
-        student = prepare_student(student)
         assert_all_predictors_have_lms(student, role="student")
 
         if not teacher:
@@ -536,10 +544,9 @@ class BetterTogether(Teleprompter):
             lms_relaunched: Whether LMs were relaunched (for flag tracking)
         """
         # Save LMs before optimization
-        pred_lms_before = [pred.lm for pred in student.predictors()]
+        pred_lms_before = [pred.lm for pred in student.trainable_predictors()]
 
         # Run optimizer
-        student._compiled = False
         logger.info(f"{BLUE}Running {optimizer.__class__.__name__} with {len(trainset)} training examples...{ENDC}")
 
         # Build compile args with standard parameters, filtering to only what the optimizer accepts
@@ -551,16 +558,12 @@ class BetterTogether(Teleprompter):
         student = optimizer.compile(student, **filtered_compile_args)
 
         # Restore LMs if optimizer incorrectly reset them
-        # TODO: Some optimizers like BootstrapFewShotWithRandomSearch reset predictor LMs during compilation,
-        # which breaks weight optimizers as they require each predictor to have an LM. We should ensure that
-        # all optimizers respect the assigned LMs of programs and do not override them. Until then, we restore
-        # the original LMs here.
         if not all_predictors_have_lms(student):
             logger.warning(
                 f"{YELLOW}Warning: {optimizer.__class__.__name__} incorrectly reset predictor LMs. "
                 f"Restoring to original LMs.{ENDC}"
             )
-            for pred, lm in zip(student.predictors(), pred_lms_before, strict=False):
+            for pred, lm in zip(student.trainable_predictors(), pred_lms_before, strict=False):
                 pred.lm = lm
 
         # Relaunch LMs if models changed (e.g., after fine-tuning)
@@ -586,7 +589,7 @@ class BetterTogether(Teleprompter):
 
     def _models_changed(self, student: Module, pred_lms_before: list) -> bool:
         """Check if model names changed after optimization (e.g., fine-tuning)."""
-        pred_lms_after = [pred.lm for pred in student.predictors()]
+        pred_lms_after = [pred.lm for pred in student.trainable_predictors()]
         model_names_before = [lm.model if lm else None for lm in pred_lms_before]
         model_names_after = [lm.model if lm else None for lm in pred_lms_after]
         return model_names_before != model_names_after

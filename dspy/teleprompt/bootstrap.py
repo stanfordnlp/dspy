@@ -94,7 +94,7 @@ class BootstrapFewShot(Teleprompter):
         self._bootstrap()
 
         self.student = self._train()
-        self.student._compiled = True
+        self.student._mark_compiled()
 
         return self.student
 
