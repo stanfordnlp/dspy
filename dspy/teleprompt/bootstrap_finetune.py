@@ -12,14 +12,48 @@ from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.teleprompt.bootstrap_trace import bootstrap_trace_data
 from dspy.teleprompt.teleprompt import Teleprompter, copy_program_with_lms  # noqa: F401 (public import path)
+from dspy.utils.callback import BaseCallback
 
 logger = logging.getLogger(__name__)
 
 
+class _FlexCalls(BaseCallback):
+    """Maps trace entries added while a Flex runs to that Flex.
+
+    A Flex's code runs in a sandbox, and each call it makes reaches the host trace as a new Predict.
+    """
+
+    def __init__(self, flexes):
+        self.flexes = {id(flex) for flex in flexes}
+        self.started = {}
+        self.owners = {}
+
+    def on_module_start(self, call_id, instance, inputs):
+        trace = dspy.settings.trace
+        if id(instance) in self.flexes and trace is not None:
+            self.started[call_id] = (instance, trace, {id(entry) for entry in trace})
+
+    def on_module_end(self, call_id, outputs, exception=None):
+        if call_id not in self.started:
+            return
+        flex, trace, before = self.started.pop(call_id)
+        for entry in trace:
+            if id(entry) not in before and entry[0] is not None:
+                self.owners.setdefault(id(entry[0]), flex)
+
+
 class FinetuneTeleprompter(Teleprompter):
-    @staticmethod
-    def _training_owners(student, teachers):
+    def _training_targets(self, student):
         targets = dict(student.named_trainable_predictors())
+        if self._optimizes_flex:
+            from dspy.predict.flex import Flex
+
+            # An editable Flex with its own LM trains that LM on the calls its code makes.
+            targets |= {name: p for name, p in student._trainable_parameters() if isinstance(p, Flex) and p.lm}
+        return targets
+
+    def _training_owners(self, student, teachers):
+        targets = self._training_targets(student)
         lms = {id(p.lm) for p in targets.values() if p.lm is not None}
         owners = {}
         for program in [student, *teachers]:
@@ -28,7 +62,7 @@ class FinetuneTeleprompter(Teleprompter):
                 # An unbound frozen predictor calls the configured LM, which may be the one being trained.
                 if id(p) not in editable and hasattr(p, "lm") and id(p.lm or dspy.settings.lm) in lms:
                     raise ValueError("Cannot train an LM shared with a frozen module.")
-            for name, p in program.named_predictors():
+            for name, p in program.named_parameters():
                 if name in targets:
                     owners[id(p)] = targets[name]
         return owners
@@ -50,6 +84,7 @@ class FinetuneTeleprompter(Teleprompter):
 
 class BootstrapFinetune(FinetuneTeleprompter):
     _supports_freezing = True
+    _optimizes_flex = True
 
     def __init__(
         self,
@@ -89,10 +124,20 @@ class BootstrapFinetune(FinetuneTeleprompter):
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
         owners = self._training_owners(student, teachers)
-        targets = student.trainable_predictors()
+        targets = list(self._training_targets(student).values())
         num_threads = self.num_threads or dspy.settings.num_threads
-        for t in teachers:
-            trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
+        if not targets:
+            raise ValueError("No trainable Predict, or Flex with an assigned LM, to fine-tune.")
+        # Owned parameters other than predictors are the teachers' Flex modules.
+        flex_calls = _FlexCalls(
+            p for t in teachers for _, p in t.named_parameters() if id(p) in owners and not isinstance(p, Predict)
+        )
+        with dspy.context(callbacks=[*dspy.settings.callbacks, flex_calls]):
+            for t in teachers:
+                trace_data += bootstrap_trace_data(
+                    program=t, dataset=trainset, metric=self.metric, num_threads=num_threads
+                )
+        owners |= {key: owners[id(flex)] for key, flex in flex_calls.owners.items()}
 
         logger.info("Preparing the train data...")
         key_to_data = {}
@@ -150,7 +195,8 @@ class BootstrapFinetune(FinetuneTeleprompter):
             # TODO: What should the correct behavior be here? Should
             # BootstrapFinetune modify the prompt demos according to the
             # train data?
-            pred.demos = [] if self.exclude_demos else pred.demos
+            if isinstance(pred, Predict):
+                pred.demos = [] if self.exclude_demos else pred.demos
 
         logger.info("BootstrapFinetune has finished compiling the student program")
         student._mark_compiled()
