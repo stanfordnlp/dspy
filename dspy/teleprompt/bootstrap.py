@@ -203,7 +203,7 @@ class BootstrapFewShot(Teleprompter):
                 saved = [(p, p.lm, p.demos) for p in teacher.predictors()]
                 try:
                     for predictor, lm, demos in saved:
-                        predictor.lm = fresh(lm)
+                        predictor.lm = fresh(self.teacher_settings.get("lm", lm))
                         predictor.demos = [x for x in demos if x != example]
                     with dspy.context(lm=fresh(dspy.settings.lm)):
                         prediction = teacher(**example.inputs())

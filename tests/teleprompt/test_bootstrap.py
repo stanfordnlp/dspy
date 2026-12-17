@@ -45,6 +45,16 @@ def test_later_rounds_use_fresh_rollouts_of_assigned_lms():
     assert optimizer.teacher.get_lm() is attempts[0][0]
 
 
+def test_teacher_settings_override_the_assigned_lm_only_during_bootstrapping():
+    student = Predict("input -> output")
+    student.lm = DummyLM([{"output": "wrong"}])
+    teacher_lm = DummyLM([{"output": "blue"}])
+    optimizer = BootstrapFewShot(metric=simple_metric, teacher_settings={"lm": teacher_lm})
+    compiled = optimizer.compile(student, trainset=trainset)
+    assert compiled.demos[0].augmented
+    assert optimizer.teacher(input="test").output == "wrong"
+
+
 def test_bootstrap_initialization():
     # Initialize BootstrapFewShot with a dummy metric and minimal setup
     bootstrap = BootstrapFewShot(metric=simple_metric, max_bootstrapped_demos=1, max_labeled_demos=1)
