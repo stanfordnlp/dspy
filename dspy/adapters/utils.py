@@ -202,13 +202,21 @@ def find_enum_member(enum, identifier):
     # the (rare) case where an enum member value is the same as another enum member's name in
     # an explicitly-valued enum
     for member in enum:
-        if member.value == identifier:
+        if isinstance(member.value, bool) == isinstance(identifier, bool) and member.value == identifier:
             return member
 
     # If the identifier is not a valid enum member value, check if it's a valid enum member name,
     # since the identifier will be a member name for auto-valued enums
     if identifier in enum.__members__:
         return enum[identifier]
+
+    # Text adapters (e.g., ChatAdapter) pass parsed field values as strings while prompt instructions
+    # format member values with str(member.value); match stringified numeric/bool values safely.
+    if isinstance(identifier, str):
+        stripped = identifier.strip()
+        for member in enum:
+            if isinstance(member.value, (int, float)) and str(member.value) == stripped:
+                return member
 
     raise ValueError(f"{identifier} is not a valid name or value for the enum {enum.__name__}")
 
