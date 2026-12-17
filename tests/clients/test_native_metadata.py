@@ -1,6 +1,7 @@
 """Metadata loading, native capability decisions, and provider token accounting."""
 
 import json
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -127,6 +128,52 @@ def test_missing_flags_inherit_but_false_and_prices_do_not(monkeypatch):
     assert metadata.model_info("openai-chat", "test")["supports_reasoning"] is False
 
 
+@pytest.mark.parametrize("prefix,target", [("", "gpt-7-test"), ("openai/", "gpt-7-test"),
+                                          ("openai/", "openai/gpt-7-test")])
+def test_pointer_aliases_supply_capabilities_and_prices(monkeypatch, prefix, target):
+    catalog = {
+        prefix + "test-latest": {"alias_of": target},
+        target: {"litellm_provider": "openai", "supports_function_calling": True,
+                 "supports_response_schema": False, "input_cost_per_token": 2e-6,
+                 "output_cost_per_token": 7e-6},
+        "fallback_generalizations": {"rules": [{
+            "pattern": "^gpt-7-test$", "model_info": {"supports_reasoning": True,
+                                                       "supports_response_schema": True},
+        }]},
+    }
+    monkeypatch.setattr(metadata, "_data", catalog)
+    lm = dspy.LM("openai:test-latest", engine="lm15")
+    assert lm.supports_function_calling
+    assert not lm.supports_response_schema
+    assert lm.supports_reasoning  # Rules match the target, not the alias spelling.
+    assert metadata.model_info("openai-chat", "gpt-7-test")["supports_reasoning"]
+    cost, _ = estimate_cost(answer("test-latest", input_tokens=3, output_tokens=5),
+                            provider="openai-chat", requested_model="test-latest")
+    assert cost == pytest.approx(41e-6)
+    assert metadata.model_info("gateway", "test-latest", namespaces=("openai",))["supports_function_calling"]
+    assert metadata.model_info("gateway", "test-latest", namespaces=()) == {}
+    assert metadata.model_info("azure", "test-latest") == {}
+    info = metadata.model_info("openai-chat", "test-latest")
+    info["supports_function_calling"] = False
+    assert metadata.model_info("openai-chat", "test-latest")["supports_function_calling"]
+    assert catalog[prefix + "test-latest"] == {"alias_of": target}
+
+
+@pytest.mark.parametrize("pointer", [
+    {"alias_of": "missing"}, {"alias_of": "openai/test-latest"},
+    {"alias_of": "another-alias"}, {"alias_of": []},
+    {"alias_of": "fallback_generalizations"},
+    {"alias_of": "target", "supports_function_calling": True},
+])
+def test_invalid_pointer_aliases_do_not_supply_metadata(monkeypatch, pointer):
+    monkeypatch.setattr(metadata, "_data", {
+        "openai/test-latest": pointer, "another-alias": {"alias_of": "target"},
+        "target": {"litellm_provider": "openai", "supports_function_calling": True},
+        "fallback_generalizations": {"rules": []},
+    })
+    assert metadata.model_info("openai-chat", "test-latest") == {}
+
+
 def test_remote_first_once_and_fallback(monkeypatch):
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
     with patch.object(metadata.urllib.request, "urlopen", side_effect=OSError("secret")) as fetch:
@@ -167,10 +214,14 @@ def test_anthropic_cache_is_part_of_canonical_input(token_rates):
     assert cost == pytest.approx(100 * 3e-6 + 40 * 3e-7 + 20 * 3.75e-6 + 30 * 1.5e-5)
 
 
-def test_gemini_reasoning_is_part_of_canonical_output(token_rates):
+@pytest.mark.parametrize("served_tier", [None, "unspecified"])
+def test_gemini_reasoning_is_part_of_canonical_output(token_rates, served_tier):
     response = answer("gemini-2.5-flash", input_tokens=100, output_tokens=40, reasoning_tokens=10)
-    cost, _ = estimate_cost(response, provider="gemini", requested_model=response.model)
+    if served_tier is not None:
+        response = replace(response, provider_data={"usageMetadata": {"serviceTier": served_tier}})
+    cost, details = estimate_cost(response, provider="gemini", requested_model=response.model)
     assert cost == pytest.approx(100 * 3e-7 + 40 * 2.5e-6)
+    assert details["kind"] == "estimate"
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
