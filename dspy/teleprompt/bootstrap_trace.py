@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 class FailedPrediction:
     completion_text: str
     format_reward: float | None = None
+    signature: type[dspy.Signature] | None = None
 
 
 class _ParseFailureRecorder(BaseCallback):
@@ -133,23 +134,11 @@ def bootstrap_trace_data(
                     raise ValueError(f"Failed to find the predictor for the failed signature: {failed_signature}")
 
                 trace = dspy.settings.trace.copy()
-                # Trace is Tuple[signature, inputs, prediction outputs]
+                reward = format_failure_score
                 if present:
-                    failed_pred = FailedPrediction(
-                        completion_text=completion_str,
-                        format_reward=format_failure_score
-                        + (failure_score - format_failure_score) * (len(present) / len(expected)),
-                    )
-                else:
-                    failed_pred = FailedPrediction(completion_text=completion_str, format_reward=format_failure_score)
-
-                trace.append(
-                    (
-                        found_pred,
-                        failed_inputs,
-                        failed_pred,
-                    )
-                )
+                    reward += (failure_score - format_failure_score) * (len(present) / len(expected))
+                failed_pred = FailedPrediction(completion_str, reward, failed_signature)
+                trace.append((found_pred, failed_inputs, failed_pred))
 
                 if log_format_failures:
                     logging.warning(

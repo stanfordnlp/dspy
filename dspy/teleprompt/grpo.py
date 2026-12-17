@@ -388,9 +388,6 @@ class GRPO(FinetuneTeleprompter):
                     data_dict["example_ind"] = example_ind_in_subsample
                     trace_data[example_ind_in_subsample][tind].append(data_dict)
 
-            # The trace_data for examples with FailedPrediction cases will have the signature at index 0, instead of the predictor
-            # We need to replace the signature with the predictor
-
             # At this point, trace_data: list[example_idx -> list[teacher_idx -> [num_samples_per_input * Dict(example, prediction, trace, example_ind, score)]]]
             # Shape of trace is: [dspy_module_invocation_idx -> Tuple[Predictor, PredictorInputs, Prediction]]
             self.validate_trace_data_and_log_issues(
@@ -470,8 +467,11 @@ class GRPO(FinetuneTeleprompter):
                             # dealing with the message formatting ourselves.
                             from dspy.adapters.base import prompt_to_openai_messages
 
+                            # Group by the original predictor, but render the prompt that actually failed.
+                            output = trace_instance[2]
+                            signature = output.signature if isinstance(output, FailedPrediction) else None
                             inp_messages = prompt_to_openai_messages(adapter.format(
-                                signature=trace_instance[0].signature,
+                                signature=signature or predictor.signature,
                                 inputs=trace_instance[1],
                                 demos=[] # TODO: Add support for demos
                             ))

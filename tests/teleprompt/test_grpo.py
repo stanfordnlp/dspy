@@ -78,7 +78,7 @@ def test_grpo_preserves_zero_format_reward_in_training_data(monkeypatch):
     monkeypatch.setattr(DummyLM, "reinforce", lambda self, train_kwargs: job, raising=False)
     adapter = dspy.JSONAdapter()
     lm = DummyLM([{"answer": "not a number"}], adapter=adapter)
-    student = dspy.Predict("question -> answer: int")
+    student = dspy.Predict("text -> result")
     student.set_lm(lm)
     grpo = GRPO(
         metric=lambda example, prediction, trace=None: 1.0,
@@ -89,10 +89,12 @@ def test_grpo_preserves_zero_format_reward_in_training_data(monkeypatch):
         num_threads=1,
     )
 
+    example = dspy.Example(question="What is 2+2?", signature=dspy.Signature("question -> answer: int"))
     with dspy.context(adapter=adapter):
-        grpo.compile(student, trainset=[dspy.Example(question="What is 2+2?").with_inputs("question")])
+        grpo.compile(student, trainset=[example.with_inputs("question", "signature")])
 
     assert [item["reward"] for batch in job.train_data for item in batch["group"]] == [0.0]
+    assert "What is 2+2?" in job.train_data[0]["group"][0]["messages"][-1]["content"]
 
 
 if __name__ == "__main__":
