@@ -25,7 +25,8 @@ class FinetuneTeleprompter(Teleprompter):
         for program in [student, *teachers]:
             editable = {id(p) for _, p in program._trainable_parameters()}
             for _, p in program.named_sub_modules(type_=Module):
-                if id(p) not in editable and id(getattr(p, "lm", None)) in lms:
+                # An unbound frozen predictor calls the configured LM, which may be the one being trained.
+                if id(p) not in editable and hasattr(p, "lm") and id(p.lm or dspy.settings.lm) in lms:
                     raise ValueError("Cannot train an LM shared with a frozen module.")
             for name, p in program.named_predictors():
                 if name in targets:

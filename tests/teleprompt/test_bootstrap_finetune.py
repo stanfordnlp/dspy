@@ -135,6 +135,17 @@ def test_calls_from_per_attempt_copies_train_their_original(multitask):
     assert rows == ({(lm, None): ["first", "second"]} if multitask else {(lm, 0): ["first"], (lm, 1): ["second"]})
 
 
+def test_unbound_frozen_predictor_cannot_use_the_trained_lm():
+    student = dspy.Module()
+    student.edit = Predict("input -> output")
+    student.fixed = Predict("input -> output")
+    student.fixed.freeze()
+    student.edit.lm = lm = DummyLM([])
+    optimizer = BootstrapFinetune(adapter=TraceIdentityAdapter())
+    with dspy.context(lm=lm), pytest.raises(ValueError, match="shared"):
+        optimizer.compile(student, trainset=trainset)
+
+
 def test_error_handling_missing_lm():
     """Test error handling when predictor doesn't have an LM assigned."""
 
