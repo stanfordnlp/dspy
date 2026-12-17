@@ -60,7 +60,8 @@ class _InspectedField:
     outer_nullable: bool
     wrapper_cls: type[Extracted[Any]] | None
     meta: ExtractionField | None
-    extra_metas: tuple[Any, ...] = ()
+    outer_extra_metas: tuple[Any, ...] = ()
+    inner_extra_metas: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -137,14 +138,16 @@ def _inspect_field(name: str, field_info: Any) -> _InspectedField:
     found = [m for m in all_metas if isinstance(m, ExtractionField)]
     if len(found) > 1:
         raise ValueError(f"Output field {name!r} has multiple ExtractionField annotations.")
-    extra_metas = tuple(m for m in all_metas if not isinstance(m, ExtractionField))
+    outer_extra = tuple(m for m in outer_metas if not isinstance(m, ExtractionField))
+    inner_extra = tuple(m for m in inner_metas if not isinstance(m, ExtractionField))
     return _InspectedField(
         base_type=current,
         nullable=outer_nullable or inner_nullable,
         outer_nullable=outer_nullable,
         wrapper_cls=wrapper_cls,
         meta=found[0] if found else None,
-        extra_metas=extra_metas,
+        outer_extra_metas=outer_extra,
+        inner_extra_metas=inner_extra,
     )
 
 
@@ -315,8 +318,17 @@ def _resolve_field(
         wire_spec["instructions"] = instructions
 
     core_type = types.GenericAlias(list, (_annotate(item_type, item_metas),)) if base is list and item_type else base
-    validation_type = _annotate(core_type, inspected.extra_metas)
-    validator = TypeAdapter(validation_type) if (inspected.extra_metas or item_metas) else None
+    all_extra = inspected.inner_extra_metas + inspected.outer_extra_metas
+    validation_type = _annotate(core_type, all_extra)
+    if inspected.wrapper_cls is None:
+        validator = TypeAdapter(validation_type) if (all_extra or item_metas) else None
+    else:
+        # wrapper_cls(value=...) already validates inner_extra_metas and list item constraints once;
+        # only validate constraints attached outside Extracted[...] here so validators never run twice.
+        plain_core = types.GenericAlias(list, (item_type,)) if base is list and item_type else base
+        validator = (
+            TypeAdapter(_annotate(plain_core, inspected.outer_extra_metas)) if inspected.outer_extra_metas else None
+        )
 
     return _FieldSpec(
         name=name,
@@ -797,9 +809,17 @@ class ExtractionAdapter:
                     continue
 
                 parsed = _parse_field_value(raw_value, spec)
-                if spec.validator is not None:
-                    parsed = spec.validator.validate_python(parsed)
-                outputs[name] = _build_extracted(spec, parsed, answer, span_window=span_window)
+                if spec.wrapper_cls is None:
+                    if spec.validator is not None:
+                        parsed = spec.validator.validate_python(parsed)
+                    outputs[name] = parsed
+                else:
+                    extracted = _build_extracted(spec, parsed, answer, span_window=span_window)
+                    if spec.validator is not None:
+                        validated = spec.validator.validate_python(extracted.value)
+                        if validated != extracted.value or type(validated) is not type(extracted.value):
+                            extracted = extracted.model_copy(update={"value": validated})
+                    outputs[name] = extracted
             except AdapterParseError:
                 raise
             except (ValueError, OverflowError, ValidationError) as exc:
