@@ -34,23 +34,24 @@ def _copy_value(value, memo):
         for name, item in vars(value).items():
             setattr(copied, name, _copy_value(item, memo))
         return copied
-    if type(value) is list:
-        copied = memo[id(value)] = []
-        copied.extend(_copy_value(item, memo) for item in value)
-        return copied
-    if type(value) is dict:
-        copied = memo[id(value)] = {}
-        copied.update((_copy_value(key, memo), _copy_value(item, memo)) for key, item in value.items())
-        return copied
-    if type(value) is tuple:
-        items = tuple(_copy_value(item, memo) for item in value)
+    if isinstance(value, tuple):
+        items = tuple.__new__(type(value), (_copy_value(item, memo) for item in value))
         return memo.setdefault(id(value), items)
-    logger.warning("Failed to deep copy %s; falling back to shallow copy or reference copy.", type(value).__name__)
+
+    # Keep subclass behavior (for example, a defaultdict's factory).
     try:
-        memo[id(value)] = copy.copy(value)
-        return memo[id(value)]
+        copied = memo[id(value)] = copy.copy(value)
     except Exception:
+        logger.warning("Cannot copy %s; keeping the original reference.", type(value).__name__)
         return value
+    if copied is not value and isinstance(value, (list, dict)):
+        copied.clear()
+        if isinstance(value, list):
+            copied.extend(_copy_value(item, memo) for item in value)
+        else:
+            for key, item in value.items():
+                copied[_copy_value(key, memo)] = _copy_value(item, memo)
+    return copied
 
 
 class BaseModule:
