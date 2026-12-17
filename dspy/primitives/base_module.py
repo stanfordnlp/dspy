@@ -19,14 +19,18 @@ logger = logging.getLogger(__name__)
 
 
 def _with_copied_modules(value, memo):
-    if isinstance(value, BaseModule):
+    if isinstance(value, BaseModule) or id(value) in memo:
         return memo.get(id(value), value)
     if type(value) is list:
-        return [_with_copied_modules(item, memo) for item in value]
+        copied = memo[id(value)] = []
+        copied.extend(_with_copied_modules(item, memo) for item in value)
+        return copied
+    if type(value) is dict:
+        copied = memo[id(value)] = {}
+        copied.update((key, _with_copied_modules(item, memo)) for key, item in value.items())
+        return copied
     if type(value) is tuple:
         return tuple(_with_copied_modules(item, memo) for item in value)
-    if type(value) is dict:
-        return {key: _with_copied_modules(item, memo) for key, item in value.items()}
     return value
 
 
