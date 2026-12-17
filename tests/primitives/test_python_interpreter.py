@@ -2020,7 +2020,8 @@ def test_a_sandbox_with_dspy_restores_a_snapshot_that_has_imported_it():
         assert snapshot is not None
         assert interpreter.execute(
             "import sys\n"
-            "imported = 'dspy' in sys.modules\n"
+            # dspy loads its exports lazily; the snapshot must still hold what sessions and programs use.
+            "imported = {'dspy', 'dspy.primitives.sandbox_guest', 'dspy.predict.predict'} <= sys.modules.keys()\n"
             "import pydantic, regex, sqlite3, ssl\n"  # compiled extension modules, loaded again for the restore
             "class Model(pydantic.BaseModel):\n"
             "    x: int\n"
