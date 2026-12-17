@@ -4,11 +4,11 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
-import orjson
 import requests
 
 from dspy.clients.provider import Provider, TrainingJob
 from dspy.clients.utils_finetune import TrainDataFormat, get_finetune_directory
+from dspy.utils.json_utils import dumps
 from dspy.utils.lazy_import import require
 
 if TYPE_CHECKING:
@@ -318,7 +318,7 @@ def _save_data_to_local_file(train_data: list[dict[str, Any]], data_format: Trai
             elif data_format == TrainDataFormat.COMPLETION:
                 _validate_completion_data(item)
 
-            f.write(orjson.dumps(item) + b"\n")
+            f.write(dumps(item).encode() + b"\n")
     return file_path
 
 
