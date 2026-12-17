@@ -113,15 +113,26 @@ def test_only_repeated_calls_to_editable_predictor_train(multitask):
 
 @pytest.mark.parametrize("multitask", [True, False])
 def test_calls_from_per_attempt_copies_train_their_original(multitask):
-    student = dspy.BestOfN(Predict("input -> output"), N=2, reward_fn=lambda args, pred: 1.0, threshold=1.0)
-    lm = DummyLM([{"output": "blue"}] * 2)
+    class Program(dspy.Module):
+        def __init__(self):
+            signature = dspy.Signature("input -> output")
+            self.first = Predict(signature)
+            self.second = Predict(signature)
+
+        def forward(self, input):
+            self.first(input="first")
+            return self.second(input="second")
+
+    student = dspy.BestOfN(Program(), N=2, reward_fn=lambda args, pred: 1.0, threshold=1.0)
+    lm = DummyLM([{"output": "blue"}] * 4)
     student.set_lm(lm)
     optimizer = BootstrapFinetune(adapter=TraceIdentityAdapter(), multitask=multitask, exclude_demos=True)
-    key = (lm, None if multitask else 0)
-    with patch.object(optimizer, "finetune_lms", return_value={key: lm}) as train:
+    keys = [(lm, None)] if multitask else [(lm, 0), (lm, 1)]
+    with patch.object(optimizer, "finetune_lms", return_value=dict.fromkeys(keys, lm)) as train:
         optimizer.compile(student, trainset=trainset)
-    rows = train.call_args.args[0][key]["train_data"]
-    assert [row["inputs"]["input"] for row in rows] == [trainset[0].input]
+    data = train.call_args.args[0]
+    rows = {key: sorted(row["inputs"]["input"] for row in data[key]["train_data"]) for key in keys}
+    assert rows == ({(lm, None): ["first", "second"]} if multitask else {(lm, 0): ["first"], (lm, 1): ["second"]})
 
 
 def test_error_handling_missing_lm():
@@ -151,7 +162,7 @@ def test_prepare_finetune_data_filters_to_requested_predictor():
     data, _ = bootstrap._prepare_finetune_data(
         trace_data=traces,
         lm=DummyLM([]),
-        include=lambda predictor: predictor is traces[0]["trace"][1][0],
+        owner_ids={id(traces[0]["trace"][1][0])},
     )
 
     assert data == [{"inputs": {"input": "predictor-1"}, "outputs": {"output": "one"}}]

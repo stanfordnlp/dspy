@@ -292,7 +292,7 @@ class GRPO(FinetuneTeleprompter):
         if (isinstance(teacher, list) and len(teacher) == 0) or teacher is None:
             teacher = student
         teachers = teacher if isinstance(teacher, list) else [teacher]
-        owner_of = self._training_owners(student, teachers)
+        owners = self._training_owners(student, teachers)
         for t in teachers:
             assert_structural_equivalency(student, t)
             all_predictors_have_lms(t)
@@ -415,7 +415,7 @@ class GRPO(FinetuneTeleprompter):
                             assert sample["example_ind"] == example_ind, f"Example index {sample['example_ind']} does not match the expected index {example_ind}"
 
                             trace_instances_for_current_pred = [
-                                (*t, sample["score"]) for t in sample["trace"] if owner_of(t[0]) is targets[pred_id]
+                                (*t, sample["score"]) for t in sample["trace"] if owners.get(id(t[0])) is targets[pred_id]
                             ]
 
                             predictor_example_invocations.append(trace_instances_for_current_pred)
@@ -608,9 +608,12 @@ class GRPO(FinetuneTeleprompter):
 
 
 def disable_lm_cache(program: Module, lm_cache_dict: dict):
-    """Disable the LM cache for all predictors in the program."""
-    for pred in program.trainable_predictors():
+    """Disable the LM cache for all predictors in the program, including frozen ones that still sample."""
+    trainable = {id(pred) for pred in program.trainable_predictors()}
+    for pred in program.predictors():
         if not pred.lm:
+            if id(pred) not in trainable:
+                continue
             raise ValueError(f"Cannot disable cache: predictor {pred} does not have an LM set.")
         if pred.lm not in lm_cache_dict:  # Check to avoid overwriting the cache
             lm_cache_dict[pred.lm] = pred.lm.cache
@@ -619,7 +622,9 @@ def disable_lm_cache(program: Module, lm_cache_dict: dict):
 
 def recover_lm_cache(program: Module, lm_cache_dict: dict):
     """Recover the LM caches for all predictors in the program to their original state."""
-    for pred in program.trainable_predictors():
+    for pred in program.predictors():
+        if not pred.lm:
+            continue
         if pred.lm in lm_cache_dict:
             pred.lm.cache = lm_cache_dict[pred.lm]
         else:

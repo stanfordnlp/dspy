@@ -19,7 +19,6 @@ logger = logging.getLogger(__name__)
 class FinetuneTeleprompter(Teleprompter):
     @staticmethod
     def _training_owners(student, teachers):
-        """Return a function from a traced predictor to the student predictor it trains, or None."""
         targets = dict(student.named_trainable_predictors())
         lms = {id(p.lm) for p in targets.values() if p.lm is not None}
         owners = {}
@@ -31,21 +30,7 @@ class FinetuneTeleprompter(Teleprompter):
             for name, p in program.named_predictors():
                 if name in targets:
                     owners[id(p)] = targets[name]
-        by_signature = {}
-        for program in [student, *teachers]:
-            for _, p in program.named_sub_modules(type_=Predict):
-                owner = owners.get(id(p))
-                by_signature.setdefault(id(p.signature), {})[id(owner)] = owner
-
-        def owner_of(predictor):
-            if id(predictor) in owners:
-                return owners[id(predictor)]
-            # BestOfN and Refine trace per-attempt copies, which keep their original's signature.
-            # Use it only when every predictor with that signature has the same owner.
-            candidates = by_signature.get(id(predictor.signature), {})
-            return next(iter(candidates.values())) if len(candidates) == 1 else None
-
-        return owner_of
+        return owners
 
     def __init__(
         self,
@@ -102,7 +87,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
-        owner_of = self._training_owners(student, teachers)
+        owners = self._training_owners(student, teachers)
         targets = student.trainable_predictors()
         num_threads = self.num_threads or dspy.settings.num_threads
         for t in teachers:
@@ -124,9 +109,9 @@ class BootstrapFinetune(FinetuneTeleprompter):
                 train_data, data_format = self._prepare_finetune_data(
                     trace_data=trace_data,
                     lm=pred.lm,
-                    include=lambda predictor, pred=pred: (owner := owner_of(predictor)) is not None
-                    and owner.lm is pred.lm
-                    and (self.multitask or owner is pred),
+                    owner_ids={
+                        key for key, target in owners.items() if target.lm is pred.lm and (self.multitask or target is pred)
+                    },
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -202,9 +187,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(
-        self, trace_data: list[dict[str, Any]], lm: LM, include: Callable[[Predict], bool] | None = None
-    ):
+    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, owner_ids: set[int] | None = None):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
@@ -216,7 +199,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         data_format = infer_data_format(adapter)
         for item in trace_data:
             for trace_pred_ind, (predictor, _, _) in enumerate(item["trace"]):
-                if include is None or include(predictor):
+                if owner_ids is None or id(predictor) in owner_ids:
                     call_data = build_call_data_from_trace(
                         trace=item["trace"],
                         pred_ind=trace_pred_ind,

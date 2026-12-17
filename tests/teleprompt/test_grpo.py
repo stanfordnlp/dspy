@@ -1,5 +1,5 @@
 import dspy
-from dspy.teleprompt.grpo import GRPO
+from dspy.teleprompt.grpo import GRPO, disable_lm_cache, recover_lm_cache
 from dspy.utils.dummies import DummyLM
 
 
@@ -100,3 +100,18 @@ if __name__ == "__main__":
     test_grpo_dataset_shuffler_with_num_ex_per_step_less_dataset()
     test_grpo_dataset_shuffler_with_num_ex_per_step_greater_dataset()
     print("All tests passed!")
+
+
+def test_lm_cache_is_disabled_for_frozen_predictors_that_still_sample():
+    program = dspy.Module()
+    program.edit = dspy.Predict("q -> a")
+    program.fixed = dspy.Predict("q -> a")
+    program.unbound = dspy.Predict("q -> a")
+    program.edit.lm, program.fixed.lm = dspy.LM("openai/edit", cache=True), dspy.LM("openai/fixed", cache=True)
+    program.fixed.freeze()
+    program.unbound.freeze()
+    saved = {}
+    disable_lm_cache(program, saved)
+    assert (program.edit.lm.cache, program.fixed.lm.cache) == (False, False)
+    recover_lm_cache(program, saved)
+    assert (program.edit.lm.cache, program.fixed.lm.cache) == (True, True)

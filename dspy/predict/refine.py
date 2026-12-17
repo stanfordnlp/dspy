@@ -8,6 +8,7 @@ from dspy.predict.predict import Prediction
 from dspy.signatures import InputField, OutputField, Signature
 from dspy.utils.json_utils import dumps
 
+from .best_of_n import with_original_predictors
 from .predict import Module
 
 
@@ -98,7 +99,7 @@ class Refine(Module):
         lm = self.module.get_lm() or dspy.settings.lm
         start = lm.kwargs.get("rollout_id", 0)
         rollout_ids = [start + i for i in range(self.N)]
-        best_pred, best_trace, best_reward = None, None, -float("inf")
+        best_pred, best_trace, best_reward, best_mod = None, None, -float("inf"), None
         advice = None
         adapter = _get_adapter()
 
@@ -136,7 +137,7 @@ class Refine(Module):
                     reward = self.reward_fn(kwargs, outputs)
 
                 if reward > best_reward:
-                    best_reward, best_pred, best_trace = reward, outputs, trace
+                    best_reward, best_pred, best_trace, best_mod = reward, outputs, trace, mod
 
                 if self.threshold is not None and reward >= self.threshold:
                     break
@@ -172,7 +173,7 @@ class Refine(Module):
                     raise e
                 self.fail_count -= 1
         if best_trace:
-            dspy.settings.trace.extend(best_trace)
+            dspy.settings.trace.extend(with_original_predictors(best_trace, best_mod, self.module))
         return best_pred
 
 
