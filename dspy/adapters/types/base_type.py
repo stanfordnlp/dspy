@@ -4,10 +4,11 @@ from typing import TYPE_CHECKING, Any, Optional, get_args, get_origin
 
 import pydantic
 
+# Load the package before any vendored submodule on concurrent first use.
+from dspy.lm15 import Response, TextPart  # isort: skip
 from dspy._vendor.lm15.serde import part_from_dict, part_to_dict
 from dspy._vendor.lm15.types import Part, _is_part
 from dspy.clients.base_lm import BaseLM
-from dspy.lm15 import Response, TextPart
 
 if TYPE_CHECKING:
     from dspy.signatures.signature import Signature
