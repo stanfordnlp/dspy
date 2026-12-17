@@ -17,29 +17,37 @@ from dspy.utils.callback import BaseCallback
 logger = logging.getLogger(__name__)
 
 
+# Tags each teacher Flex during training. Copies made by BestOfN or Refine keep the tag.
+_FLEX_TAG = "_finetune_flex_tag"
+
+
 class _FlexCalls(BaseCallback):
-    """Maps trace entries added while a Flex runs to that Flex.
+    """Maps trace entries added while a tagged Flex runs to that Flex's tag.
 
     A Flex's code runs in a sandbox, and each call it makes reaches the host trace as a new Predict.
     """
 
-    def __init__(self, flexes):
-        self.flexes = {id(flex) for flex in flexes}
+    def __init__(self):
         self.started = {}
-        self.owners = {}
+        self.tags = {}
 
     def on_module_start(self, call_id, instance, inputs):
         trace = dspy.settings.trace
-        if id(instance) in self.flexes and trace is not None:
-            self.started[call_id] = (instance, trace, {id(entry) for entry in trace})
+        tag = getattr(instance, _FLEX_TAG, None)
+        if tag is not None and trace is not None:
+            self.started[call_id] = (tag, trace, {id(entry) for entry in trace})
 
     def on_module_end(self, call_id, outputs, exception=None):
         if call_id not in self.started:
             return
-        flex, trace, before = self.started.pop(call_id)
+        tag, trace, before = self.started.pop(call_id)
         for entry in trace:
-            if id(entry) not in before and entry[0] is not None:
-                self.owners.setdefault(id(entry[0]), flex)
+            if id(entry) not in before:
+                self.record(entry, tag)
+
+    def record(self, entry, tag):
+        if entry[0] is not None:
+            self.tags.setdefault(id(entry[0]), tag)
 
 
 class FinetuneTeleprompter(Teleprompter):
@@ -129,15 +137,27 @@ class BootstrapFinetune(FinetuneTeleprompter):
         if not targets:
             raise ValueError("No trainable Predict, or Flex with an assigned LM, to fine-tune.")
         # Owned parameters other than predictors are the teachers' Flex modules.
-        flex_calls = _FlexCalls(
-            p for t in teachers for _, p in t.named_parameters() if id(p) in owners and not isinstance(p, Predict)
-        )
-        with dspy.context(callbacks=[*dspy.settings.callbacks, flex_calls]):
-            for t in teachers:
-                trace_data += bootstrap_trace_data(
-                    program=t, dataset=trainset, metric=self.metric, num_threads=num_threads
-                )
-        owners |= {key: owners[id(flex)] for key, flex in flex_calls.owners.items()}
+        flexes = list({id(p): p for t in teachers for _, p in t.named_parameters() if id(p) in owners}.values())
+        flexes = [p for p in flexes if not isinstance(p, Predict)]
+        flex_calls = _FlexCalls()
+        try:
+            for tag, flex in enumerate(flexes):
+                setattr(flex, _FLEX_TAG, tag)
+            with dspy.context(callbacks=[*dspy.settings.callbacks, flex_calls]):
+                for t in teachers:
+                    data = bootstrap_trace_data(
+                        program=t, dataset=trainset, metric=self.metric, num_threads=num_threads
+                    )
+                    # A teacher that is itself a Flex starts before its per-example trace exists.
+                    if getattr(t, _FLEX_TAG, None) is not None:
+                        for item in data:
+                            for entry in item["trace"]:
+                                flex_calls.record(entry, getattr(t, _FLEX_TAG))
+                    trace_data += data
+        finally:
+            for flex in flexes:
+                delattr(flex, _FLEX_TAG)
+        owners |= {key: owners[id(flexes[tag])] for key, tag in flex_calls.tags.items()}
 
         logger.info("Preparing the train data...")
         key_to_data = {}

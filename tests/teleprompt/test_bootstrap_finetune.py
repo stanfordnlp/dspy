@@ -135,38 +135,56 @@ def test_calls_from_per_attempt_copies_train_their_original(multitask):
     assert rows == ({(lm, None): ["first", "second"]} if multitask else {(lm, 0): ["first"], (lm, 1): ["second"]})
 
 
+FLEX_SOURCE = (
+    "class InsideModule(dspy.Module):\n"
+    "    def __init__(self):\n"
+    "        self.p = dspy.Predict('input -> output')\n"
+    "    def forward(self, input):\n"
+    "        return dspy.Prediction(output=self.p(input=input).output)\n"
+)
+
+
 @pytest.mark.deno
 @pytest.mark.parametrize("multitask", [True, False])
-def test_calls_inside_an_editable_flex_train_its_lm(multitask):
+@pytest.mark.parametrize("wrap", ["program", "best_of_n"])
+def test_calls_inside_an_editable_flex_train_its_lm(multitask, wrap):
     class Program(dspy.Module):
         def __init__(self):
             self.solve = dspy.Flex("input -> output")
+            self.solve._bind_code(FLEX_SOURCE)
             self.check = Predict("input -> output")
 
         def forward(self, input):
             return self.check(input=self.solve(input="inside").output)
 
     student = Program()
-    student.solve._bind_code(
-        "class InsideModule(dspy.Module):\n"
-        "    def __init__(self):\n"
-        "        self.p = dspy.Predict('input -> output')\n"
-        "    def forward(self, input):\n"
-        "        return dspy.Prediction(output=self.p(input=input).output)\n"
-    )
+    if wrap == "best_of_n":
+        student = dspy.BestOfN(student, N=2, reward_fn=lambda args, pred: 1.0, threshold=1.0)
     lm = DummyLM([{"output": "blue"}] * 4)
     student.set_lm(lm)
-    student.solve.lm = lm
     optimizer = BootstrapFinetune(adapter=TraceIdentityAdapter(), multitask=multitask, exclude_demos=True)
     keys = [(lm, None)] if multitask else [(lm, 0), (lm, 1)]
     trained = DummyLM([])
     with patch.object(optimizer, "finetune_lms", return_value=dict.fromkeys(keys, trained)) as train:
-        result = optimizer.compile(student, trainset=trainset)
+        optimizer.compile(student, trainset=trainset)
     data = train.call_args.args[0]
     rows = {key: sorted(row["inputs"]["input"] for row in data[key]["train_data"]) for key in keys}
     expected = {(lm, None): ["blue", "inside"]} if multitask else {(lm, 0): ["blue"], (lm, 1): ["inside"]}
     assert rows == expected
-    assert result.solve.lm is trained and result.check.lm is trained
+    assert {id(p.lm) for _, p in student.named_parameters()} == {id(trained)}
+    assert not any(hasattr(p, "_finetune_flex_tag") for _, p in student.named_parameters())
+
+
+@pytest.mark.deno
+def test_calls_inside_a_standalone_flex_train_its_lm():
+    student = dspy.Flex("input -> output")
+    student._bind_code(FLEX_SOURCE)
+    student.lm = lm = DummyLM([{"output": "blue"}])
+    optimizer = BootstrapFinetune(adapter=TraceIdentityAdapter(), exclude_demos=True)
+    with patch.object(optimizer, "finetune_lms", return_value={(lm, None): DummyLM([])}) as train:
+        optimizer.compile(student, trainset=trainset)
+    rows = train.call_args.args[0][(lm, None)]["train_data"]
+    assert [row["inputs"]["input"] for row in rows] == [trainset[0].input]
 
 
 def test_unbound_frozen_predictor_cannot_use_the_trained_lm():
