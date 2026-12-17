@@ -2022,6 +2022,7 @@ def test_a_sandbox_with_dspy_restores_a_snapshot_that_has_imported_it():
             "import sys\n"
             # dspy loads its exports lazily; the snapshot must still hold what sessions and programs use.
             "imported = {'dspy', 'dspy.primitives.sandbox_guest', 'dspy.predict.predict'} <= sys.modules.keys()\n"
+            "imported = imported and not {'dspy', 'name'} & globals().keys()\n"  # cached, but not bound here
             "import pydantic, regex, sqlite3, ssl\n"  # compiled extension modules, loaded again for the restore
             "class Model(pydantic.BaseModel):\n"
             "    x: int\n"
