@@ -637,10 +637,16 @@ def make_signature(
         sig = Signature(signature, "", custom_types=custom_types)  # Simple way to parse input/output fields
         instructions = _default_instructions(sig)
 
+    # Pydantic's create_model drops an empty __doc__, which causes
+    # __init_subclass__ to replace it with default instructions.
+    # A single space is preserved by Pydantic and cleaned to "" by
+    # inspect.cleandoc in the instructions getter.
+    doc = " " if instructions == "" else instructions
+
     return create_model(
         signature_name,
         __base__=Signature,
-        __doc__=instructions,
+        __doc__=doc,
         **fixed_fields,
     )
 
