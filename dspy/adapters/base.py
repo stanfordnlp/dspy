@@ -1,7 +1,9 @@
 import json
 import logging
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Any, get_origin
 
 from dspy._vendor.lm15.providers.common import MEDIA_KINDS
@@ -20,12 +22,43 @@ from dspy.clients.requests import build_request
 from dspy.dsp.utils.settings import settings
 from dspy.lm15 import Message, Request, Response, TextPart
 from dspy.signatures.signature import Signature
-from dspy.utils.callback import BaseCallback, with_callbacks
+from dspy.utils.callback import BaseCallback, _get_active_callbacks, with_callbacks
 from dspy.utils.exceptions import AdapterParseError
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_NATIVE_RESPONSE_TYPES = [Citations, Reasoning]
+
+
+def _template_key(adapter, signature):
+    """Snapshot the metadata optimizers can edit in place. Custom renderers may depend on other state."""
+    from dspy.adapters import ChatAdapter, JSONAdapter, XMLAdapter
+
+    if type(adapter) not in (ChatAdapter, JSONAdapter, XMLAdapter) or any(map(callable, vars(adapter).values())):
+        return None
+    fields = []
+    for name, field in signature.model_fields.items():
+        if field.annotation not in (str, int, float, bool, Reasoning) or field.metadata or not field.is_required():
+            return None
+        if any(type(value) not in (str, bool) for value in field.json_schema_extra.values()):
+            return None
+        fields.append((name, field.annotation, tuple(field.json_schema_extra.items())))
+    return signature.__doc__, tuple(fields)
+
+
+@lru_cache(maxsize=128)
+def _prompt_instructions(adapter_type, signature, key):
+    adapter = adapter_type()
+    return adapter.format_system_message(signature), adapter.user_message_output_requirements(signature)
+
+
+def _plan_signature(signature, name, fallback_name, key):
+    fields = deepcopy(signature.fields)
+    fields[name].json_schema_extra["__dspy_reasoning_field"] = name
+    return Signature({fallback_name if k == name else k: field for k, field in fields.items()}, signature.instructions)
+
+
+_cached_plan_signature = lru_cache(maxsize=128)(_plan_signature)
 
 
 @dataclass(frozen=True)
@@ -167,11 +200,12 @@ class Adapter:
         for name in signature.output_fields:
             fallback_name = Reasoning._fallback_field_name(original_signature, name)
             if fallback_name != name:
-                signature = signature.with_updated_fields(name, __dspy_reasoning_field=name)
-                signature = Signature(
-                    {fallback_name if key == name else key: field for key, field in signature.fields.items()},
-                    signature.instructions,
-                )
+                # Callbacks and stream listeners can retain or edit the derived signature.
+                key = _template_key(self, signature)
+                if key is not None and settings.send_stream is None and not _get_active_callbacks(self):
+                    signature = _cached_plan_signature(signature, name, fallback_name, key)
+                else:
+                    signature = _plan_signature(signature, name, fallback_name, key)
 
         return signature
 
@@ -382,10 +416,16 @@ class Adapter:
             )
 
         messages = []
-        system_message = self.format_system_message(signature)
+        key = _template_key(self, signature)
+        if key is None:
+            system_message = self.format_system_message(signature)
+            request_args = {"main_request": True}
+        else:
+            system_message, reminder = _prompt_instructions(type(self), signature, key)
+            request_args = {"suffix": reminder}
         messages.extend(self.format_demos(signature, demos))
         content = self.format_user_message_content(
-            signature_without_history if history_field_name else signature, inputs_copy, main_request=True
+            signature_without_history if history_field_name else signature, inputs_copy, **request_args
         )
         if history_field_name:
             messages.extend(conversation_history)
