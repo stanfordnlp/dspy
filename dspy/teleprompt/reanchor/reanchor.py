@@ -45,6 +45,8 @@ class ReAnchor(Teleprompter):
         self.require_cache = require_cache
         self.report: dict[str, Any] = {}
 
+    _supports_freezing = True
+
     def compile(self, student, *, trainset, valset=None):
         """Return a calibrated copy; leave the student unchanged.
 
@@ -59,7 +61,9 @@ class ReAnchor(Teleprompter):
         found = predictors(program)
         if not found:
             raise ValueError("The student must contain at least one Predict with a decision output.")
-        uncached = [name for name, predict in found if not caches(predict)] if self.require_cache else []
+        # Frozen decision predictors still run for every candidate, so they must cache too.
+        checked = predictors(program, include_frozen=True) if self.require_cache else []
+        uncached = [name for name, predict in checked if not caches(predict)]
         if self.require_cache and uncached:
             raise ValueError(
                 f"Predictors {uncached} do not cache responses, so every candidate setting would send new requests. "
