@@ -7,11 +7,12 @@ import datetime
 import json
 import logging
 import math
+import operator
 import types
 from dataclasses import dataclass
-from typing import Annotated, Any, Union, get_args, get_origin
+from typing import Annotated, Any, Union, cast, get_args, get_origin
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from dspy.adapters.types.base_type import Type, parts_from_text
 from dspy.adapters.types.extraction import Extracted, ExtractionField, is_unit_probability
@@ -59,6 +60,7 @@ class _InspectedField:
     outer_nullable: bool
     wrapper_cls: type[Extracted[Any]] | None
     meta: ExtractionField | None
+    extra_metas: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,12 @@ class _FieldSpec:
     wire_spec: dict[str, Any]
     null_threshold: float | None
     duration_unit: str | None = None
+    validation_type: Any = None
+    validator: TypeAdapter[Any] | None = None
+
+
+def _annotate(tp: Any, metas: tuple[Any, ...]) -> Any:
+    return operator.getitem(Annotated, (tp, *metas)) if metas else tp
 
 
 def _is_extracted_type(tp: Any) -> bool:
@@ -125,15 +133,18 @@ def _inspect_field(name: str, field_info: Any) -> _InspectedField:
         inner_ann, inner_initial = _field_annotation_and_meta(value_field)
         current, inner_nullable, inner_metas = _unwrap_layer(inner_ann, inner_initial)
 
-    found = [m for m in outer_metas + inner_metas if isinstance(m, ExtractionField)]
+    all_metas = outer_metas + inner_metas
+    found = [m for m in all_metas if isinstance(m, ExtractionField)]
     if len(found) > 1:
         raise ValueError(f"Output field {name!r} has multiple ExtractionField annotations.")
+    extra_metas = tuple(m for m in all_metas if not isinstance(m, ExtractionField))
     return _InspectedField(
         base_type=current,
         nullable=outer_nullable or inner_nullable,
         outer_nullable=outer_nullable,
         wrapper_cls=wrapper_cls,
         meta=found[0] if found else None,
+        extra_metas=extra_metas,
     )
 
 
@@ -250,6 +261,7 @@ def _resolve_field(
             "use a Decisions model (Noul/Choice/Score) or a generative LM."
         )
 
+    item_metas: tuple[Any, ...] = ()
     if base in _SIMPLE_SCALARS:
         wire_spec["type"] = _SIMPLE_SCALARS[base]
         _forbid_opts(name, base.__name__, meta, allow_unit=False)
@@ -273,7 +285,8 @@ def _resolve_field(
                 f"Output field {name!r} bare list requires an item type "
                 "(list[str], list[int], list[float], list[date])."
             )
-        item_type, item_nullable, _ = _unwrap_layer(args[0])
+        item_type, item_nullable, raw_item_metas = _unwrap_layer(args[0])
+        item_metas = tuple(m for m in raw_item_metas if not isinstance(m, ExtractionField))
         if item_nullable:
             raise ValueError(f"Output field {name!r} does not support nullable list items.")
         if item_type is bool:
@@ -301,6 +314,10 @@ def _resolve_field(
     if instructions:
         wire_spec["instructions"] = instructions
 
+    core_type = types.GenericAlias(list, (_annotate(item_type, item_metas),)) if base is list and item_type else base
+    validation_type = _annotate(core_type, inspected.extra_metas)
+    validator = TypeAdapter(validation_type) if (inspected.extra_metas or item_metas) else None
+
     return _FieldSpec(
         name=name,
         base_type=base,
@@ -312,6 +329,8 @@ def _resolve_field(
         wire_spec=wire_spec,
         null_threshold=null_threshold,
         duration_unit=duration_unit,
+        validation_type=validation_type,
+        validator=validator,
     )
 
 
@@ -339,8 +358,12 @@ def _build_user_message(
     demos: list[dict[str, Any]],
     inputs: dict[str, Any],
     fields: dict[str, _FieldSpec],
-) -> Message:
-    """Encode signature inputs (plus optional instructions/demos) into one user Message."""
+) -> tuple[Message, tuple[int, int] | None]:
+    """Encode signature inputs (plus optional instructions/demos) into one user Message.
+
+    Also returns the ``(start, end)`` slice of a single string input inside the assembled
+    text message so provider character spans can be remapped to the caller's original string.
+    """
     from dspy.adapters.utils import serialize_for_json
 
     input_keys = list(signature.input_fields.keys())
@@ -357,7 +380,7 @@ def _build_user_message(
     if len(input_keys) == 1 and input_keys[0] in inputs and not custom_instructions and not demos:
         only_val = inputs[input_keys[0]]
         if isinstance(only_val, str):
-            return Message.user(only_val)
+            return Message.user(only_val), (0, len(only_val))
         if isinstance(only_val, Type) and not isinstance(only_val, Extracted):
             formatted = only_val.format()
             if (
@@ -365,9 +388,9 @@ def _build_user_message(
                 and formatted
                 and all(isinstance(p, (TextPart, ImagePart, DocumentPart)) for p in formatted)
             ):
-                return Message.user(tuple(formatted))
+                return Message.user(tuple(formatted)), None
             if isinstance(formatted, str):
-                return Message.user(formatted)
+                return Message.user(formatted), None
 
     sections: list[str] = []
     if custom_instructions:
@@ -386,13 +409,25 @@ def _build_user_message(
                 f"-> Output: {json.dumps(out_obj, ensure_ascii=False)}"
             )
         sections.append("\n".join(demo_lines))
+
+    span_window: tuple[int, int] | None = None
+    if len(input_keys) == 1 and input_keys[0] in inputs and isinstance(inputs[input_keys[0]], str):
+        only_key = input_keys[0]
+        only_text = inputs[only_key]
+        prefix = ("\n\n".join(sections) + "\n\n" if sections else "") + f"{only_key}: "
+        raw_text = prefix + only_text
+        parts = tuple(parts_from_text(raw_text))
+        if all(isinstance(p, TextPart) for p in parts):
+            span_window = (len(prefix), len(prefix) + len(only_text))
+        return Message(role="user", parts=parts), span_window
+
     for key in input_keys:
         if key in inputs:
             sections.append(f"{key}: {_format_value(inputs[key])}")
 
     raw_text = "\n\n".join(sections)
     parts = tuple(parts_from_text(raw_text))
-    return Message(role="user", parts=parts)
+    return Message(role="user", parts=parts), None
 
 
 def _normalize_reference_date(ref_date: Any) -> str:
@@ -510,7 +545,25 @@ def _to_span(raw: Any) -> tuple[int, int] | None:
     raise ValueError(f"Invalid extraction span: {raw!r}.")
 
 
-def _build_extracted(spec: _FieldSpec, value: Any, answer: dict[str, Any]) -> Any:
+def _remap_span(
+    span: tuple[int, int] | None,
+    span_window: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if span is None or span_window is None:
+        return span
+    start, end = span
+    win_start, win_end = span_window
+    if win_start <= start and end <= win_end:
+        return (start - win_start, end - win_start)
+    return None
+
+
+def _build_extracted(
+    spec: _FieldSpec,
+    value: Any,
+    answer: dict[str, Any],
+    span_window: tuple[int, int] | None = None,
+) -> Any:
     if spec.wrapper_cls is None:
         return value
     raw_spans = answer.get("spans")
@@ -518,19 +571,21 @@ def _build_extracted(spec: _FieldSpec, value: Any, answer: dict[str, Any]) -> An
     if raw_spans is not None:
         if not isinstance(raw_spans, list):
             raise ValueError(f"Invalid spans list: {raw_spans!r}.")
-        spans = [_to_span(s) for s in raw_spans]
+        spans = [_remap_span(_to_span(s), span_window) for s in raw_spans]
 
     raw_guess = answer.get("guess")
     parsed_guess = None
     if raw_guess is not None:
         try:
             parsed_guess = _parse_field_value(raw_guess, spec)
-        except (ValueError, OverflowError):
+            if spec.validator is not None:
+                parsed_guess = spec.validator.validate_python(parsed_guess)
+        except (ValueError, OverflowError, ValidationError):
             parsed_guess = raw_guess
 
     return spec.wrapper_cls(
         value=value,
-        span=_to_span(answer.get("span")),
+        span=_remap_span(_to_span(answer.get("span")), span_window),
         spans=spans,
         p_null=answer.get("p_null"),
         confidence=answer.get("confidence"),
@@ -541,7 +596,13 @@ def _build_extracted(spec: _FieldSpec, value: Any, answer: dict[str, Any]) -> An
 
 
 def _generative_type_for(spec: _FieldSpec) -> Any:
-    base = types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
+    base = (
+        spec.validation_type
+        if spec.validation_type is not None
+        else (
+            types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
+        )
+    )
     return base | None if spec.nullable else base
 
 
@@ -632,7 +693,7 @@ class ExtractionAdapter:
         inputs: dict[str, Any],
         lm_kwargs: dict[str, Any],
         fields: dict[str, _FieldSpec],
-    ) -> tuple[Request, dict[str, Any]]:
+    ) -> tuple[Request, tuple[int, int] | None, dict[str, Any]]:
         if settings.send_stream is not None:
             raise NotImplementedError("Streaming native extraction is not supported.")
         extension_options, user_id, call_options = _collect_options(lm, lm_kwargs)
@@ -640,13 +701,13 @@ class ExtractionAdapter:
             "fields": {name: dict(spec.wire_spec) for name, spec in fields.items()},
             **extension_options,
         }
-        message = _build_user_message(signature, demos, inputs, fields)
+        message, span_window = _build_user_message(signature, demos, inputs, fields)
         request = Request(
             model=lm.model,
             messages=(message,),
             config=Config(extensions=extensions, user_id=user_id),
         )
-        return request, call_options
+        return request, span_window, call_options
 
     def _prepare_generative(
         self,
@@ -673,6 +734,7 @@ class ExtractionAdapter:
         response: Any,
         signature: Any,
         fields: dict[str, _FieldSpec],
+        span_window: tuple[int, int] | None = None,
     ) -> list[dict[str, Any]]:
         def fail(message: str, raw: Any) -> AdapterParseError:
             return AdapterParseError(
@@ -729,11 +791,15 @@ class ExtractionAdapter:
                             "to allow missing values.",
                             payload,
                         )
-                    outputs[name] = None if spec.outer_nullable else _build_extracted(spec, None, answer)
+                    outputs[name] = (
+                        None if spec.outer_nullable else _build_extracted(spec, None, answer, span_window=span_window)
+                    )
                     continue
 
                 parsed = _parse_field_value(raw_value, spec)
-                outputs[name] = _build_extracted(spec, parsed, answer)
+                if spec.validator is not None:
+                    parsed = spec.validator.validate_python(parsed)
+                outputs[name] = _build_extracted(spec, parsed, answer, span_window=span_window)
             except AdapterParseError:
                 raise
             except (ValueError, OverflowError, ValidationError) as exc:
@@ -763,6 +829,32 @@ class ExtractionAdapter:
             decoded.append(row)
         return decoded
 
+    def _restore_parse_error(
+        self,
+        exc: AdapterParseError,
+        signature: Any,
+        fields: dict[str, _FieldSpec],
+    ) -> AdapterParseError:
+        parsed: Any = exc.parsed_result
+        if isinstance(parsed, dict):
+            wrapped = dict(parsed)
+            for name, spec in fields.items():
+                if name not in wrapped or spec.wrapper_cls is None:
+                    continue
+                val = wrapped[name]
+                try:
+                    wrapped[name] = None if (val is None and spec.outer_nullable) else spec.wrapper_cls(value=val)
+                except (TypeError, ValueError, ValidationError):
+                    pass
+            parsed = wrapped
+        return AdapterParseError(
+            adapter_name=exc.adapter_name,
+            signature=signature,
+            lm_response=exc.lm_response,
+            message=exc.message,
+            parsed_result=cast(Any, parsed),
+        )
+
     def __call__(
         self,
         lm: Any,
@@ -773,11 +865,14 @@ class ExtractionAdapter:
     ) -> list[dict[str, Any]]:
         fields = self._resolve_signature(signature) if signature is not self.signature else self.fields
         if self.native:
-            request, call_options = self._prepare_native(lm, signature, demos, inputs, lm_kwargs, fields)
+            request, span_window, call_options = self._prepare_native(lm, signature, demos, inputs, lm_kwargs, fields)
             response = lm(request, **call_options)
-            return self._decode_native(response, signature, fields)
+            return self._decode_native(response, signature, fields, span_window=span_window)
         prepared = self._prepare_generative(signature, demos, inputs, lm_kwargs, fields)
-        completions = self.adapter(lm, **prepared)
+        try:
+            completions = self.adapter(lm, **prepared)
+        except AdapterParseError as exc:
+            raise self._restore_parse_error(exc, signature, fields) from exc
         return self._decode_generative(completions, fields)
 
     async def acall(
@@ -790,9 +885,12 @@ class ExtractionAdapter:
     ) -> list[dict[str, Any]]:
         fields = self._resolve_signature(signature) if signature is not self.signature else self.fields
         if self.native:
-            request, call_options = self._prepare_native(lm, signature, demos, inputs, lm_kwargs, fields)
+            request, span_window, call_options = self._prepare_native(lm, signature, demos, inputs, lm_kwargs, fields)
             response = await lm.acall(request, **call_options)
-            return self._decode_native(response, signature, fields)
+            return self._decode_native(response, signature, fields, span_window=span_window)
         prepared = self._prepare_generative(signature, demos, inputs, lm_kwargs, fields)
-        completions = await self.adapter.acall(lm, **prepared)
+        try:
+            completions = await self.adapter.acall(lm, **prepared)
+        except AdapterParseError as exc:
+            raise self._restore_parse_error(exc, signature, fields) from exc
         return self._decode_generative(completions, fields)
