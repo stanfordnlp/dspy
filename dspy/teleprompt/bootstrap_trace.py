@@ -3,11 +3,14 @@ from dataclasses import dataclass
 from types import MethodType
 from typing import Any, Callable, TypedDict
 
+from pydantic_core import PydanticUndefined
+
 import dspy
 from dspy.evaluate.evaluate import Evaluate
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
+from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import AdapterParseError, LMError
 
 logger = logging.getLogger(__name__)
@@ -17,6 +20,24 @@ logger = logging.getLogger(__name__)
 class FailedPrediction:
     completion_text: str
     format_reward: float | None = None
+
+
+class _ParseFailureRecorder(BaseCallback):
+    """Remembers which predictor raised each adapter parse error, since the trace omits failed calls."""
+
+    def __init__(self):
+        self.calls = {}
+        self.failures = {}
+
+    def on_module_start(self, call_id, instance, inputs):
+        if isinstance(instance, dspy.Predict):
+            self.calls[call_id] = instance, inputs["kwargs"]
+
+    def on_module_end(self, call_id, outputs, exception=None):
+        call = self.calls.pop(call_id, None)
+        if call is not None and isinstance(exception, AdapterParseError):
+            # The innermost predictor finishes first; outer modules re-raise the same error.
+            self.failures.setdefault(exception, call)
 
 
 class TraceData(TypedDict):
@@ -62,23 +83,33 @@ def bootstrap_trace_data(
     original_forward = object.__getattribute__(program, "forward")
 
     def patched_forward(program_to_use: Module, **kwargs):
-        with dspy.context(trace=[]):
+        recorder = _ParseFailureRecorder()
+        with dspy.context(trace=[], callbacks=[*dspy.settings.callbacks, recorder]):
             try:
                 return original_forward(**kwargs), dspy.settings.trace.copy()
             except AdapterParseError as e:
                 completion_str = e.lm_response
                 parsed_result = e.parsed_result
                 failed_signature = e.signature
-                failed_inputs = kwargs
+                failed, inputs = recorder.failures.get(e, (None, kwargs))
+                failed_inputs = {
+                    k: inputs.get(k, field.default)
+                    for k, field in failed_signature.input_fields.items()
+                    if k in inputs or field.default is not PydanticUndefined
+                }
 
                 present = list(parsed_result.keys()) if parsed_result else None
                 expected = list(failed_signature.output_fields.keys())
 
-                found_pred = None
-                for pred in program_to_use.predictors():
-                    if pred.signature == failed_signature:
-                        found_pred = pred
-                        break
+                predictors = program_to_use.predictors()
+                found_pred = next((p for p in predictors if p is failed), None)
+                if found_pred is None and failed is not None:
+                    # BestOfN and Refine run copies, which retain the predictor's stage.
+                    matches = [p for p in predictors if p.stage == failed.stage]
+                    if len(matches) == 1:
+                        found_pred = matches[0]
+                if found_pred is None:
+                    found_pred = next((p for p in predictors if p.signature == failed_signature), None)
                 if found_pred is None:
                     raise ValueError(f"Failed to find the predictor for the failed signature: {failed_signature}")
 
