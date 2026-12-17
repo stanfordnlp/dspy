@@ -160,7 +160,7 @@ The input names `history`, `tools`, and `turn_budget`, the output names `history
 
 Old optimized state must be **recompiled** for the new predictor schema. Do not load old trajectory/extractor predictor state into the new ReAct and assume it remains compatible; rerun your optimizer against the new module.
 
-For users of the experimental name, replace `dspy.ReActV2(...)` with `dspy.ReAct(...)`. In 3.5, the compatibility subclass had the same behavior and warned on construction; it was removed in 3.6. State-only saves load into a `ReAct` instance, and trusted full-program saves from 3.5 load as `ReAct` with `dspy.load(path, allow_pickle=True)`.
+For users of the experimental name, replace `dspy.ReActV2(...)` with `dspy.ReAct(...)`. In 3.5, the compatibility subclass had the same behavior and warned on construction; it was removed in 3.6. State-only saves load into a `ReAct` instance. Throughout DSPy 3.x, trusted full-program saves from 3.5 load as `ReAct` with `dspy.load(path, allow_pickle=True)`; the old class-path remap will be removed in 4.0.
 
 ## API summary
 

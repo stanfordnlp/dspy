@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 class _ProgramUnpickler(pickle.Unpickler):
     def find_class(self, module: str, name: str):
-        # Keep 3.5 checkpoints loadable after removing this public name in 3.6.
+        # Preserve 3.5 checkpoints throughout 3.x; remove this remap in 4.0.
         if (module, name) == ("dspy.predict.react_v2", "ReActV2"):
             from dspy.predict.react import ReAct
 
