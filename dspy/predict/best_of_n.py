@@ -67,7 +67,8 @@ class BestOfN(Module):
                     reward = self.reward_fn(kwargs, pred)
 
                 if reward > best_reward:
-                    best_reward, best_pred, best_trace = reward, pred, trace
+                    best_reward, best_pred = reward, pred
+                    best_trace = _original_trace(trace, mod, self.module)
 
                 if reward >= self.threshold:
                     break
@@ -81,3 +82,10 @@ class BestOfN(Module):
         if best_trace:
             dspy.settings.trace.extend(best_trace)
         return best_pred
+
+
+def _original_trace(trace, attempt, original):
+    """Optimizers match calls to the original predictors by identity."""
+    by_name = dict(original.named_predictors())
+    originals = {id(p): by_name[name] for name, p in attempt.named_predictors() if name in by_name}
+    return [(originals.get(id(predictor), predictor), inputs, outputs) for predictor, inputs, outputs in trace]

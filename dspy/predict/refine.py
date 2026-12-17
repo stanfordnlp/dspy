@@ -8,6 +8,7 @@ from dspy.predict.predict import Prediction
 from dspy.signatures import InputField, OutputField, Signature
 from dspy.utils.json_utils import dumps
 
+from .best_of_n import _original_trace
 from .predict import Module
 
 
@@ -136,7 +137,8 @@ class Refine(Module):
                     reward = self.reward_fn(kwargs, outputs)
 
                 if reward > best_reward:
-                    best_reward, best_pred, best_trace = reward, outputs, trace
+                    best_reward, best_pred = reward, outputs
+                    best_trace = _original_trace(trace, mod, self.module)
 
                 if self.threshold is not None and reward >= self.threshold:
                     break

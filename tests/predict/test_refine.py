@@ -81,6 +81,15 @@ def test_refine_forward_success_first_attempt():
     )
 
 
+@pytest.mark.parametrize("wrapper", [Refine, dspy.BestOfN])
+def test_winning_trace_names_the_module_predictors(wrapper):
+    predict = dspy.Predict("question -> answer")
+    refine = wrapper(module=predict, N=1, reward_fn=lambda _, __: 1.0, threshold=1.0)
+    with dspy.context(trace=[], lm=DummyLM([{"answer": "Brussels"}])):
+        refine(question="What is the capital of Belgium?")
+        assert [predictor for predictor, _, _ in dspy.settings.trace] == [predict]
+
+
 def test_refine_module_default_fail_count():
     lm = DummyLM([{"answer": "Brussels"}, {"answer": "City of Brussels"}, {"answer": "Brussels"}])
     dspy.configure(lm=lm)
