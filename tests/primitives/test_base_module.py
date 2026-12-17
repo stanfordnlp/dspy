@@ -129,6 +129,22 @@ def test_checkpoint_shared_predictor_with_uncopyable_attribute():
     assert program.solve is program.check.predict
 
 
+def test_deepcopy_copies_modules_inside_uncopyable_containers():
+    program = dspy.Module()
+    program.solve = dspy.Predict("q -> a")
+    program.parts = [program.solve, {"lock": threading.Lock(), "steps": (program.solve,)}]
+    copied = program.deepcopy()
+    assert copied.solve is not program.solve
+    assert copied.parts[0] is copied.solve
+    assert copied.parts[1]["steps"][0] is copied.solve
+    assert copied.parts[1]["lock"] is program.parts[1]["lock"]
+
+    program.parts.append(program.parts)
+    copied = program.deepcopy()
+    assert copied.parts[2] is copied.parts
+    assert copied.parts[0] is copied.solve
+
+
 def test_checkpoint_respects_custom_parameter_names():
     class Program(dspy.Module):
         def named_parameters(self):

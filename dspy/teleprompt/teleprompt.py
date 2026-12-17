@@ -19,10 +19,17 @@ def _compile_invocation_key(instance):
 
 def _with_compile_callbacks(fn):
     callback_fn = with_callbacks(fn)
+    signature = inspect.signature(fn)
+
+    def check_student(instance, args, kwargs):
+        student = signature.bind(instance, *args, **kwargs).arguments.get("student")
+        if isinstance(student, Module):
+            instance._check_student(student)
 
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
         async def async_wrapper(instance, *args, **kwargs):
+            check_student(instance, args, kwargs)
             active_compiles = callback_context._ACTIVE_COMPILES.get()
             invocation_key = _compile_invocation_key(instance)
             if invocation_key in active_compiles:
@@ -37,6 +44,7 @@ def _with_compile_callbacks(fn):
 
     @functools.wraps(fn)
     def wrapper(instance, *args, **kwargs):
+        check_student(instance, args, kwargs)
         active_compiles = callback_context._ACTIVE_COMPILES.get()
         invocation_key = _compile_invocation_key(instance)
         if invocation_key in active_compiles:
@@ -51,6 +59,23 @@ def _with_compile_callbacks(fn):
 
 
 class Teleprompter:
+    _supports_freezing = False
+    _optimizes_flex = False
+
+    def _check_student(self, student):
+        if student._frozen:
+            raise ValueError("Cannot compile a frozen student. Call unfreeze() first.")
+        if not self._supports_freezing:
+            if any(m._frozen for _, m in student.named_sub_modules(type_=Module)):
+                raise ValueError(f"{type(self).__name__} does not support frozen submodules.")
+        elif not student.named_trainable_predictors() and student._state_parameters():
+            if not self._optimizes_flex:
+                raise ValueError("No trainable Predict targets.")
+            from dspy.predict.flex import Flex
+
+            if not any(isinstance(p, Flex) for _, p in student._trainable_parameters()):
+                raise ValueError("No trainable Predict or Flex targets.")
+
     def __init__(self):
         pass
 
@@ -59,6 +84,9 @@ class Teleprompter:
         # Cover conventional class-body overrides while preserving inherited wrapped methods.
         # Replacing compile after class creation is not a supported instrumentation path.
         if "compile" in cls.__dict__:
+            # A new compile body may write any predictor, so freezing support is not inherited.
+            if "_supports_freezing" not in cls.__dict__:
+                cls._supports_freezing = False
             cls.compile = _with_compile_callbacks(cls.compile)
 
     def compile(self, student: Module, *, trainset: list[Example], teacher: Module | None = None, valset: list[Example] | None = None, **kwargs) -> Module:

@@ -18,15 +18,33 @@ from dspy.utils.saving import get_dependency_versions
 logger = logging.getLogger(__name__)
 
 
+def _with_copied_modules(value, memo):
+    if isinstance(value, BaseModule) or id(value) in memo:
+        return memo.get(id(value), value)
+    if type(value) is list:
+        copied = memo[id(value)] = []
+        copied.extend(_with_copied_modules(item, memo) for item in value)
+        return copied
+    if type(value) is dict:
+        copied = memo[id(value)] = {}
+        copied.update((key, _with_copied_modules(item, memo)) for key, item in value.items())
+        return copied
+    if type(value) is tuple:
+        return tuple(_with_copied_modules(item, memo) for item in value)
+    return value
+
+
 class BaseModule:
+    _frozen = None  # Legacy programs used _compiled to protect nested modules.
+
     def __init__(self):
         pass
 
     def named_parameters(self):
         """Return parameters available to optimizers, skipping precompiled submodules."""
-        return self._named_parameters(skip_compiled=True)
+        return self._named_parameters(skip=lambda m: m._compiled and m._frozen is None)
 
-    def _named_parameters(self, *, skip_compiled):
+    def _named_parameters(self, *, skip):
         import dspy
         from dspy.predict.parameter import Parameter
 
@@ -40,10 +58,9 @@ class BaseModule:
                     named_parameters.append((param_name, param_value))
 
             elif isinstance(param_value, dspy.Module):
-                if skip_compiled and getattr(param_value, "_compiled", False):
+                if skip and skip(param_value):
                     return
-                children = param_value.named_parameters() if skip_compiled else param_value._state_parameters()
-                for sub_name, param in children:
+                for sub_name, param in param_value._state_parameters(skip=skip):
                     add_parameter(f"{param_name}.{sub_name}", param)
 
         if isinstance(self, Parameter):
@@ -110,28 +127,43 @@ class BaseModule:
         This is a tweak to the default python deepcopy that only deep copies `self.parameters()`, and for other
         attributes, we just do the shallow copy.
         """
+        return self._deepcopy({})
+
+    def _deepcopy(self, memo):
+        if id(self) in memo:
+            return memo[id(self)]
         try:
-            # If the instance itself is copyable, we can just deep copy it.
-            # Otherwise we will have to create a new instance and copy over the attributes one by one.
-            return copy.deepcopy(self)
+            # A failed deepcopy leaves partial objects in its memo.
+            local = memo.copy()
+            result = copy.deepcopy(self, local)
+            memo.update(local)
+            return result
         except Exception:
             pass
 
         # Create an empty instance.
         new_instance = self.__class__.__new__(self.__class__)
-        # Set attribuetes of the copied instance.
+        memo[id(self)] = new_instance
+        # Copy modules inside containers before a shallow fallback can split aliases.
+        for _, child in self.named_sub_modules():
+            child._deepcopy(memo)
         for attr, value in self.__dict__.items():
             if isinstance(value, BaseModule):
-                setattr(new_instance, attr, value.deepcopy())
+                setattr(new_instance, attr, value._deepcopy(memo))
             else:
                 try:
-                    # Try to deep copy the attribute
-                    setattr(new_instance, attr, copy.deepcopy(value))
+                    local = memo.copy()
+                    setattr(new_instance, attr, copy.deepcopy(value, local))
+                    memo.update(local)
                 except Exception:
                     logging.warning(
                         f"Failed to deep copy attribute '{attr}' of {self.__class__.__name__}, "
                         "falling back to shallow copy or reference copy."
                     )
+                    if type(value) in (list, tuple, dict):
+                        # Rebuild containers so they hold the module copies made above.
+                        setattr(new_instance, attr, _with_copied_modules(value, memo))
+                        continue
                     try:
                         # Fallback to shallow copy if deep copy fails
                         setattr(new_instance, attr, copy.copy(value))
@@ -150,11 +182,11 @@ class BaseModule:
 
         return new_instance
 
-    def _state_parameters(self):
+    def _state_parameters(self, *, skip=None):
         # Custom modules own their parameter names and selection.
         if type(self).named_parameters is not BaseModule.named_parameters:
             return self.named_parameters()
-        return self._named_parameters(skip_compiled=False)
+        return self._named_parameters(skip=skip)
 
     def dump_state(self, json_mode=True):
         return {name: param.dump_state(json_mode=json_mode) for name, param in self._state_parameters()}
@@ -167,10 +199,10 @@ class BaseModule:
         trial_parameters = dict(trial._state_parameters())
         if parameters.keys() - state.keys():
             # Older checkpoints omitted precompiled children. Require the exact legacy layout.
-            legacy = dict(self.named_parameters())
+            legacy = dict(self._state_parameters(skip=lambda m: m._compiled))
             if legacy.keys() == state.keys() - {"metadata"}:
                 parameters = legacy
-                trial_parameters = dict(trial.named_parameters())
+                trial_parameters = dict(trial._state_parameters(skip=lambda m: m._compiled))
 
         def _apply(targets):
             for name in parameters:
