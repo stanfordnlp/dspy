@@ -7,6 +7,7 @@ import typing
 from dataclasses import dataclass, field
 from typing import Any, get_args, get_origin
 
+from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.primitives.facade import is_reserved_sandbox_name
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
 
@@ -158,10 +159,18 @@ def _is_user_type(t: type) -> bool:
     return _import_path(t) is None
 
 
+def _decision_base(annotation: Any) -> type | None:
+    """The ``Noul``, ``Score`` or ``Choice`` that a configured decision type, like ``Choice[...]``, subscripts."""
+    if isinstance(annotation, type) and not annotation.__name__.isidentifier():
+        return next((base for base in (Noul, Score, Choice) if issubclass(annotation, base)), None)
+    return None
+
+
 def _collect_custom_types(annotation: Any, out: dict[str, type]) -> None:
     """Add every non-builtin type named anywhere in ``annotation`` to ``out``, keyed by name."""
     for arg in get_args(annotation):
         _collect_custom_types(arg, out)
+    annotation = _decision_base(annotation) or annotation  # Choice[...] is written with the name Choice
     if get_origin(annotation) is not None or annotation is type(None):
         return
     name = getattr(annotation, "__name__", None)
@@ -184,6 +193,10 @@ def _render_type_node(annotation: Any, custom_types: dict[str, type]) -> ast.exp
         return ast.Constant(value=None)
 
     origin = get_origin(annotation)
+    base = _decision_base(annotation)
+    if base is not None and custom_types.get(base.__name__) is base:
+        # dspy names a configured decision type as it is written, e.g. `Choice[('spam', 'Unsolicited'), ...]`.
+        return ast.parse(annotation.__name__, mode="eval").body
     if origin is None:
         name = getattr(annotation, "__name__", None)
         if annotation in _BUILTIN_TYPES:
