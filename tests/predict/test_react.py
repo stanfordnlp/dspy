@@ -17,6 +17,11 @@ class ReasoningDummyLM(dspy.utils.DummyLM):
         return True
 
 
+def test_react_v2_name_is_removed():
+    assert not hasattr(dspy, "ReActV2")
+    assert not hasattr(dspy.predict, "ReActV2")
+
+
 def test_react_submit_tool_returns_original_output_fields():
     react = dspy.ReAct("question -> answer", tools=[])
 

@@ -129,7 +129,6 @@ nav:
             - Parallel: api/modules/Parallel.md
             - Predict: api/modules/Predict.md
             - ReAct: api/modules/ReAct.md
-            - ReActV2 (deprecated): api/modules/ReActV2.md
             - Refine: api/modules/Refine.md
             - RLM: api/modules/RLM.md
         - Optimizers:
@@ -286,6 +285,8 @@ plugins:
             "api/modules/CodeAct.md": "api/modules/RLM.md"
             "api/modules/ProgramOfThought.md": "api/modules/RLM.md"
             "tutorials/program_of_thought/index.md": "api/modules/RLM.md"
+            # Keep the removed 3.6 compatibility name's link useful.
+            "api/modules/ReActV2.md": "api/modules/ReAct.md"
             "docs/quick-start/getting-started-01.md": "tutorials/rag/index.md"
             "docs/quick-start/getting-started-02.md": "tutorials/rag/index.md"
             "quick-start/getting-started-01.md": "tutorials/rag/index.md"

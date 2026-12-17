@@ -11,7 +11,6 @@ API reference for DSPy modules. Select a page below.
 - [Parallel](Parallel.md)
 - [Predict](Predict.md)
 - [ReAct](ReAct.md)
-- [ReActV2](ReActV2.md)
 - [Refine](Refine.md)
 - [RLM](RLM.md)
 <!-- END_API_INDEX -->

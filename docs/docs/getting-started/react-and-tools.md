@@ -84,7 +84,7 @@ for event in result.history.messages:
 For tool authoring patterns and MCP integration, see [Tools and MCP](../diving-deeper/tools.md). For the loop's execution model, continuation history, and debugging, see [ReAct](../diving-deeper/react.md).
 
 !!! note "Upgrading to DSPy 3.5"
-    Structured-history execution is now canonical `dspy.ReAct`. The old trajectory, extractor, and truncation APIs are gone, and old optimized state must be recompiled for the new predictor schema. `dspy.ReActV2` is a deprecated compatibility subclass that warns on construction and will be removed in 3.6. See [Migration to DSPy 3.5](../diving-deeper/react.md#migration-to-dspy-35).
+    Structured-history execution is now canonical `dspy.ReAct`. The old trajectory, extractor, and truncation APIs are gone, and old optimized state must be recompiled for the new predictor schema. The deprecated `dspy.ReActV2` name was removed in 3.6; replace it with `dspy.ReAct`. See [Migration to DSPy 3.5](../diving-deeper/react.md#migration-to-dspy-35).
 
 ---
 
