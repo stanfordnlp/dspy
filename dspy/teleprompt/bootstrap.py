@@ -106,7 +106,10 @@ class BootstrapFewShot(Teleprompter):
 
         if self.max_labeled_demos and getattr(self.teacher, "_compiled", False) is False:
             teleprompter = LabeledFewShot(k=self.max_labeled_demos)
-            self.teacher = teleprompter.compile(self.teacher.reset_copy(), trainset=self.trainset)
+            # LabeledFewShot resets LM bindings along with the demos.
+            labeled = teleprompter.compile(self.teacher, trainset=self.trainset)
+            for predictor, seeded in zip(self.teacher.predictors(), labeled.predictors(), strict=True):
+                predictor.demos = seeded.demos
 
     def _prepare_predictor_mappings(self):
         name2predictor, predictor2name = {}, {}

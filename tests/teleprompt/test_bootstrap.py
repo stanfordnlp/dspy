@@ -30,16 +30,19 @@ def test_later_rounds_use_fresh_rollouts_of_assigned_lms():
             self.second = Predict("input -> output")
 
         def forward(self, input):
-            attempts.append(self.get_lm())
-            return self.first(input=input)
+            first = self.first(input=input)
+            second = self.second(input=first.output)
+            attempts.append((self.first.lm, self.second.lm))
+            return second
 
     student = Teacher()
-    student.set_lm(DummyLM([{"output": "wrong"}] * 3))
-    optimizer = BootstrapFewShot(metric=simple_metric, max_rounds=3, max_labeled_demos=0)
+    student.set_lm(DummyLM([{"output": "wrong"}] * 6))
+    optimizer = BootstrapFewShot(metric=simple_metric, max_rounds=3)
     with dspy.context(lm=None):
         optimizer.compile(student, trainset=trainset)
-    assert [lm.kwargs["rollout_id"] for lm in attempts[1:]] == [1, 2]
-    assert optimizer.teacher.get_lm() is attempts[0]
+    assert [lm.kwargs["rollout_id"] for lm, _ in attempts[1:]] == [1, 2]
+    assert all(first is second for first, second in attempts)
+    assert optimizer.teacher.get_lm() is attempts[0][0]
 
 
 def test_bootstrap_initialization():
