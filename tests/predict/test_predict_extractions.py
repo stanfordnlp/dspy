@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Annotated
 
 import pytest
+from pydantic import Field
 
 import dspy
 from dspy.adapters.chat_adapter import ChatAdapter
@@ -123,12 +124,16 @@ def _rich_reply(request: Request):
     assert fields["payment_term"] == {"type": "duration", "unit": "days"}
     assert "null_threshold" not in fields["po_number"]
     assert fields["po_number"]["instructions"] == "Purchase order number if stated"
+    sent_text = "".join(p.text for p in request.messages[0].parts if isinstance(p, TextPart))
+    inv_start = sent_text.index("INV-2291")
+    dana_start = sent_text.index("Dana Ruiz")
+    priya_start = sent_text.index("Priya Shah")
     return (
         {
             "invoice_number": {
                 "type": "text",
                 "value": "INV-2291",
-                "span": [8, 16],
+                "span": [inv_start, inv_start + len("INV-2291")],
                 "p_null": 0.01,
                 "confidence": 0.99,
             },
@@ -141,7 +146,7 @@ def _rich_reply(request: Request):
             "contacts": {
                 "type": "list",
                 "value": ["Dana Ruiz", "Priya Shah"],
-                "spans": [[30, 39], [41, 51]],
+                "spans": [[dana_start, dana_start + len("Dana Ruiz")], [priya_start, priya_start + len("Priya Shah")]],
                 "confidences": [0.95, 0.92],
                 "p_null": 0.01,
             },
@@ -167,12 +172,14 @@ def test_native_extraction_all_types_evidence_and_reported_cost():
     assert json.loads(json.dumps(copied.dump_state()))["reference_date"] == "2026-11-01"
     predict = dspy.Predict(RichInvoice)
     predict.fields["po_number"] = {"null_threshold": 0.5}
+    doc = "Invoice INV-2291 total $1080.50; Dana Ruiz, Priya Shah"
     with dspy.context(lm=lm), record_evidence() as evidence:
-        pred = predict(document="Invoice INV-2291 total $1080.50")
+        pred = predict(document=doc)
 
     assert isinstance(pred.invoice_number, Extracted)
     assert pred.invoice_number.value == "INV-2291"
     assert pred.invoice_number.span == (8, 16)
+    assert doc[pred.invoice_number.span[0] : pred.invoice_number.span[1]] == "INV-2291"
     assert pred.invoice_number.confidence == pytest.approx(0.99)
     assert pred.total.value == pytest.approx(1080.5)
     assert pred.total.unit == "USD"
@@ -182,7 +189,7 @@ def test_native_extraction_all_types_evidence_and_reported_cost():
     assert pred.cutoff_time == datetime.time(17, 0)
     assert pred.payment_term == datetime.timedelta(days=30)
     assert pred.contacts.value == ["Dana Ruiz", "Priya Shah"]
-    assert pred.contacts.spans == [(30, 39), (41, 51)]
+    assert [doc[s:e] for s, e in pred.contacts.spans] == ["Dana Ruiz", "Priya Shah"]
     assert pred.po_number.value is None
     assert pred.po_number.p_null == pytest.approx(0.92)
     assert pred.po_number.guess == "PO-99"
@@ -191,7 +198,7 @@ def test_native_extraction_all_types_evidence_and_reported_cost():
     assert len(evidence) == len(RichInvoice.output_fields)
     evidence_by_name = {name: (caller, ans) for caller, name, ans in evidence}
     assert evidence_by_name["invoice_number"][0] is predict
-    assert evidence_by_name["invoice_number"][1]["span"] == [8, 16]
+    assert evidence_by_name["invoice_number"][1]["value"] == "INV-2291"
     assert evidence_by_name["po_number"][1]["p_null"] == pytest.approx(0.92)
     assert lm.history[-1]["cost"] == pytest.approx(0.000217)
     assert lm.history[-1]["cost_details"]["field"] == "openrouter-extractions.usage.cost"
@@ -620,3 +627,124 @@ def test_media_inputs_and_async_extraction_and_cost_guards():
         )
         cost, _ = estimate_cost(resp, provider=None, requested_model="cloudflare/clairic")
         assert cost is None
+
+
+def test_span_remapping_pydantic_constraints_and_reflection_parse_errors():
+    # 1. Span remapping with instructions + demos: in-document span maps back to caller string,
+    # while a span pointing into prepended instructions/demos becomes None.
+    class SpanWithInstructionsSig(dspy.Signature):
+        """Extract invoice code carefully."""
+
+        document: str = dspy.InputField()
+        code: Extracted[str] = dspy.OutputField()
+        note: Extracted[str] = dspy.OutputField()
+
+    def span_reply(req: Request):
+        sent = "".join(p.text for p in req.messages[0].parts if isinstance(p, TextPart))
+        doc_idx = sent.rindex("INV-99")
+        return (
+            {
+                "code": {"type": "text", "value": "INV-99", "span": [doc_idx, doc_idx + 6]},
+                "note": {"type": "text", "value": "carefully", "span": [0, 12]},  # inside Instructions:
+            },
+            {},
+        )
+
+    lm_span = dspy.LM("openrouter-extractions/cloudflare/clairic", engine=StubExtractionEngine(span_reply), cache=False)
+    pred_span = dspy.Predict(SpanWithInstructionsSig)
+    pred_span.demos = [{"document": "Ref INV-00", "code": "INV-00", "note": "demo"}]
+    doc = "Ref INV-99 due"
+    with dspy.context(lm=lm_span):
+        out = pred_span(document=doc)
+    assert out.code.span == (4, 10)
+    assert doc[out.code.span[0] : out.code.span[1]] == "INV-99"
+    assert out.note.span is None
+
+    # 2. Pydantic Annotated constraints enforced on native extraction (scalar + list items).
+    class ConstrainedSig(dspy.Signature):
+        document: str = dspy.InputField()
+        count: Annotated[int, Field(gt=0), ExtractionField(unit="items")] = dspy.OutputField()
+        tags: list[Annotated[str, Field(min_length=2)]] = dspy.OutputField()
+
+    lm_bad_count = dspy.LM(
+        "openrouter-extractions/cloudflare/clairic",
+        engine=StubExtractionEngine(
+            lambda _r: ({"count": {"type": "number", "value": -1}, "tags": {"type": "list", "value": ["ab"]}}, {})
+        ),
+        cache=False,
+    )
+    with dspy.context(lm=lm_bad_count), pytest.raises(AdapterParseError, match="Failed to parse extraction field"):
+        dspy.Predict(ConstrainedSig)(document="doc")
+
+    lm_bad_tag = dspy.LM(
+        "openrouter-extractions/cloudflare/clairic",
+        engine=StubExtractionEngine(
+            lambda _r: ({"count": {"type": "number", "value": 2}, "tags": {"type": "list", "value": ["x"]}}, {})
+        ),
+        cache=False,
+    )
+    with dspy.context(lm=lm_bad_tag), pytest.raises(AdapterParseError, match="Failed to parse extraction field"):
+        dspy.Predict(ConstrainedSig)(document="doc")
+
+    lm_ok = dspy.LM(
+        "openrouter-extractions/cloudflare/clairic",
+        engine=StubExtractionEngine(
+            lambda _r: ({"count": {"type": "number", "value": 2}, "tags": {"type": "list", "value": ["ok"]}}, {})
+        ),
+        cache=False,
+    )
+    with dspy.context(lm=lm_ok):
+        good = dspy.Predict(ConstrainedSig)(document="doc")
+    assert good.count == 2
+    assert good.tags == ["ok"]
+
+    # 3. Generative AdapterParseError restores original signature and wraps parsed_result for reflection.
+    class ReflectionSig(dspy.Signature):
+        document: str = dspy.InputField()
+        invoice: Extracted[str] = dspy.OutputField()
+        count: Extracted[int] = dspy.OutputField()
+
+    class _FailingAdapter:
+        def __call__(self, lm, lm_kwargs, signature, demos, inputs):
+            raise AdapterParseError(
+                adapter_name="ChatAdapter",
+                signature=signature,
+                lm_response="bad output",
+                message="missing count",
+                parsed_result={"invoice": "INV-1"},
+            )
+
+        async def acall(self, lm, lm_kwargs, signature, demos, inputs):
+            raise AdapterParseError(
+                adapter_name="ChatAdapter",
+                signature=signature,
+                lm_response="bad output",
+                message="missing count",
+                parsed_result={"invoice": "INV-1"},
+            )
+
+    ext_adapter = ExtractionAdapter(_FailingAdapter(), ReflectionSig, native=False)
+    with pytest.raises(AdapterParseError) as exc_info:
+        ext_adapter(DummyLM([]), {}, ReflectionSig, [], {"document": "doc"})
+    assert exc_info.value.signature is ReflectionSig
+    assert isinstance(exc_info.value.parsed_result["invoice"], Extracted)
+    assert exc_info.value.parsed_result["invoice"].value == "INV-1"
+
+    import asyncio
+
+    with pytest.raises(AdapterParseError) as async_exc:
+        asyncio.run(ext_adapter.acall(DummyLM([]), {}, ReflectionSig, [], {"document": "doc"}))
+    assert async_exc.value.signature is ReflectionSig
+    assert isinstance(async_exc.value.parsed_result["invoice"], Extracted)
+
+    from dspy.teleprompt.bootstrap_trace import FailedPrediction, bootstrap_trace_data
+
+    prog = dspy.Predict(ReflectionSig)
+    with dspy.context(lm=DummyLM([]), adapter=_FailingAdapter()):
+        traces = bootstrap_trace_data(
+            program=prog,
+            dataset=[dspy.Example(document="doc").with_inputs("document")],
+            capture_failed_parses=True,
+        )
+    assert len(traces) == 1
+    assert isinstance(traces[0]["prediction"], FailedPrediction)
