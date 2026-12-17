@@ -22,7 +22,6 @@ classifiers = [
 ]
 dependencies = [
     "regex>=2023.10.3",
-    "orjson>=3.9.0",
     "tqdm>=4.66.1",
     "requests>=2.31.0",
     "certifi>=2026.10.19",  # distrust the compromised emSign CA
@@ -58,6 +57,7 @@ dev = [
     "pytest-mock>=3.12.0",
     "pytest-asyncio>=0.26.0",
     "pytest-xdist>=3.5.0",
+    "pytest-codspeed>=5.1.0,<6",  # tests/benchmarks
     "ruff>=0.3.0",
     "ty==0.0.89",
     "pre-commit>=3.7.0",
