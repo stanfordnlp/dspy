@@ -83,11 +83,29 @@ def test_refine_forward_success_first_attempt():
 
 @pytest.mark.parametrize("wrapper", [Refine, dspy.BestOfN])
 def test_winning_trace_names_the_module_predictors(wrapper):
-    predict = dspy.Predict("question -> answer")
-    refine = wrapper(module=predict, N=1, reward_fn=lambda _, __: 1.0, threshold=1.0)
-    with dspy.context(trace=[], lm=DummyLM([{"answer": "Brussels"}])):
-        refine(question="What is the capital of Belgium?")
-        assert [predictor for predictor, _, _ in dspy.settings.trace] == [predict]
+    class Program(dspy.Module):
+        def __init__(self):
+            self.first = Predict("question -> answer")
+            self.second = self.first.deepcopy()
+
+        def forward(self, question):
+            attempt = self.get_lm().kwargs["rollout_id"]
+            answer = self.first(question=f"{question} attempt {attempt}").answer
+            return self.second(question=answer)
+
+    program = Program()
+    answers = {
+        "attempt 0": {"answer": "wrong"},
+        "attempt 1": {"answer": "right"},
+        "wrong": {"answer": "no"},
+        "right": {"answer": "yes"},
+    }
+    program.set_lm(DummyLM(answers))
+    run = wrapper(module=program, N=2, reward_fn=lambda _, p: float(p.answer == "yes"), threshold=1.0)
+    with dspy.context(trace=[], lm=DummyLM([{"discussion": "retry", "advice": {}}])):
+        assert run(question="Ready?").answer == "yes"
+        calls = [(p, out.answer) for p, _, out in dspy.settings.trace if "answer" in out]
+        assert calls == [(program.first, "right"), (program.second, "yes")]
 
 
 def test_refine_module_default_fail_count():
