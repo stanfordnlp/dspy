@@ -3,8 +3,8 @@
 Adapters render a `Prompt` (system text plus lm15 messages) and collect
 generation options in the OpenAI vocabulary that `dspy.LM(...)` and
 `dspy.Predict(config=...)` have always used (`temperature`, `max_tokens`,
-`reasoning_effort`, `response_format`, ...). Those options are read with lm15's
-own Chat Completions reader, so DSPy keeps no second copy of that vocabulary.
+`reasoning_effort`, `response_format`, ...). Simple sampling options already
+match lm15's `Config`. Its Chat Completions reader translates other options.
 Everything past this boundary is an lm15 `Request`.
 
 Two groups of keys never reach a Request:
@@ -27,6 +27,7 @@ from dspy.clients.errors import error_boundary
 from dspy.lm15 import (
     BuiltinTool,
     CacheConfig,
+    Config,
     FunctionTool,
     Message,
     OpenAIChatCompat,
@@ -49,6 +50,7 @@ _REJECTED_KEYS = frozenset({"functions", "function_call"})
 # Extension keys lm15 itself reads back from a Chat Completions body.
 _CANONICAL_EXTENSION_KEYS = _openai_chat._INGEST_EXTENSIONS_KEYS | frozenset({"reasoning_format"})
 _STUB_MESSAGES = [{"role": "user", "content": "."}]
+_SAMPLING_KEYS = {"temperature", "max_tokens", "top_p", "top_k", "seed"}
 
 
 def passthrough_keys(request: Request) -> frozenset[str]:
@@ -128,7 +130,13 @@ def build_request(lm, prompt, options: dict | None = None) -> Request:
         system, messages = None, (Message.user(prompt),)
     else:
         system, messages = prompt.system, tuple(prompt.messages)
-    body = {"model": lm.model, "messages": _STUB_MESSAGES, **generation_options(lm, options)}
+    generation = generation_options(lm, options)
+    # These options map directly to Config in every dialect. No stub Chat request
+    # or provider lookup is needed unless the system role also needs translation.
+    if generation.keys() <= _SAMPLING_KEYS and not getattr(lm, "use_developer_role", False):
+        return Request(model=lm.model, messages=messages, system=system, config=Config(**generation))
+
+    body = {"model": lm.model, "messages": _STUB_MESSAGES, **generation}
     if getattr(lm, "model_type", None) == "text" and type(body.get("logprobs")) is int:
         # Text endpoints encode the alternative count in logprobs itself.
         count = body["logprobs"]
