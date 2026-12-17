@@ -96,6 +96,7 @@ def test_signature_parsing():
 
     signature.input_fields.clear()
     signature.output_fields.clear()
+    signature.fields.clear()
     assert list(signature.fields) == ["input1", "input2", "output"]
 
 
@@ -673,6 +674,18 @@ def test_signature_cloudpickle_roundtrip():
     assert list(loaded.input_fields.keys()) == ["context", "question"]
     assert list(loaded.output_fields.keys()) == ["answer"]
     assert loaded.instructions == "Answer the question."
+
+
+def test_load_predict_saved_before_field_caching(tmp_path):
+    predict = dspy.Predict("question -> answer: int")
+    # Older programs saved Pydantic's fields without DSPy's derived field groups.
+    del predict.signature.__dspy_field_groups__
+    predict.save(tmp_path, save_program=True)
+
+    loaded = dspy.load(tmp_path, allow_pickle=True)
+    assert loaded.signature.signature == "question -> answer"
+    with dspy.context(lm=DummyLM({"six times seven": {"answer": "42"}})):
+        assert loaded(question="six times seven").answer == 42
 
 
 def test_predict_cloudpickle_roundtrip():
