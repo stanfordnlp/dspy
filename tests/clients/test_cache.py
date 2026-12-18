@@ -166,6 +166,12 @@ def test_cache_key_is_stable_across_releases(cache):
     assert cache.cache_key(request) == "1e939ae4006a21667815d6d02b00bef4965f2b048baac5ff65d39d5eff8f4645"
 
 
+def test_cache_key_preserves_non_finite_number_encoding(cache):
+    assert cache.cache_key({"sampling": {"weights": [float("nan"), float("inf"), float("-inf")]}}) == cache.cache_key(
+        {"sampling": {"weights": [None, None, None]}}
+    )
+
+
 def test_put_and_get(cache):
     """Test putting and getting from cache."""
     # Test putting and getting from memory cache
