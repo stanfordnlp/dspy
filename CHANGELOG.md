@@ -42,6 +42,10 @@ Add entries under the subsections below, creating a subsection if needed:
 
 - Callback end handlers (`on_*_end`) now run in reverse order of start handlers (LIFO) so callbacks that set and reset `contextvars` unwind cleanly. Callbacks run across three tiers: process-wide callbacks registered with `dspy.utils.register_callback()`, global callbacks (`dspy.configure` / `dspy.context`), and local component callbacks. `dspy.retrievers.Embeddings` and `dspy.ColBERTv2` now trigger module callbacks, and `dspy.Embedder` triggers `on_embedding_start` / `on_embedding_end`. ([#11071](https://github.com/stanfordnlp/dspy/pull/11071))
 
+### Saved State & Caches
+
+- Disk-cache keys for small finite floats such as `temperature=0.00001` again match 3.5.0 after the `orjson` removal, so existing entries are reused instead of silently repeating inference. ([#11093](https://github.com/stanfordnlp/dspy/pull/11093))
+
 ### Dependencies
 
 - The `deno` extra now requires `deno>=2.9.9,<3.0.0` (was `>=2.4.5`). Deno 2.9.9 is the first build whose V8 includes the upstream fix for the `JSON.parse` memory corruption behind CVE-2026-143945, which is reachable from code running in `dspy.PythonInterpreter`.
