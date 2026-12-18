@@ -9,6 +9,8 @@ from dspy.datasets.math import extract_answer
         (r"Four days after Monday is $\boxed{\text{Friday}}$.", "Friday"),
         (r"The day is $\boxed{\text{Tuesday}}$.", "Tuesday"),
         (r"The day is $\boxed{ \text{ Sunday } }$.", "Sunday"),
+        (r"The answer is $\boxed{(\text{E})}$.", "(E)"),
+        (r"The answer is $\boxed{\text{(C)}}$.", "(C)"),
         (r"The mass is $\boxed{7\text{ kg}}$.", "7"),
         (r"The answer is $\boxed{\frac{1}{2}}$.", r"\frac{1}{2}"),
     ],
