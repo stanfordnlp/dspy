@@ -41,7 +41,7 @@ This patch removes `orjson` from DSPy's direct dependencies and raises the manag
 ### Dependencies
 
 - `orjson` is no longer a direct dependency; DSPy now uses standard-library JSON serialization. ([#11093](https://github.com/stanfordnlp/dspy/pull/11093))
-- The `deno` extra now requires `deno>=2.9.9,<3.0.0` (was `>=2.4.5`), and release builds use [Deno 2.9.9](https://github.com/denoland/deno/releases/tag/v2.9.9). Its V8 includes the [upstream `JSON.parse` fix](https://chromium.googlesource.com/v8/v8/+/c00d450dc6098c50b94569ec8ae8a5c0ca77cb7f) for the memory-corruption flaw described in the [Node.js CVE-2026-143945 advisory](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). `dspy.PythonInterpreter` executes generated code under Deno; update any separately installed Deno runtime too. ([#11138](https://github.com/stanfordnlp/dspy/pull/11138))
+- The `deno` extra now requires `deno>=2.9.9,<3.0.0` (was `>=2.4.5`), and release builds use [Deno 2.9.9](https://github.com/denoland/deno/releases/tag/v2.9.9). Its bundled V8 contains the [upstream `JSON.parse` fix](https://chromium.googlesource.com/v8/v8/+/c00d450dc6098c50b94569ec8ae8a5c0ca77cb7f) described in the [Node.js CVE-2026-143945 advisory](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). This upgrades the managed Deno runtime, not a separate Node.js installation. `dspy.PythonInterpreter` can still use an older system Deno from `PATH` or an explicit `deno_command`, so update those installations separately. ([#11138](https://github.com/stanfordnlp/dspy/pull/11138))
 
 ### Changed Defaults & Behavior
 
