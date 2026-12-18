@@ -1,6 +1,6 @@
 {
-  "source": "https://files.pythonhosted.org/packages/c0/bd/dc30ef7fdfc72bfea165e8f3b7e871005efa8a22d90379e75fb659172edd/litellm-1.114.0-cp310-abi3-macosx_10_12_x86_64.whl",
-  "version": "1.114.0",
-  "wheel_sha256": "cdc1224477eb63a7ac525a17991f022b5b9edc3581bc27494cbf67873cb2b0cf",
+  "source": "https://files.pythonhosted.org/packages/16/6b/e02fe6810b5359768d48a58fd92348bc7fb2fa32b38c349c51a67d80f641/litellm-1.114.1-cp310-abi3-macosx_10_12_x86_64.whl",
+  "version": "1.114.1",
+  "wheel_sha256": "e3776365882793bc4a9fb0c58fa735c549aead98679d3c46aebf8c686a4886e6",
   "snapshot_sha256": "fa45feda7d4c18e77581dac06b95e0e0b1e0fa5cbe0b044f0bbb85114a043792"
 }
