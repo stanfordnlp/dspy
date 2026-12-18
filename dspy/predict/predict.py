@@ -196,6 +196,16 @@ class Predict(Module, Parameter):
                 config["prediction"] = kwargs.pop("prediction")
 
         inputs = signature.input_fields
+
+        # Populate default values for missing input fields.
+        for k, v in inputs.items():
+            if k in kwargs:
+                continue
+            if v.default is not PydanticUndefined:
+                kwargs[k] = v.default
+            elif v.default_factory is not None:
+                kwargs[k] = v.default_factory()
+
         extra_fields = [k for k in kwargs if k not in inputs]
         if extra_fields:
             logger.warning(
