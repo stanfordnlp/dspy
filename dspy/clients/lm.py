@@ -298,7 +298,7 @@ class LM(BaseLM):
     @property
     def supports_decision_requests(self) -> bool:
         """Whether the engine accepts typed System One judgments instead of chat prompts."""
-        from dspy.clients.capabilities import resolve
+        from dspy.clients.backend_selection import resolve
         from dspy.lm15 import UnknownModelError, UnsupportedFeatureError
 
         if not isinstance(self.engine, str):
@@ -397,6 +397,8 @@ class LM(BaseLM):
         state = dict(self.__dict__)
         state.pop("_engine_lock", None)
         state.pop("_engine_store", None)
+        state.pop("_offline_route", None)
+        state.pop("_native_hints", None)
         return state
 
     def __setstate__(self, state):

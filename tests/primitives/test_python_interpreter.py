@@ -127,6 +127,35 @@ def test_exception_args(pooled_interpreter):
         interpreter.execute(code)
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ('{"a": 1}[:3]', r"KeyError: \['slice\(None, 3, None\)'\]"),
+        ("raise ValueError({(1, 2): 'bad'})", r"ValueError: \[\"\{\(1, 2\): 'bad'\}\"\]"),
+        ("x = []; x.append(x); raise ValueError(x)", r"ValueError: \['\[\[\.\.\.\]\]'\]"),
+        (
+            "class Bad:\n    def __repr__(self):\n        raise RuntimeError\nraise ValueError(Bad())",
+            r"ValueError: \['<[\w.]*Bad object at 0x[0-9a-f]+>'\]",
+        ),
+    ],
+)
+def test_exception_with_unserializable_args_is_recoverable(pooled_interpreter, code, expected):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=expected):
+        interpreter.execute(code)
+    assert interpreter.execute("2 + 2") == 4
+
+
+def test_unserializable_result_does_not_report_stale_exception_args(pooled_interpreter):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=r"ValueError: \['old'\]"):
+        interpreter.execute("raise ValueError('old')")
+    with pytest.raises(CodeExecutionError, match="BigInt") as exc_info:
+        interpreter.execute("1 << 100")
+    assert "old" not in str(exc_info.value)
+    assert interpreter.execute("2 + 2") == 4
+
+
 def test_generated_exception_name_cannot_spoof_interpreter_failure(pooled_interpreter):
     interpreter = pooled_interpreter
     with pytest.raises(CodeExecutionError, match="CodeInterpreterError"):
@@ -1801,7 +1830,8 @@ def test_id_less_protocol_errors_are_terminal():
         interpreter._handle_out_of_band_message(parse_error, "during test")
 
 
-def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
+@pytest.mark.parametrize("noise", ["", " \t", "not-json"])
+def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch, noise):
     """#10165: an id-less async error arriving ahead of the real response (the
     wire trace an unhandled rejection produces) must not be mistaken for it."""
     request_id = "a" * 32
@@ -1816,8 +1846,15 @@ def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
         def poll(self):
             return None
 
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
     interpreter = PythonInterpreter()
     interpreter.deno_process = FakeDeno([
+        noise,
         json.dumps({"jsonrpc": "2.0", "error": {"code": -32007, "message": "Unhandled async error: PythonError"}, "id": None}),
         json.dumps({"jsonrpc": "2.0", "result": {"output": "ok\n"}, "id": request_id}),
     ])

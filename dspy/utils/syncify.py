@@ -1,4 +1,3 @@
-import asyncio
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -15,6 +14,8 @@ def run_async(coro):
     alternative loops such as uvloop. Follow the same fail-fast contract as
     `dspy.Tool` and direct the caller to the native async path instead.
     """
+    import asyncio
+
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

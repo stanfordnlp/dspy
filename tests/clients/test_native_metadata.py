@@ -1,6 +1,7 @@
 """Metadata loading, native capability decisions, and provider token accounting."""
 
 import json
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -213,10 +214,14 @@ def test_anthropic_cache_is_part_of_canonical_input(token_rates):
     assert cost == pytest.approx(100 * 3e-6 + 40 * 3e-7 + 20 * 3.75e-6 + 30 * 1.5e-5)
 
 
-def test_gemini_reasoning_is_part_of_canonical_output(token_rates):
+@pytest.mark.parametrize("served_tier", [None, "unspecified"])
+def test_gemini_reasoning_is_part_of_canonical_output(token_rates, served_tier):
     response = answer("gemini-2.5-flash", input_tokens=100, output_tokens=40, reasoning_tokens=10)
-    cost, _ = estimate_cost(response, provider="gemini", requested_model=response.model)
+    if served_tier is not None:
+        response = replace(response, provider_data={"usageMetadata": {"serviceTier": served_tier}})
+    cost, details = estimate_cost(response, provider="gemini", requested_model=response.model)
     assert cost == pytest.approx(100 * 3e-7 + 40 * 2.5e-6)
+    assert details["kind"] == "estimate"
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])

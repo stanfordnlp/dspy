@@ -1,14 +1,17 @@
 import logging
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from dspy._lazy import exports
 from dspy.clients._litellm import get_litellm
-from dspy.clients.base_lm import BaseLM, inspect_history
 from dspy.clients.cache import Cache
-from dspy.clients.embedding import Embedder
-from dspy.clients.lm import LM
-from dspy.clients.provider import Provider, TrainingJob
 from dspy.utils.caching import default_cache_dir
+
+if TYPE_CHECKING:
+    from dspy.clients.base_lm import BaseLM, inspect_history
+    from dspy.clients.embedding import Embedder
+    from dspy.clients.lm import LM
+    from dspy.clients.provider import Provider, TrainingJob
 
 logger = logging.getLogger(__name__)
 
@@ -109,14 +112,16 @@ def disable_litellm_logging():
     litellm._dspy_logging_configured = True
     configure_litellm_logging("ERROR")
 
-__all__ = [
-    "BaseLM",
-    "LM",
-    "Provider",
-    "TrainingJob",
-    "inspect_history",
-    "Embedder",
-    "enable_litellm_logging",
-    "disable_litellm_logging",
-    "configure_cache",
-]
+
+__all__, __getattr__, __dir__ = exports(
+    globals(),
+    {
+        "dspy.clients.base_lm": "BaseLM inspect_history",
+        "dspy.clients.lm": "LM",
+        "dspy.clients.provider": "Provider TrainingJob",
+        "dspy.clients.embedding": "Embedder",
+    },
+    submodules="backend_selection base_lm call_context call_result capabilities embedding engines errors lm lm15_boundary "
+    "model_metadata openai provider requests utils_finetune",
+)
+__all__ += ["enable_litellm_logging", "disable_litellm_logging", "configure_cache"]
