@@ -34,7 +34,7 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
-## 3.5.1 (release pending)
+## 3.5.1 (2026-12-18)
 
 This patch removes `orjson` from DSPy's direct dependencies and raises the managed Deno runtime minimum to include a V8 security fix.
 
