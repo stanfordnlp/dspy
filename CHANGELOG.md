@@ -36,6 +36,13 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ## 3.5.1 (release pending)
 
+This patch removes `orjson` from DSPy's direct dependencies and raises the managed Deno runtime minimum to include a V8 security fix.
+
+### Dependencies
+
+- `orjson` is no longer a direct dependency; DSPy now uses standard-library JSON serialization. ([#11093](https://github.com/stanfordnlp/dspy/pull/11093))
+- The `deno` extra now requires `deno>=2.9.9,<3.0.0` (was `>=2.4.5`), and release builds use [Deno 2.9.9](https://github.com/denoland/deno/releases/tag/v2.9.9). Its V8 includes the [upstream `JSON.parse` fix](https://chromium.googlesource.com/v8/v8/+/c00d450dc6098c50b94569ec8ae8a5c0ca77cb7f) for the memory-corruption flaw described in the [Node.js CVE-2026-143945 advisory](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). `dspy.PythonInterpreter` executes generated code under Deno; update any separately installed Deno runtime too. ([#11138](https://github.com/stanfordnlp/dspy/pull/11138))
+
 ### Changed Defaults & Behavior
 
 - Callback end handlers (`on_*_end`) now run in reverse order of start handlers (LIFO) so callbacks that set and reset `contextvars` unwind cleanly. Callbacks run across three tiers: process-wide callbacks registered with `dspy.utils.register_callback()`, global callbacks (`dspy.configure` / `dspy.context`), and local component callbacks. `dspy.retrievers.Embeddings` and `dspy.ColBERTv2` now trigger module callbacks, and `dspy.Embedder` triggers `on_embedding_start` / `on_embedding_end`. ([#11071](https://github.com/stanfordnlp/dspy/pull/11071))
@@ -47,11 +54,6 @@ Add entries under the subsections below, creating a subsection if needed:
 
 - Disk-cache keys for tested small finite floats such as `temperature=0.00001` again match 3.5.0 after the `orjson` removal, so existing entries are reused instead of silently repeating inference. Non-finite numbers and very large integers serialize differently and can change cache behavior. ([#11093](https://github.com/stanfordnlp/dspy/pull/11093), [#11141](https://github.com/stanfordnlp/dspy/pull/11141))
 - Incompatible pickled disk-cache entries are now deleted and treated as misses instead of breaking subsequent calls; affected results will be recomputed. ([#11079](https://github.com/stanfordnlp/dspy/pull/11079))
-
-### Dependencies
-
-- `orjson` is no longer a direct dependency; DSPy now uses standard-library JSON serialization. ([#11093](https://github.com/stanfordnlp/dspy/pull/11093))
-- The `deno` extra now requires `deno>=2.9.9,<3.0.0` (was `>=2.4.5`). Deno 2.9.9 is the first build whose V8 includes the upstream fix for the `JSON.parse` memory corruption behind CVE-2026-143945, which is reachable from code running in `dspy.PythonInterpreter`. ([#11138](https://github.com/stanfordnlp/dspy/pull/11138))
 
 ## Earlier Releases
 
