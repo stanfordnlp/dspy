@@ -59,7 +59,7 @@ dev = [
     "pytest-xdist>=3.5.0",
     "pytest-codspeed>=5.1.0,<6",  # tests/benchmarks
     "ruff>=0.3.0",
-    "ty==0.0.89",
+    "ty==0.0.96",
     "pre-commit>=3.7.0",
     "virtualenv>=21.14.12",  # seed pre-commit environments with pip>=26.2.2
     "pillow>=10.1.0",
