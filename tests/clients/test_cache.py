@@ -629,3 +629,23 @@ def test_import_dspy_does_not_build_the_default_cache():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False", "`import dspy` built the default cache"
+
+
+def test_cache_key_keeps_non_finite_floats_distinct(cache):
+    """dumps() writes non-finite floats as null, so the key must not collapse them
+    into None: a callable can tell threshold=inf from threshold=None."""
+    keys = {
+        cache.cache_key({"threshold": value})
+        for value in (None, float("nan"), float("inf"), float("-inf"))
+    }
+
+    assert len(keys) == 4
+
+
+def test_cache_key_keeps_nested_non_finite_floats_distinct(cache):
+    keys = {
+        cache.cache_key({"options": [1.0, value]})
+        for value in (None, float("nan"), float("inf"), float("-inf"))
+    }
+
+    assert len(keys) == 4
