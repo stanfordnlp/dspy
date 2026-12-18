@@ -3,8 +3,27 @@ import datetime
 import enum
 import functools
 import json
+import re
 import uuid
 from typing import Any
+
+# Python formats floats with |x| < 1e-4 in scientific notation with a leading zero on
+# single-digit negative exponents (e-05..e-09). orjson formats 1e-5 <= |x| < 1e-4 in
+# fixed decimal (0.00001) and omits the leading zero for e-6..e-9. Matching JSON string
+# tokens first keeps literal "1e-05" text inside strings untouched.
+_JSON_STRING_OR_SMALL_FLOAT = re.compile(r'"(?:[^"\\]+|\\.)*"|(-?\d+(?:\.\d+)?)e-0([5-9])(?!\d)')
+
+
+def _format_small_float(match: re.Match[str]) -> str:
+    mantissa = match.group(1)
+    if mantissa is None:
+        return match.group(0)
+    exponent = match.group(2)
+    if exponent == "5":
+        if mantissa.startswith("-"):
+            return f"-0.0000{mantissa[1:].replace('.', '')}"
+        return f"0.0000{mantissa.replace('.', '')}"
+    return f"{mantissa}e-{exponent}"
 
 
 def _sorted(obj: Any) -> Any:
@@ -33,13 +52,16 @@ def dumps(obj: Any, *, indent: int | None = None, sort_keys: bool = False) -> st
     """Serialize `obj` to JSON the way DSPy did with orjson.
 
     Output is compact (or indented with `indent`), keeps non-ASCII characters as-is, and serializes
-    datetimes, dates, times, UUIDs, enums, and dataclasses like orjson did. Cache keys hash this
-    output, so changing its format invalidates existing caches.
+    datetimes, dates, times, UUIDs, enums, dataclasses, and small-exponent floats like orjson did.
+    Cache keys hash this output, so changing its format invalidates existing caches.
     """
-    return json.dumps(
+    result = json.dumps(
         _sorted(obj) if sort_keys else obj,
         ensure_ascii=False,
         indent=indent,
         separators=None if indent else (",", ":"),
         default=functools.partial(_default, sort_keys=sort_keys),
     )
+    if "e-0" in result:
+        return _JSON_STRING_OR_SMALL_FLOAT.sub(_format_small_float, result)
+    return result
