@@ -23,10 +23,6 @@ Active deprecations with planned removal versions:
 - `dspy.ReActV2` (deprecated in 3.5): migrate directly to `dspy.ReAct`.
 - `dspy.TwoStepAdapter` (deprecated in 3.5): replace with `dspy.JSONAdapter()` for models supporting structured outputs or `dspy.XMLAdapter()` otherwise, and re-evaluate prompts that relied on a separate extraction LM.
 
-### DSPy 4.0
-
-- `dspy.BootstrapFewShotWithOptuna` (deprecated in 3.6): use `dspy.BootstrapFewShotWithRandomSearch` for demo search, or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning (neither reproduces choosing one demo per predictor from a single bootstrapped program). ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
-
 ## Unreleased
 
 <!--
@@ -49,10 +45,6 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 
 - The `deno` extra now requires `deno>=2.9.9,<3.0.0` (was `>=2.4.5`). Deno 2.9.9 is the first build whose V8 includes the upstream fix for the `JSON.parse` memory corruption behind CVE-2026-143945, which is reachable from code running in `dspy.PythonInterpreter`.
-
-### Deprecations
-
-- `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
 
 ## Earlier Releases
 
