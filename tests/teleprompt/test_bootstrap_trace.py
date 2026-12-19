@@ -135,6 +135,65 @@ def test_chain_of_thought_parse_failure_is_captured(adapter, response, format_fa
     assert result["trace"] == [(program.predict, {"question": "2+2?"}, prediction)]
 
 
+@pytest.mark.parametrize("wrapper", [None, dspy.BestOfN, dspy.Refine])
+def test_parse_failure_is_attributed_to_the_failing_predictor(wrapper):
+    class Step(dspy.Signature):
+        question: str = dspy.InputField()
+        language: str = dspy.InputField(default="en")
+        answer: str = dspy.OutputField()
+
+    class TwoSteps(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = dspy.Predict(Step)
+            self.second = self.first.deepcopy()
+            if wrapper:
+                self.second = wrapper(self.second, N=2, fail_count=1, reward_fn=lambda *_: 1, threshold=1)
+
+        def forward(self, question):
+            return self.second(question=self.first(question=question).answer, config={"temperature": 0.5})
+
+    program = TwoSteps()
+    adapter = dspy.ChatAdapter(use_json_adapter_fallback=False)
+    lm = DummyLM([{"answer": "4"}, {}, {}], adapter=adapter)
+
+    with dspy.context(lm=lm, adapter=adapter):
+        data = bootstrap_trace_data(
+            program=program,
+            dataset=[Example(question="2+2?", answer="4").with_inputs("question")],
+            num_threads=1,
+            raise_on_error=False,
+            capture_failed_parses=True,
+        )
+
+    assert data[0]["trace"][1][0] is (program.second.module if wrapper else program.second)
+    assert data[0]["trace"][1][1] == {"question": "4", "language": "en"}
+
+
+def test_root_predict_parse_failure_with_signature_override():
+    program = dspy.Predict("question -> answer")
+    override = dspy.Signature("text -> result")
+    example = Example(text="hello", signature=override).with_inputs("text", "signature")
+    adapter = dspy.ChatAdapter(use_json_adapter_fallback=False)
+    with dspy.context(lm=DummyLM([{}], adapter=adapter), adapter=adapter):
+        data = bootstrap_trace_data(program=program, dataset=[example], num_threads=1, capture_failed_parses=True)
+    assert data[0]["trace"][0][:2] == (program, {"text": "hello"})
+
+
+def test_failed_refine_retry_includes_the_hint():
+    adapter = dspy.ChatAdapter(use_json_adapter_fallback=False)
+    predict = dspy.Predict("question -> answer")
+    predict.lm = DummyLM({"hint_": {}, "hello": {"answer": "wrong"}}, adapter=adapter)
+    program = dspy.Refine(predict, N=3, fail_count=1, reward_fn=lambda *_: 0, threshold=1)
+    feedback = DummyLM([{"discussion": "retry", "advice": {"self": "try again"}}], adapter=adapter)
+    with dspy.context(lm=feedback, adapter=adapter):
+        data = bootstrap_trace_data(
+            program=program, dataset=[Example(question="hello").with_inputs("question")],
+            num_threads=1, capture_failed_parses=True,
+        )
+    assert data[0]["trace"][-1][1] == {"question": "hello", "hint_": "try again"}
+
+
 def test_bootstrap_trace_data_passes_callback_metadata(monkeypatch):
     from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
 

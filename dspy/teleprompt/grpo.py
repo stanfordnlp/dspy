@@ -388,9 +388,6 @@ class GRPO(FinetuneTeleprompter):
                     data_dict["example_ind"] = example_ind_in_subsample
                     trace_data[example_ind_in_subsample][tind].append(data_dict)
 
-            # The trace_data for examples with FailedPrediction cases will have the signature at index 0, instead of the predictor
-            # We need to replace the signature with the predictor
-
             # At this point, trace_data: list[example_idx -> list[teacher_idx -> [num_samples_per_input * Dict(example, prediction, trace, example_ind, score)]]]
             # Shape of trace is: [dspy_module_invocation_idx -> Tuple[Predictor, PredictorInputs, Prediction]]
             self.validate_trace_data_and_log_issues(
@@ -470,28 +467,32 @@ class GRPO(FinetuneTeleprompter):
                             # dealing with the message formatting ourselves.
                             from dspy.adapters.base import prompt_to_openai_messages
 
+                            # Group by the original predictor, but render each call with its effective signature.
+                            output = trace_instance[2]
+                            source = output if isinstance(output, FailedPrediction) else output.completions
+                            signature = getattr(source, "signature", None) or predictor.signature
                             inp_messages = prompt_to_openai_messages(adapter.format(
-                                signature=trace_instance[0].signature,
+                                signature=signature,
                                 inputs=trace_instance[1],
                                 demos=[] # TODO: Add support for demos
                             ))
 
-                            if isinstance(trace_instance[2], FailedPrediction):
-                                score = trace_instance[2].format_reward if trace_instance[2].format_reward is not None else self.format_failure_score
+                            if isinstance(output, FailedPrediction):
+                                score = output.format_reward if output.format_reward is not None else self.format_failure_score
                                 example_training_data[group_idx].append({
                                     "messages": inp_messages,
                                     "completion": {
                                         "role": "assistant",
-                                        "content": trace_instance[2].completion_text,
+                                        "content": output.completion_text,
                                     },
                                     "reward": float(score),
                                 })
                                 logger.warning(f"Adding a format failure example to the training data for predictor {pred_id} and example {example_ind}.")
                             else:
                                 all_messages = adapter.format_finetune_data(
-                                    signature=trace_instance[0].signature,
+                                    signature=signature,
                                     inputs=trace_instance[1],
-                                    outputs=trace_instance[2],
+                                    outputs=output,
                                     demos=[] # TODO: Add support for demos
                                 )["messages"]
 
