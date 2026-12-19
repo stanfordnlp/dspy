@@ -1,8 +1,33 @@
 import pytest
 
+import dspy
 from dspy.datasets.dataloader import DataLoader
 
 pytestmark = pytest.mark.extra
+
+
+def _examples(n: int) -> list[dspy.Example]:
+    return [dspy.Example(x=i) for i in range(n)]
+
+
+@pytest.mark.parametrize("size", [-1, 100, True, -0.5, 1.5])
+@pytest.mark.parametrize("argument", ["train_size", "test_size"])
+def test_train_test_split_rejects_invalid_sizes(argument: str, size: int | float) -> None:
+    kwargs = {"train_size": 5, argument: size}
+    with pytest.raises(ValueError, match=f"Invalid `{argument}`"):
+        DataLoader().train_test_split(_examples(10), **kwargs)
+
+
+def test_train_test_split_accepts_boundary_integer_sizes() -> None:
+    examples = _examples(10)
+    for train_size, test_size in [(0, None), (10, None), (0, 10), (5, 5)]:
+        split = DataLoader().train_test_split(examples, train_size=train_size, test_size=test_size)
+        assert len(split["train"]) + len(split["test"]) == 10
+
+
+def test_train_test_split_rejects_invalid_size_types() -> None:
+    with pytest.raises(ValueError, match="Invalid `train_size`"):
+        DataLoader().train_test_split(_examples(10), train_size="5")
 
 
 def test_from_pandas_preserves_integer_values_with_float_columns():
