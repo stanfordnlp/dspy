@@ -10,6 +10,9 @@ Learn how to manage conversation history in DSPy applications.
 ### [Building AI Agents with DSPy](../customer_service_agent/index.ipynb)
 Learn to create intelligent agents that can handle complex customer service scenarios. This tutorial shows how to build agents that can understand context, maintain conversation state, and provide helpful responses.
 
+### [Multi-Turn Agents with ReAct](../multi_turn_agents/index.md)
+Build an agent that negotiates over several turns with `dspy.ReAct`. This tutorial compares two ways to connect an agent to a conversation, evaluates it with repeated runs, and optimizes it with GEPA, including rewriting the whole agent program with `dspy.Flex`.
+
 ### [Building AI Applications by Customizing DSPy Modules](../custom_module/index.ipynb)
 Discover how to create custom DSPy modules tailored to your specific needs. Learn the patterns for building reusable, composable components that can be shared across different applications.
 
