@@ -145,6 +145,29 @@ def test_embeddings_with_scores_basic_search():
     assert result.scores == pytest.approx([1.0, 0.0])
 
 
+@pytest.mark.parametrize("scale", [1e-5, 1024.0])
+def test_embeddings_with_scores_normalizes_float16_vectors(scale):
+    corpus = ["orthogonal", "zero", "matching"]
+    vectors = {
+        "orthogonal": [0, scale],
+        "zero": [0, 0],
+        "matching": [scale, 0],
+        "query": [scale, 0],
+    }
+
+    def embedder(texts):
+        return np.array([vectors[text] for text in texts], dtype=np.float16)
+
+    retriever = EmbeddingsWithScores(corpus=corpus, embedder=embedder, k=3)
+    with retriever.search_fn:
+        result = retriever("query")
+
+    assert result.passages[0] == "matching"
+    assert dict(zip(result.passages, result.scores, strict=True)) == pytest.approx(
+        {"orthogonal": 0.0, "zero": 0.0, "matching": 1.0}
+    )
+
+
 def test_embeddings_with_scores_save_load():
     corpus = dummy_corpus()
     original_retriever = EmbeddingsWithScores(
