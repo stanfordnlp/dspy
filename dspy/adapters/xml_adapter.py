@@ -1,3 +1,4 @@
+import json
 import re
 import types
 import xml.etree.ElementTree as ET
@@ -28,6 +29,12 @@ from dspy.utils.exceptions import AdapterParseError
 _compile_xml_pattern = lru_cache(maxsize=128)(regex.compile)
 _xml_whitespace = re.compile(r"\s*")
 _xml_newline = re.compile(r"[ \t]*\r?\n")
+_SCALAR_TYPE_ADAPTERS: dict[str, TypeAdapter[Any]] = {
+    "boolean": TypeAdapter(bool),
+    "integer": TypeAdapter(int),
+    "number": TypeAdapter(float),
+}
+_SCHEMA_META_KEYS = frozenset({"title", "description", "default", "examples"})
 _literal_field = re.compile(r"<([A-Za-z_][\w.-]*)>(?:\n([^<]*)\n|([^<\r\n]*))</\1>(?:\n\s*|\Z)", re.ASCII)
 
 
@@ -247,7 +254,16 @@ class XMLAdapter(ChatAdapter):
     def _schemas(cls, schema: dict, definitions: dict, child: str | None = None, index: int = 0) -> list[dict]:
         schema = definitions.get(schema.get("$ref", "").rsplit("/", 1)[-1], schema)
         if choices := schema.get("anyOf", schema.get("oneOf")):
-            return [s for branch in choices for s in cls._schemas(branch, definitions, child, index)]
+            cache: dict[int, str] = {}
+            seen: set[str] = set()
+            result: list[dict] = []
+            for branch in choices:
+                for sub in cls._schemas(branch, definitions, child, index):
+                    key = cls._schema_key(sub, cache)
+                    if key not in seen:
+                        seen.add(key)
+                        result.append(sub)
+            return result
         if child is None:
             return [schema]
         if schema.get("type") == "array":
@@ -305,27 +321,319 @@ class XMLAdapter(ChatAdapter):
 
         return cls._value_to_xml(example(schema), tag)
 
+    @staticmethod
+    def _resolve_ref(schema: dict, definitions: dict, seen: set[str] | None = None) -> dict:
+        visited = set() if seen is None else seen
+        while (ref := schema.get("$ref", "").rsplit("/", 1)[-1]) and ref in definitions and ref not in visited:
+            visited.add(ref)
+            schema = definitions[ref]
+        return schema
+
     @classmethod
-    def _elements_to_value(cls, elements: list[ET.Element], schema: dict, definitions: dict) -> Any:
-        schema = definitions.get(schema.get("$ref", "").rsplit("/", 1)[-1], schema)
-        coerce_literal = True
+    def _normalize_schema_for_key(cls, node: Any) -> Any:
+        if isinstance(node, dict):
+            result = {}
+            for key, item in node.items():
+                if key in _SCHEMA_META_KEYS:
+                    continue
+                if key in ("properties", "$defs") and isinstance(item, dict):
+                    result[key] = {name: cls._normalize_schema_for_key(sub) for name, sub in item.items()}
+                elif key in ("const", "enum", "discriminator"):
+                    result[key] = item
+                else:
+                    result[key] = cls._normalize_schema_for_key(item)
+            return result
+        if isinstance(node, list):
+            return [cls._normalize_schema_for_key(item) for item in node]
+        return node
+
+    @classmethod
+    def _schema_key(cls, schema: dict, cache: dict[int, str]) -> str:
+        schema_id = id(schema)
+        if (key := cache.get(schema_id)) is None:
+            key = json.dumps(cls._normalize_schema_for_key(schema), sort_keys=True, separators=(",", ":"))
+            cache[schema_id] = key
+        return key
+
+    @classmethod
+    def _matches_schema(
+        cls,
+        value: Any,
+        schema: dict,
+        definitions: dict,
+        *,
+        _seen_refs: frozenset[str] = frozenset(),
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool] | None = None,
+        _schema_keys: dict[int, str] | None = None,
+    ) -> bool:
+        if _match_cache is None or _schema_keys is None:
+            return cls._matches_schema_uncached(
+                value, schema, definitions, _seen_refs=_seen_refs, _match_cache={}, _schema_keys={}
+            )
+        cache_key = (id(value), cls._schema_key(schema, _schema_keys), _seen_refs)
+        if (cached := _match_cache.get(cache_key)) is not None:
+            return cached
+        result = cls._matches_schema_uncached(
+            value, schema, definitions, _seen_refs=_seen_refs, _match_cache=_match_cache, _schema_keys=_schema_keys
+        )
+        _match_cache[cache_key] = result
+        return result
+
+    @classmethod
+    def _matches_schema_uncached(
+        cls,
+        value: Any,
+        schema: dict,
+        definitions: dict,
+        *,
+        _seen_refs: frozenset[str],
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool],
+        _schema_keys: dict[int, str],
+    ) -> bool:
+        visited = set(_seen_refs)
+        schema = cls._resolve_ref(schema, definitions, visited)
+        seen_refs = frozenset(visited)
+        if "$ref" in schema:
+            return False
+        if choices := schema.get("anyOf", schema.get("oneOf")):
+            return any(
+                cls._matches_schema(
+                    value,
+                    branch,
+                    definitions,
+                    _seen_refs=seen_refs,
+                    _match_cache=_match_cache,
+                    _schema_keys=_schema_keys,
+                )
+                for branch in choices
+            )
+        if "const" in schema or "enum" in schema:
+            allowed = schema["enum"] if "enum" in schema else [schema["const"]]
+            if any(value == option and type(value) is type(option) for option in allowed):
+                return True
+            if isinstance(value, str):
+                try:
+                    parse_value(value, Literal[tuple(allowed)])
+                    return True
+                except (ValueError, TypeError):
+                    return False
+            return False
+        schema_type = schema.get("type")
+        if schema_type is None:
+            return True
+        if schema_type == "null":
+            return value is None
+        if schema_type == "string":
+            return isinstance(value, str)
+        if schema_type in _SCALAR_TYPE_ADAPTERS:
+            if schema_type != "boolean" and isinstance(value, bool):
+                return False
+            try:
+                _SCALAR_TYPE_ADAPTERS[schema_type].validate_python(value, strict=False)
+                return True
+            except ValueError:
+                return False
+        if schema_type == "array":
+            if not isinstance(value, list):
+                return False
+            if (min_items := schema.get("minItems")) is not None and len(value) < min_items:
+                return False
+            if (max_items := schema.get("maxItems")) is not None and len(value) > max_items:
+                return False
+            prefix = schema.get("prefixItems", [])
+            rest = schema.get("items", {})
+            for i, item in enumerate(value):
+                item_schema = prefix[i] if i < len(prefix) else rest
+                if item_schema is False or (
+                    isinstance(item_schema, dict)
+                    and not cls._matches_schema(
+                        item, item_schema, definitions, _match_cache=_match_cache, _schema_keys=_schema_keys
+                    )
+                ):
+                    return False
+            return True
+        if schema_type == "object":
+            if not isinstance(value, dict):
+                return False
+            if not set(schema.get("required", ())) <= value.keys():
+                return False
+            properties = schema.get("properties", {})
+            additional = schema.get("additionalProperties", True)
+            for key, item in value.items():
+                if key in properties:
+                    prop_schema = properties[key]
+                elif additional is False:
+                    return False
+                elif isinstance(additional, dict):
+                    prop_schema = additional
+                else:
+                    continue
+                if not cls._matches_schema(
+                    item, prop_schema, definitions, _match_cache=_match_cache, _schema_keys=_schema_keys
+                ):
+                    return False
+            return True
+        return True
+
+    @classmethod
+    def _elements_to_value(
+        cls,
+        elements: list[ET.Element],
+        schema: dict,
+        definitions: dict,
+        *,
+        _coerce_literal: bool = True,
+        _seen_refs: frozenset[str] = frozenset(),
+        _value_cache: dict[tuple[tuple[int, ...], str, bool, frozenset[str]], tuple[bool, Any]] | None = None,
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool] | None = None,
+        _schema_keys: dict[int, str] | None = None,
+    ) -> Any:
+        if _value_cache is None:
+            _value_cache = {}
+        if _match_cache is None:
+            _match_cache = {}
+        if _schema_keys is None:
+            _schema_keys = {}
+        # Cache conversions and schema checks per parse so recursive unions stay linear across branches.
+        cache_key = (
+            tuple(id(el) for el in elements),
+            cls._schema_key(schema, _schema_keys),
+            _coerce_literal,
+            _seen_refs,
+        )
+        if (cached := _value_cache.get(cache_key)) is not None:
+            ok, payload = cached
+            if ok:
+                return payload
+            raise payload
+        try:
+            value = cls._elements_to_value_uncached(
+                elements,
+                schema,
+                definitions,
+                _coerce_literal=_coerce_literal,
+                _seen_refs=_seen_refs,
+                _value_cache=_value_cache,
+                _match_cache=_match_cache,
+                _schema_keys=_schema_keys,
+            )
+        except ValueError as err:
+            _value_cache[cache_key] = (False, err)
+            raise
+        _value_cache[cache_key] = (True, value)
+        return value
+
+    @classmethod
+    def _elements_to_value_uncached(
+        cls,
+        elements: list[ET.Element],
+        schema: dict,
+        definitions: dict,
+        *,
+        _coerce_literal: bool,
+        _seen_refs: frozenset[str],
+        _value_cache: dict[tuple[tuple[int, ...], str, bool, frozenset[str]], tuple[bool, Any]],
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool],
+        _schema_keys: dict[int, str],
+    ) -> Any:
+        visited = set(_seen_refs)
+        schema = cls._resolve_ref(schema, definitions, visited)
+        seen_refs = frozenset(visited)
+        choices = schema.get("anyOf", schema.get("oneOf"))
         if (
             len(elements) == 1
-            and (schema.get("type") == "null" or {"type": "null"} in schema.get("anyOf", []))
+            and (schema.get("type") == "null" or (choices is not None and {"type": "null"} in choices))
             and not list(elements[0])
             and elements[0].text is None
         ):
             return None
-        if choices := schema.get("anyOf", schema.get("oneOf")):
+        if choices:
             discriminator = schema.get("discriminator", {})
             tags = cls._group_children(elements[0]).get(discriminator.get("propertyName"), [])
             if len(tags) == 1 and (ref := discriminator.get("mapping", {}).get((tags[0].text or "").strip())):
-                return cls._elements_to_value(elements, {"$ref": ref}, definitions)
-            choices = [choice for choice in choices if choice.get("type") != "null"]
-            coerce_literal = len(choices) == 1  # Leave multi-branch scalar unions to annotation validation.
-            schema = choices[0]
-            if list(elements[0]):
-                schema = next((choice for choice in choices if choice.get("type") != "string"), schema)
+                return cls._elements_to_value(
+                    elements,
+                    {"$ref": ref},
+                    definitions,
+                    _coerce_literal=_coerce_literal,
+                    _seen_refs=seen_refs,
+                    _value_cache=_value_cache,
+                    _match_cache=_match_cache,
+                    _schema_keys=_schema_keys,
+                )
+            non_null = [choice for choice in choices if choice.get("type") != "null"]
+            if non_null:
+                coerce_literal = _coerce_literal and len(non_null) == 1
+                if list(elements[0]):
+                    non_string = [c for c in non_null if cls._resolve_ref(c, definitions).get("type") != "string"]
+                    candidates = non_string or non_null
+                    child_keys = cls._group_children(elements[0]).keys()
+                    # Prefer branches that declare all child tags, then typed mappings, preserving branch order.
+                    exact = [
+                        c
+                        for c in candidates
+                        if (resolved := cls._resolve_ref(c, definitions)).get("type") == "object"
+                        and resolved.get("properties")
+                        and child_keys <= resolved["properties"].keys()
+                    ]
+                    mappings = [
+                        c
+                        for c in candidates
+                        if (resolved := cls._resolve_ref(c, definitions)).get("type") == "object"
+                        and not resolved.get("properties")
+                        and isinstance(resolved.get("additionalProperties"), dict)
+                    ]
+                    prioritized = exact + mappings
+                    prioritized_ids = {id(c) for c in prioritized}
+                    ordered = prioritized + [c for c in candidates if id(c) not in prioritized_ids]
+                else:
+                    ordered = non_null
+                if len(ordered) == 1:
+                    return cls._elements_to_value(
+                        elements,
+                        ordered[0],
+                        definitions,
+                        _coerce_literal=coerce_literal,
+                        _seen_refs=seen_refs,
+                        _value_cache=_value_cache,
+                        _match_cache=_match_cache,
+                        _schema_keys=_schema_keys,
+                    )
+                first_value = None
+                has_value = False
+                last_error: ValueError | None = None
+                for candidate in ordered:
+                    try:
+                        value = cls._elements_to_value(
+                            elements,
+                            candidate,
+                            definitions,
+                            _coerce_literal=coerce_literal,
+                            _seen_refs=seen_refs,
+                            _value_cache=_value_cache,
+                            _match_cache=_match_cache,
+                            _schema_keys=_schema_keys,
+                        )
+                    except ValueError as err:
+                        last_error = err
+                        continue
+                    if cls._matches_schema(
+                        value,
+                        candidate,
+                        definitions,
+                        _seen_refs=seen_refs,
+                        _match_cache=_match_cache,
+                        _schema_keys=_schema_keys,
+                    ):
+                        return value
+                    if not has_value:
+                        first_value = value
+                        has_value = True
+                if has_value:
+                    return first_value
+                assert last_error is not None
+                raise last_error
+        coerce_literal = _coerce_literal
         if len(elements) > 1 and schema.get("type") not in ("array", None):
             raise ValueError("Repeated elements require a list field")
         if schema.get("type") == "array":
@@ -337,7 +645,14 @@ class XMLAdapter(ChatAdapter):
                 elements = items
             prefix = schema.get("prefixItems", [])
             return [
-                cls._elements_to_value([element], prefix[i] if i < len(prefix) else schema.get("items", {}), definitions)
+                cls._elements_to_value(
+                    [element],
+                    prefix[i] if i < len(prefix) else schema.get("items", {}),
+                    definitions,
+                    _value_cache=_value_cache,
+                    _match_cache=_match_cache,
+                    _schema_keys=_schema_keys,
+                )
                 for i, element in enumerate(elements)
             ]
         element = elements[0]
@@ -360,7 +675,14 @@ class XMLAdapter(ChatAdapter):
         if not isinstance(child_schema, dict):
             child_schema = {}
         return {
-            name: cls._elements_to_value(items, properties.get(name, child_schema), definitions)
+            name: cls._elements_to_value(
+                items,
+                properties.get(name, child_schema),
+                definitions,
+                _value_cache=_value_cache,
+                _match_cache=_match_cache,
+                _schema_keys=_schema_keys,
+            )
             for name, items in children.items()
         }
 

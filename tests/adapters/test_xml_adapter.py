@@ -1718,3 +1718,324 @@ def test_xml_adapter_missing_optional_output_fields_fall_back_to_defaults():
     adapter = XMLAdapter()
     parsed = adapter.parse(TestSignature, "<answer>Paris</answer>")
     assert parsed == {"answer": "Paris", "note": "No note", "maybe": None}
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_xml_adapter_resolves_refs_in_nested_optional_fields(compact):
+    from enum import Enum
+
+    class Priority(Enum):
+        LOW = 1
+        HIGH = 2
+
+    class TagList(pydantic.RootModel[list[str]]):
+        pass
+
+    class Details(pydantic.BaseModel):
+        tags: list[str]
+        score: int | None = None
+        metadata: dict[str, str] = {}
+
+    class MetaTD(TypedDict):
+        labels: list[str]
+        count: int | None
+
+    class DefaultsOnly(pydantic.BaseModel):
+        note: str = "default"
+
+    class Report(pydantic.BaseModel):
+        details: Details | None = None
+        empty_details: DefaultsOnly | None = None
+        priority: Priority | None = None
+        tag_list: TagList | None = None
+        meta: MetaTD | None = None
+        items: list[Details | None] = []
+
+    signature = dspy.Signature({"report": (Report, dspy.OutputField())})
+    expected = Report(
+        details=Details(tags=["a", "b"], score=None, metadata={}),
+        empty_details=DefaultsOnly(),
+        priority=Priority.HIGH,
+        tag_list=TagList(["x", "y"]),
+        meta={"labels": ["k1", "k2"], "count": None},
+        items=[Details(tags=["solo"], score=None), None, Details(tags=[], score=3)],
+    )
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+    wire = adapter.format_assistant_message_content(signature, {"report": expected})
+    if compact:
+        wire = wire.replace("\n", "")
+    lm = recording_lm([wire])
+    with dspy.context(lm=lm, adapter=adapter):
+        assert dspy.Predict(signature)().report == expected
+    assert len(lm.engine.requests) == 1
+
+    # Empty non-self-closed tags construct an all-default model rather than returning "" or None.
+    empty_default_wire = "<report><empty_details></empty_details></report>"
+    assert adapter.parse(signature, empty_default_wire)["report"] == Report(empty_details=DefaultsOnly())
+
+    # Empty non-self-closed tags for a model with required fields still fail validation.
+    with pytest.raises(dspy.utils.exceptions.AdapterParseError):
+        adapter.parse(signature, "<report><details></details></report>")
+
+
+def test_xml_adapter_resolves_optional_discriminated_union_and_nested_unions():
+    from typing import Annotated
+
+    class Cat(pydantic.BaseModel):
+        kind: Literal["cat"]
+        lives: int
+
+    class Dog(pydantic.BaseModel):
+        kind: Literal["dog"]
+        toys: list[str]
+
+    class Box(pydantic.BaseModel):
+        tags: list[str]
+
+    class ScalarLabels(pydantic.BaseModel):
+        labels: str
+
+    class ListLabels(pydantic.BaseModel):
+        labels: list[str]
+
+    class First(pydantic.BaseModel):
+        count: int
+
+    pet_type = Annotated[Cat | Dog, pydantic.Field(discriminator="kind")]
+
+    class Record(pydantic.BaseModel):
+        pet: pet_type | None = None
+        str_or_box: str | Box = "plain"
+        box_or_str: Box | str = "plain"
+        labels_choice: ScalarLabels | ListLabels
+        model_or_dict: First | dict[str, list[str]]
+
+    signature = dspy.Signature({"record": (Record, dspy.OutputField())})
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+
+    for expected in [
+        Record(
+            pet=Dog(kind="dog", toys=["ball", "rope"]),
+            str_or_box=Box(tags=["t1", "t2"]),
+            box_or_str="",
+            labels_choice=ListLabels(labels=["a", "b"]),
+            model_or_dict={"group": ["x", "y"]},
+        ),
+        Record(
+            pet=None,
+            str_or_box="plain text",
+            box_or_str=Box(tags=["only"]),
+            labels_choice=ScalarLabels(labels="single"),
+            model_or_dict=First(count=7),
+        ),
+    ]:
+        wire = adapter.format_assistant_message_content(signature, {"record": expected})
+        lm = recording_lm([wire])
+        with dspy.context(lm=lm, adapter=adapter):
+            assert dspy.Predict(signature)().record == expected
+        assert len(lm.engine.requests) == 1
+
+
+def test_xml_adapter_resolves_recursive_optional_model_with_lists():
+    class Node(pydantic.BaseModel):
+        label: str
+        tags: list[str]
+        next: "Node | None" = None
+
+    signature = dspy.Signature({"node": (Node, dspy.OutputField())})
+    expected = Node(
+        label="root",
+        tags=["a", "b"],
+        next=Node(label="leaf", tags=["c"], next=None),
+    )
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+    wire = adapter.format_assistant_message_content(signature, {"node": expected})
+    lm = recording_lm([wire])
+    with dspy.context(lm=lm, adapter=adapter):
+        assert dspy.Predict(signature)().node == expected
+    assert len(lm.engine.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_xml_adapter_optional_nested_model_preserves_following_stream():
+    class Item(pydantic.BaseModel):
+        tags: list[str]
+        score: int | None = None
+
+    class Wrapper(pydantic.BaseModel):
+        item: Item | None = None
+
+    signature = dspy.Signature({"wrapper": (Wrapper, dspy.OutputField()), "answer": (str, dspy.OutputField())})
+    wire = "<wrapper><item><tags><item>a</item><item>b</item></tags><score /></item></wrapper><answer>done</answer>"
+    program = dspy.streamify(dspy.Predict(signature), stream_listeners=[dspy.streaming.StreamListener("answer")])
+    with dspy.context(lm=recording_lm([wire]), adapter=XMLAdapter(use_json_adapter_fallback=False)):
+        chunks = [chunk async for chunk in program()]
+    assert chunks[-1].wrapper == Wrapper(item=Item(tags=["a", "b"], score=None))
+    assert chunks[-1].answer == "done"
+    assert "".join(chunk.chunk for chunk in chunks if isinstance(chunk, dspy.streaming.StreamResponse)) == "done"
+
+
+def test_xml_adapter_nested_union_falls_through_to_matching_later_branch():
+    class NumberList(pydantic.BaseModel):
+        value: list[int]
+
+    class TextValue(pydantic.BaseModel):
+        value: str
+
+    class IntValue(pydantic.BaseModel):
+        value: int
+
+    class RequiredList(pydantic.BaseModel):
+        value: list[str]
+        required_tag: str
+
+    class CatTag(pydantic.BaseModel):
+        kind: Literal["cat"]
+        items: list[str]
+
+    class DogTag(pydantic.BaseModel):
+        kind: Literal["dog"]
+        items: str
+
+    class Outer(pydantic.BaseModel):
+        choice: NumberList | TextValue
+        required_fallback: RequiredList | TextValue
+        literal_fallback: CatTag | DogTag
+
+    signature = dspy.Signature({"out": (Outer, dspy.OutputField())})
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+
+    # First branch (NumberList) parses <value> as ["later-branch-text"], which fails int validation,
+    # so parsing must fall through to TextValue rather than returning the mismatched list shape.
+    wire = (
+        "<out>"
+        "<choice><value>later-branch-text</value></choice>"
+        "<required_fallback><value>plain</value></required_fallback>"
+        "<literal_fallback><kind>dog</kind><items>bone</items></literal_fallback>"
+        "</out>"
+    )
+    assert adapter.parse(signature, wire)["out"] == Outer(
+        choice=TextValue(value="later-branch-text"),
+        required_fallback=TextValue(value="plain"),
+        literal_fallback=DogTag(kind="dog", items="bone"),
+    )
+
+    # When the first branch genuinely matches, branch order is preserved.
+    first_branch_wire = (
+        "<out>"
+        "<choice><value>42</value></choice>"
+        "<required_fallback><value><item>a</item><item>b</item></value><required_tag>ok</required_tag></required_fallback>"
+        "<literal_fallback><kind>cat</kind><items>yarn</items></literal_fallback>"
+        "</out>"
+    )
+    assert adapter.parse(signature, first_branch_wire)["out"] == Outer(
+        choice=NumberList(value=[42]),
+        required_fallback=RequiredList(value=["a", "b"], required_tag="ok"),
+        literal_fallback=CatTag(kind="cat", items=["yarn"]),
+    )
+
+    # Invalid input matching no branch still raises AdapterParseError.
+    class StrictOuter(pydantic.BaseModel):
+        choice: NumberList | IntValue
+
+    strict_sig = dspy.Signature({"out": (StrictOuter, dspy.OutputField())})
+    with pytest.raises(dspy.utils.exceptions.AdapterParseError):
+        adapter.parse(strict_sig, "<out><choice><value>not-a-number</value></choice></out>")
+
+
+@pytest.mark.parametrize("child_first", [False, True])
+def test_xml_adapter_recursive_union_avoids_exponential_backtracking(child_first, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    if child_first:
+
+        class NodeA(pydantic.BaseModel):
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch A child")
+            kind: Literal["a"]
+
+        class NodeB(pydantic.BaseModel):
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch B child")
+            kind: Literal["b"]
+    else:
+
+        class NodeA(pydantic.BaseModel):
+            kind: Literal["a"]
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch A child")
+
+        class NodeB(pydantic.BaseModel):
+            kind: Literal["b"]
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch B child")
+
+    NodeA.model_rebuild()
+    NodeB.model_rebuild()
+
+    def build_case(depth: int, root_kind: str = "b"):
+        expected_obj: NodeB | None = None
+        wire = "<root>"
+        for i in range(depth):
+            kind = root_kind if i == 0 else "b"
+            if root_kind == "b":
+                expected_obj = NodeB(kind="b", child=expected_obj)
+            wire += f"<kind>{kind}</kind><child>"
+        wire = wire.removesuffix("<child>") + "</child>" * (depth - 1) + "</root>"
+        return expected_obj, wire
+
+    def build_dict(depth: int, root_kind: str = "b"):
+        node: dict | None = None
+        for i in range(depth - 1, -1, -1):
+            kind = root_kind if i == 0 else "b"
+            node = {"kind": kind} if node is None else {"kind": kind, "child": node}
+        return node
+
+    signature = dspy.Signature({"root": (NodeA | NodeB, dspy.OutputField())})
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+    root_schema = pydantic.TypeAdapter(NodeA | NodeB).json_schema(by_alias=False)
+    definitions = root_schema.get("$defs", {})
+
+    convert_calls = 0
+    match_calls = 0
+    orig_convert = XMLAdapter._elements_to_value_uncached.__func__
+    orig_match = XMLAdapter._matches_schema_uncached.__func__
+
+    def count_convert(cls, *args, **kwargs):
+        nonlocal convert_calls
+        convert_calls += 1
+        return orig_convert(cls, *args, **kwargs)
+
+    def count_match(cls, *args, **kwargs):
+        nonlocal match_calls
+        match_calls += 1
+        return orig_match(cls, *args, **kwargs)
+
+    monkeypatch.setattr(XMLAdapter, "_elements_to_value_uncached", classmethod(count_convert))
+    monkeypatch.setattr(XMLAdapter, "_matches_schema_uncached", classmethod(count_match))
+
+    # Exercise deep chains directly against _elements_to_value so Pydantic's own
+    # undiscriminated-union validator does not dominate runtime.
+    deep = 25
+    _, deep_wire = build_case(deep)
+    deep_element = ET.fromstring(deep_wire)
+    assert adapter._elements_to_value([deep_element], root_schema, definitions) == build_dict(deep)
+    assert convert_calls < 10 * deep
+    assert match_calls < 10 * deep
+
+    _, invalid_deep_wire = build_case(deep, root_kind="c")
+    convert_calls = 0
+    match_calls = 0
+    invalid_element = ET.fromstring(invalid_deep_wire)
+    assert adapter._elements_to_value([invalid_element], root_schema, definitions) == build_dict(deep, root_kind="c")
+    assert convert_calls < 10 * deep
+    assert match_calls < 10 * deep
+
+    # End-to-end parse check at a depth where Pydantic validates quickly.
+    shallow = 8
+    expected_shallow, shallow_wire = build_case(shallow)
+    convert_calls = 0
+    match_calls = 0
+    assert adapter.parse(signature, shallow_wire)["root"] == expected_shallow
+    assert convert_calls < 10 * shallow
+    assert match_calls < 10 * shallow
+
+    _, invalid_shallow_wire = build_case(shallow, root_kind="c")
+    with pytest.raises(dspy.utils.exceptions.AdapterParseError):
+        adapter.parse(signature, invalid_shallow_wire)
