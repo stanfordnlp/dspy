@@ -803,3 +803,45 @@ def test_tool_observation_preserves_custom_type():
     ]
     assert len(images) == 2
     assert result.answer == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_react_tool_args_mutation_does_not_corrupt_history(mocker, use_async):
+    def append_tool(items, meta) -> str:
+        items.append("mutated")
+        meta["extra"] = 99
+        return f"count={len(items)}"
+
+    react = dspy.ReAct("question -> answer", tools=[append_tool])
+    mocker.patch.object(
+        react.react,
+        "aforward" if use_async else "forward",
+        side_effect=[
+            dspy.Prediction(
+                next_thought="Call append_tool",
+                tool_calls=dspy.ToolCalls.from_dict_list(
+                    [{"name": "append_tool", "args": {"items": ["orig"], "meta": {"k": 1}}}]
+                ),
+            ),
+            dspy.Prediction(
+                next_thought="Submit",
+                tool_calls=dspy.ToolCalls.from_dict_list(
+                    [{"name": "submit", "args": {"answer": "done"}}]
+                ),
+            ),
+        ],
+    )
+
+    if use_async:
+        result = await react.acall(question="test")
+    else:
+        result = react(question="test")
+
+    assert result.answer == "done"
+    recorded_tool_calls = result.history.messages[0]["tool_calls"]
+    recorded_call = recorded_tool_calls.tool_calls[0]
+    assert recorded_call.args == {"items": ["orig"], "meta": {"k": 1}}
+    recorded_result = recorded_tool_calls.tool_call_results.tool_call_results[0]
+    assert recorded_result.is_error is False
+    assert recorded_result.value == "count=2"
