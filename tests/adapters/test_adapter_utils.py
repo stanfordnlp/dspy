@@ -1,11 +1,14 @@
 # ruff: noqa: UP007
 
+import enum
 from typing import Literal, Optional, Union
 
 import pytest
 from pydantic import BaseModel
 
-from dspy.adapters.utils import get_annotation_name, parse_value
+from dspy import OutputField, Signature
+from dspy.adapters import ChatAdapter, JSONAdapter, XMLAdapter
+from dspy.adapters.utils import find_enum_member, get_annotation_name, parse_value
 
 
 class Profile(BaseModel):
@@ -130,3 +133,70 @@ def test_parse_value_json_repair():
 def test_get_annotation_name_pep604_union_matches_typing_union(pep604_annotation, typing_annotation, expected):
     assert get_annotation_name(typing_annotation) == expected
     assert get_annotation_name(pep604_annotation) == expected
+
+
+def test_find_enum_member_numeric_and_bool_strings():
+    class Priority(enum.Enum):
+        ZERO = 0
+        LOW = 1
+        HIGH = 2
+        NEG = -1
+
+    class IntPri(enum.IntEnum):
+        ONE = 1
+        TWO = 2
+
+    class AutoEnum(enum.Enum):
+        ALPHA = enum.auto()
+        BETA = enum.auto()
+
+    class FloatEnum(enum.Enum):
+        HALF = 0.5
+        FULL = 1.0
+
+    class BoolEnum(enum.Enum):
+        YES = True
+        NO = False
+
+    class MixedEnum(enum.Enum):
+        INT_ONE = 1
+        STR_ONE = "1"
+
+    assert find_enum_member(Priority, 1) is Priority.LOW
+    assert find_enum_member(Priority, "1") is Priority.LOW
+    assert find_enum_member(Priority, " 0 ") is Priority.ZERO
+    assert find_enum_member(Priority, "-1") is Priority.NEG
+    assert find_enum_member(Priority, "HIGH") is Priority.HIGH
+
+    assert parse_value("1", IntPri) is IntPri.ONE
+    assert parse_value("2", AutoEnum) is AutoEnum.BETA
+    assert parse_value("ALPHA", AutoEnum) is AutoEnum.ALPHA
+    assert parse_value("0.5", FloatEnum) is FloatEnum.HALF
+    assert parse_value("True", BoolEnum) is BoolEnum.YES
+    assert parse_value("False", BoolEnum) is BoolEnum.NO
+
+    # Preserve exact match precedence when both int and str forms exist
+    assert find_enum_member(MixedEnum, 1) is MixedEnum.INT_ONE
+    assert find_enum_member(MixedEnum, "1") is MixedEnum.STR_ONE
+
+    # Keep bool and int distinct (since bool is a subclass of int in Python)
+    for bad_int in (True, False, "True", "False", "3"):
+        with pytest.raises(ValueError):
+            find_enum_member(Priority, bad_int)
+
+    for bad_bool in (1, 0, "1", "0"):
+        with pytest.raises(ValueError):
+            find_enum_member(BoolEnum, bad_bool)
+
+
+def test_adapters_parse_int_valued_enum():
+    class Pri(enum.Enum):
+        LOW = 1
+        HIGH = 2
+
+    class Sig(Signature):
+        answer: Pri = OutputField()
+
+    assert ChatAdapter().parse(Sig, "[[ ## answer ## ]]\n1\n\n[[ ## completed ## ]]") == {"answer": Pri.LOW}
+    assert XMLAdapter().parse(Sig, "<answer>2</answer>") == {"answer": Pri.HIGH}
+    assert JSONAdapter().parse(Sig, '{"answer": 1}') == {"answer": Pri.LOW}
