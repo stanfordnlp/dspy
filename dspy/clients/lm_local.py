@@ -340,23 +340,28 @@ def wait_for_server(base_url: str, timeout: int | None = None) -> None:
         base_url: The base URL of the server (e.g. http://localhost:1234)
         timeout: Maximum time to wait in seconds. None means wait forever.
     """
-    start_time = time.time()
+    start_time = time.monotonic()
     while True:
         try:
             response = requests.get(
                 f"{base_url}/v1/models",
                 headers={"Authorization": "Bearer None"},
             )
-            if response.status_code == 200:
-                # A small extra sleep to ensure server is fully up.
-                time.sleep(5)
-                break
-
-            if timeout and (time.time() - start_time) > timeout:
-                raise TimeoutError("Server did not become ready within timeout period")
+            ready = response.status_code == 200
         except requests.exceptions.RequestException:
             # Server not up yet, wait and retry
-            time.sleep(1)
+            ready = False
+
+        if ready:
+            # A small extra sleep to ensure server is fully up.
+            time.sleep(5)
+            break
+
+        if timeout and (time.monotonic() - start_time) > timeout:
+            raise TimeoutError("Server did not become ready within timeout period")
+
+        # Poll once per second instead of spinning on an endpoint that answers with an error.
+        time.sleep(1)
 
 
 def encode_sft_example(example, tokenizer, max_seq_length):
