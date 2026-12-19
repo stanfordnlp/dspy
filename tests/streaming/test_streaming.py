@@ -1032,6 +1032,37 @@ async def test_stream_listener_allow_reuse(adapter):
 
 
 @pytest.mark.anyio
+async def test_stream_listener_streams_on_every_top_level_call():
+    # Regression for #8425: a default listener (allow_reuse=False) must stream on every call, not only the first.
+    program = dspy.streamify(
+        dspy.Predict("question->answer"),
+        stream_listeners=[dspy.streaming.StreamListener(signature_field_name="answer")],
+    )
+
+    async def gpt_4o_mini_stream(*args, **kwargs):
+        chunks = ["[[", " ##", " answer", " ##", " ]]\n\n", "Hello", " world", "\n\n[[ ##", " completed", " ##", " ]]"]
+        for content in chunks:
+            yield ModelResponseStream(model="gpt-4o-mini", choices=[StreamingChoices(delta=Delta(content=content))])
+
+    stream_generators = [gpt_4o_mini_stream, gpt_4o_mini_stream]
+
+    async def completion_side_effect(*args, **kwargs):
+        return stream_generators.pop(0)()
+
+    messages = []
+    with patch_streaming(side_effect=completion_side_effect):
+        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.ChatAdapter()):
+            for _ in range(2):
+                chunks = []
+                async for value in program(question="Say hello"):
+                    if isinstance(value, dspy.streaming.StreamResponse):
+                        chunks.append(value.chunk)
+                messages.append("".join(chunks))
+
+    assert messages == ["Hello world", "Hello world"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("adapter", [None, dspy.XMLAdapter()], ids=["default", "explicit-xml"])
 async def test_stream_listener_returns_correct_chunk_xml_adapter(adapter):
     class MyProgram(dspy.Module):

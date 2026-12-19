@@ -210,6 +210,9 @@ def streamify(
             raise leaf from None
 
     async def _stream_program(args, kwargs):
+        # Listeners are built once at wrap time; each top-level call starts from a clean state.
+        for listener in stream_listeners:
+            listener._reset()
         send_stream, receive_stream = anyio.create_memory_object_stream(16)
         async with anyio.create_task_group() as tg, send_stream, receive_stream:
             tg.start_soon(generator, args, kwargs, send_stream)
