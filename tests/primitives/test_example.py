@@ -154,6 +154,24 @@ def test_example_with_inputs_empty_template_allowed():
     assert filled.labels().toDict() == {"answer": "4"}
 
 
+def test_example_with_inputs_mixed_type_keys():
+    """with_inputs() works with non-string/integer column labels (e.g., from pandas)."""
+    # Simulate pandas DataFrame with mixed-type column names
+    # (using dict constructor since kwargs must be strings)
+    example = Example({"question": "What is 2+2?", "answer": "4", 123: "numeric_key", "normal": "value"})
+
+    # Should work without crashing on startswith or sorted
+    ex_with_inputs = example.with_inputs("question")
+
+    assert ex_with_inputs._input_keys == {"question"}
+    assert ex_with_inputs.inputs().toDict() == {"question": "What is 2+2?"}
+    # Labels should include all non-input fields (including numeric key)
+    labels = ex_with_inputs.labels().toDict()
+    assert labels["answer"] == "4"
+    assert labels[123] == "numeric_key"
+    assert labels["normal"] == "value"
+
+
 def test_example_inputs_labels():
     example = Example(a=1, b=2).with_inputs("a")
     inputs = example.inputs()
