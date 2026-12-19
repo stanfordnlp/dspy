@@ -55,9 +55,9 @@ class Unbatchify:
         while not self.stop_event.is_set():
             batch = []
             futures = []
-            start_time = time.time()
-            while len(batch) < self.max_batch_size and (time.time() - start_time) < self.max_wait_time:
-                remaining_time = self.max_wait_time - (time.time() - start_time)
+            start_time = time.monotonic()
+            while len(batch) < self.max_batch_size and (time.monotonic() - start_time) < self.max_wait_time:
+                remaining_time = self.max_wait_time - (time.monotonic() - start_time)
                 try:
                     input_item, future = self.input_queue.get(timeout=max(remaining_time, 0))
                     batch.append(input_item)
