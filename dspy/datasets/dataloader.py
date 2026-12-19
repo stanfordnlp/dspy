@@ -166,24 +166,24 @@ class DataLoader(Dataset):
 
         if train_size is not None and isinstance(train_size, float) and (0 < train_size < 1):
             train_end = int(len(dataset_shuffled) * train_size)
-        elif train_size is not None and isinstance(train_size, int):
+        elif train_size is not None and isinstance(train_size, int) and 0 <= train_size <= len(dataset_shuffled):
             train_end = train_size
         else:
             raise ValueError(
                 "Invalid `train_size`. Please provide a float between 0 and 1 to represent the proportion of the "
-                "dataset to include in the train split or an int to represent the absolute number of samples to "
+                "dataset to include in the train split or a non-negative int no greater than the dataset size to "
                 f"include in the train split. Received `train_size`: {train_size}."
             )
 
         if test_size is not None:
             if isinstance(test_size, float) and (0 < test_size < 1):
                 test_end = int(len(dataset_shuffled) * test_size)
-            elif isinstance(test_size, int):
+            elif isinstance(test_size, int) and test_size >= 0:
                 test_end = test_size
             else:
                 raise ValueError(
                     "Invalid `test_size`. Please provide a float between 0 and 1 to represent the proportion of the "
-                    "dataset to include in the test split or an int to represent the absolute number of samples to "
+                    "dataset to include in the test split or a non-negative int to represent the number of samples to "
                     f"include in the test split. Received `test_size`: {test_size}."
                 )
             if train_end + test_end > len(dataset_shuffled):
