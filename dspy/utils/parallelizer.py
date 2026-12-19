@@ -224,6 +224,13 @@ class ParallelExecutor:
                                 # Restore R after excluding the cancellation marker; ty otherwise
                                 # infers a narrower R incompatible with the invariant results list.
                                 self._process_outcome(results, index, cast(R | Exception | None, outcome))
+                                if isinstance(outcome, Exception) and any(
+                                    futures_map[g][1] == index for g in futures_set
+                                ):
+                                    # A resubmitted copy of this item is still running and may
+                                    # still produce a value, so keep the slot open for it: the
+                                    # failure is recorded, but the run waits for the copy.
+                                    results[index] = _UNSET
 
                             self._report_progress(pbar, results, len(data))
 
@@ -283,6 +290,11 @@ class ParallelExecutor:
             with self.error_lock:
                 self.failed_indices.append(idx)
                 self.exceptions_map[idx] = outcome
+            # A failed example is finished work: resolve its slot to None, the
+            # value execute() already returns for failed items. Leaving it
+            # _UNSET makes all_done() stay false, so a run keeps waiting on a
+            # hung original call even after every resubmission has completed.
+            results[idx] = None
         else:
             results[idx] = outcome
 
