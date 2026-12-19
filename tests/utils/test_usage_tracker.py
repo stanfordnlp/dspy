@@ -444,6 +444,36 @@ def test_non_numeric_usage_value_present_in_only_some_entries():
     }
 
 
+def test_mismatched_dict_and_scalar_usage_values_do_not_crash():
+    """Merging a dict with a non-dict non-None value keeps the first value instead of raising."""
+    tracker = UsageTracker()
+    tracker.add_usage(
+        "openai/gpt-4o-mini",
+        {
+            "prompt_tokens": 10,
+            "details_dict_first": {"cached_tokens": 4},
+            "details_int_first": 7,
+            "details_str_first": "standard",
+        },
+    )
+    tracker.add_usage(
+        "openai/gpt-4o-mini",
+        {
+            "prompt_tokens": 15,
+            "details_dict_first": 0,
+            "details_int_first": {"cached_tokens": 3},
+            "details_str_first": {"tier": "flex"},
+        },
+    )
+
+    assert tracker.get_total_tokens()["openai/gpt-4o-mini"] == {
+        "prompt_tokens": 25,
+        "details_dict_first": {"cached_tokens": 4},
+        "details_int_first": 7,
+        "details_str_first": "standard",
+    }
+
+
 def test_nested_usage_trackers_roll_up():
     """Test that nested usage trackers still reflect usage on the parent."""
 
