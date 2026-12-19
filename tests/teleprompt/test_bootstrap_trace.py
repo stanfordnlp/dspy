@@ -135,6 +135,46 @@ def test_chain_of_thought_parse_failure_is_captured(adapter, response, format_fa
     assert result["trace"] == [(program.predict, {"question": "2+2?"}, prediction)]
 
 
+@pytest.mark.parametrize("override_signature", [False, True])
+def test_parse_failure_trace_uses_the_predictor_and_inputs_of_the_failed_call(override_signature):
+    class Pipeline(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            signature = dspy.Signature("text -> answer")
+            self.first = dspy.Predict(signature)
+            self.second = dspy.Predict(signature)
+
+        def forward(self, text):
+            intermediate = self.first(text=text).answer
+            signature = self.second.signature
+            if override_signature:
+                signature = signature.with_instructions("Refine the answer.")
+            return self.second(text=intermediate, signature=signature)
+
+    program = Pipeline()
+    adapter = dspy.JSONAdapter()
+    lm = DummyLM([{"answer": "intermediate"}, {}], adapter=adapter)
+    with dspy.context(lm=lm, adapter=adapter):
+        data = bootstrap_trace_data(
+            program,
+            dataset=[Example(text="original").with_inputs("text")],
+            num_threads=1,
+            capture_failed_parses=True,
+        )
+
+    result = data[0]
+    assert isinstance(result["prediction"], FailedPrediction)
+    assert (
+        result["prediction"].signature.instructions == "Refine the answer."
+        if override_signature
+        else result["prediction"].signature == program.second.signature
+    )
+    assert result["trace"] == [
+        (program.first, {"text": "original"}, dspy.Prediction(answer="intermediate")),
+        (program.second, {"text": "intermediate"}, result["prediction"]),
+    ]
+
+
 def test_bootstrap_trace_data_passes_callback_metadata(monkeypatch):
     from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
 

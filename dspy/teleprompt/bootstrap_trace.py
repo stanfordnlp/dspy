@@ -1,5 +1,5 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MethodType
 from typing import Any, Callable, TypedDict
 
@@ -8,6 +8,7 @@ from dspy.evaluate.evaluate import Evaluate
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
+from dspy.signatures.signature import Signature
 from dspy.utils.exceptions import AdapterParseError, LMError
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 class FailedPrediction:
     completion_text: str
     format_reward: float | None = None
+    signature: type[Signature] | None = field(default=None, compare=False, repr=False)
 
 
 class TraceData(TypedDict):
@@ -69,29 +71,37 @@ def bootstrap_trace_data(
                 completion_str = e.lm_response
                 parsed_result = e.parsed_result
                 failed_signature = e.signature
-                failed_inputs = kwargs
 
                 present = list(parsed_result.keys()) if parsed_result else None
                 expected = list(failed_signature.output_fields.keys())
 
-                found_pred = None
-                for pred in program_to_use.predictors():
-                    if pred.signature == failed_signature:
-                        found_pred = pred
-                        break
-                if found_pred is None:
-                    raise ValueError(f"Failed to find the predictor for the failed signature: {failed_signature}")
+                if e._predict_call is not None:
+                    found_pred, failed_inputs = e._predict_call
+                else:
+                    # Custom modules can call an adapter directly, outside Predict.
+                    failed_inputs = kwargs
+                    found_pred = next(
+                        (pred for pred in program_to_use.predictors() if pred.signature == failed_signature), None
+                    )
+                    if found_pred is None:
+                        raise ValueError(
+                            f"Failed to find the predictor for the failed signature: {failed_signature}"
+                        ) from e
 
                 trace = dspy.settings.trace.copy()
-                # Trace is Tuple[signature, inputs, prediction outputs]
                 if present:
                     failed_pred = FailedPrediction(
                         completion_text=completion_str,
                         format_reward=format_failure_score
                         + (failure_score - format_failure_score) * (len(present) / len(expected)),
+                        signature=failed_signature,
                     )
                 else:
-                    failed_pred = FailedPrediction(completion_text=completion_str, format_reward=format_failure_score)
+                    failed_pred = FailedPrediction(
+                        completion_text=completion_str,
+                        format_reward=format_failure_score,
+                        signature=failed_signature,
+                    )
 
                 trace.append(
                     (

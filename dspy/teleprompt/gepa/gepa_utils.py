@@ -437,7 +437,9 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
 
                     adapter = _get_adapter()
                     structure_instruction = ""
-                    for dd in prompt_to_openai_messages(adapter.format(module.signature, [], {})):
+                    for dd in prompt_to_openai_messages(
+                        adapter.format(outputs.signature or module.signature, [], {})
+                    ):
                         structure_instruction += dd["role"] + ": " + dd["content"] + "\n"
                     d["Feedback"] = "Your output failed to parse. Follow this structure:\n" + structure_instruction
                     # d['score'] = self.failure_score
