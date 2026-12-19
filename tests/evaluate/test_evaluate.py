@@ -610,3 +610,101 @@ def test_evaluate_raises_on_empty_devset():
     )
     with pytest.raises(ValueError, match="devset"):
         ev(program)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"answer": "gold", "example_answer": "worked example"},
+        {"example_answer": "worked example", "answer": "gold"},
+    ],
+    ids=["gold-first", "worked-example-first"],
+)
+def test_evaluate_save_as_json_preserves_colliding_fields(tmp_path, fields):
+    def program(question):
+        return dspy.Prediction(answer="prediction", pred_answer="note", pred_answer_2="another note")
+
+    def quality_score(example, prediction):
+        return 1
+
+    output = tmp_path / "scores.json"
+    evaluator = Evaluate(
+        devset=[dspy.Example(question="q", **fields).with_inputs("question")],
+        metric=quality_score,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )
+    evaluator(program)
+
+    assert json.loads(output.read_text()) == [
+        {
+            "question": "q",
+            "example_answer": "worked example",
+            "example_answer_2": "gold",
+            "pred_answer": "note",
+            "pred_answer_2": "another note",
+            "pred_answer_3": "prediction",
+            "quality_score": 1,
+        }
+    ]
+
+
+def test_evaluate_save_as_json_preserves_metric_named_dataset_field(tmp_path):
+    def program(question):
+        return dspy.Prediction(answer="prediction")
+
+    def metric(example, prediction):
+        return 1
+
+    output = tmp_path / "scores.json"
+    evaluator = Evaluate(
+        devset=[dspy.Example(question="q", answer="gold", metric="dataset metadata").with_inputs("question")],
+        metric=metric,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )
+    evaluator(program)
+
+    assert json.loads(output.read_text()) == [
+        {
+            "question": "q",
+            "example_answer": "gold",
+            "metric_2": "dataset metadata",
+            "pred_answer": "prediction",
+            "metric": 1,
+        }
+    ]
+
+
+def test_evaluate_save_as_json_preserves_non_dictlike_reserved_fields(tmp_path):
+    def program(question):
+        return "prediction-text"
+
+    def metric(example, prediction):
+        return 1
+
+    output = tmp_path / "scores.json"
+    evaluator = Evaluate(
+        devset=[
+            dspy.Example(question="q", prediction="dataset prediction", metric="dataset metadata").with_inputs(
+                "question"
+            )
+        ],
+        metric=metric,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )
+    evaluator(program)
+
+    assert json.loads(output.read_text()) == [
+        {
+            "question": "q",
+            "prediction_2": "dataset prediction",
+            "metric_2": "dataset metadata",
+            "prediction": "prediction-text",
+            "metric": 1,
+        }
+    ]
