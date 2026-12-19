@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import threading
+from collections import defaultdict
 from unittest.mock import patch
 
 import pytest
@@ -82,6 +83,35 @@ def test_save_and_load_with_json(tmp_path):
     assert str(new_model.predict.signature) == str(model.predict.signature)
     assert new_model.predict.demos[0] == model.predict.demos[0].toDict()
     assert new_model.predict.demos[1] == model.predict.demos[1].toDict()
+
+
+def test_deepcopy_copies_modules_inside_uncopyable_containers():
+    program = dspy.Module()
+    program.solve = dspy.Predict("q -> a")
+    program.parts = [program.solve, {"lock": threading.Lock(), program.solve: (program.solve,)}]
+    copied = program.deepcopy()
+    assert copied.solve is not program.solve
+    assert copied.parts[0] is copied.solve
+    assert copied.parts[1][copied.solve][0] is copied.solve
+    assert copied.parts[1]["lock"] is program.parts[1]["lock"]
+
+    program.parts.append(program.parts)
+    copied = program.deepcopy()
+    assert copied.parts[2] is copied.parts
+    assert copied.parts[0] is copied.solve
+
+
+def test_reset_copy_preserves_defaultdict_aliases_without_resetting_original():
+    program = dspy.Module()
+    program.solve = dspy.Predict("q -> a")
+    program.solve.demos = [{"q": "2+2", "a": "4"}]
+    program.routes = defaultdict(list, solve=program.solve, lock=threading.Lock())
+
+    copied = program.reset_copy()
+    assert copied.routes["solve"] is copied.solve
+    assert copied.routes["missing"] == []
+    assert copied.solve.demos == []
+    assert program.solve.demos == [{"q": "2+2", "a": "4"}]
 
 
 def test_save_json_serializes_non_json_types_and_keeps_format(tmp_path):
