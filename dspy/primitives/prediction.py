@@ -121,10 +121,23 @@ class Completions:
         self.signature = signature
 
         if isinstance(list_or_dict, list):
-            kwargs = {}
+            rows = []
+            field_names = []
             for arg in list_or_dict:
-                for k, v in arg.items():
-                    kwargs.setdefault(k, []).append(v)
+                if not hasattr(arg, "items"):
+                    raise TypeError(
+                        "Each completion must be a dict-like object, "
+                        f"got {type(arg).__name__}"
+                    )
+                row = dict(arg.items())
+                rows.append(row)
+                for k in row:
+                    if k not in field_names:
+                        field_names.append(k)
+
+            # Build one row per completion so records with different keys keep
+            # their boundaries instead of being merged into a single row.
+            kwargs = {k: [row.get(k) for row in rows] for k in field_names}
         else:
             kwargs = list_or_dict
 
