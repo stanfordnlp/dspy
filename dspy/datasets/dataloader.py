@@ -13,6 +13,21 @@ class DataLoader(Dataset):
     def __init__(self):
         pass
 
+    def _make_example(self, data: dict, input_keys: tuple[str, ...]) -> dspy.Example:
+        """Create an Example with the given data and input keys.
+
+        If input_keys is empty, directly set _input_keys = set() to avoid
+        the overhead of calling with_inputs() which creates a copy.
+        """
+        example = dspy.Example(data)
+        if input_keys:
+            example = example.with_inputs(*input_keys)
+        else:
+            # Set empty input keys directly without calling with_inputs()
+            # This matches the previous set() behavior and avoids an unnecessary copy.
+            example._input_keys = set()
+        return example
+
     def from_huggingface(
         self,
         dataset_name: str,
@@ -39,12 +54,12 @@ class DataLoader(Dataset):
             for split_name in dataset.keys():
                 if fields:
                     returned_split[split_name] = [
-                        dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys)
+                        self._make_example({field: row[field] for field in fields}, input_keys)
                         for row in dataset[split_name]
                     ]
                 else:
                     returned_split[split_name] = [
-                        dspy.Example({field: row[field] for field in row.keys()}).with_inputs(*input_keys)
+                        self._make_example({field: row[field] for field in row.keys()}, input_keys)
                         for row in dataset[split_name]
                     ]
 
@@ -52,11 +67,11 @@ class DataLoader(Dataset):
         except AttributeError:
             if fields:
                 return [
-                    dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset
+                    self._make_example({field: row[field] for field in fields}, input_keys) for row in dataset
                 ]
             else:
                 return [
-                    dspy.Example({field: row[field] for field in row.keys()}).with_inputs(*input_keys)
+                    self._make_example({field: row[field] for field in row.keys()}, input_keys)
                     for row in dataset
                 ]
 
@@ -73,7 +88,7 @@ class DataLoader(Dataset):
         if not fields:
             fields = list(dataset.features)
 
-        return [dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset]
+        return [self._make_example({field: row[field] for field in fields}, input_keys) for row in dataset]
 
     def from_pandas(
         self,
@@ -86,7 +101,7 @@ class DataLoader(Dataset):
 
         # Object dtype preserves individual values when iterrows combines numeric columns.
         return [
-            dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys)
+            self._make_example({field: row[field] for field in fields}, input_keys)
             for _, row in df.astype(object).iterrows()
         ]
 
@@ -103,7 +118,7 @@ class DataLoader(Dataset):
         if not fields:
             fields = list(dataset.features)
 
-        return [dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset]
+        return [self._make_example({field: row[field] for field in fields}, input_keys) for row in dataset]
 
     def from_parquet(
         self,
@@ -118,14 +133,14 @@ class DataLoader(Dataset):
         if not fields:
             fields = list(dataset.features)
 
-        return [dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset]
+        return [self._make_example({field: row[field] for field in fields}, input_keys) for row in dataset]
 
     def from_rm(self, num_samples: int, fields: list[str], input_keys: list[str]) -> list[dspy.Example]:
         try:
             rm = dspy.settings.rm
             try:
                 return [
-                    dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys)
+                    self._make_example({field: row[field] for field in fields}, tuple(input_keys))
                     for row in rm.get_objects(num_samples=num_samples, fields=fields)
                 ]
             except AttributeError:

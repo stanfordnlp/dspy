@@ -73,3 +73,48 @@ def test_from_pandas_preserves_duplicate_column_labels(fields):
         examples[0].id, pd.Series([2**53 + 1, 2**53 + 3], index=["id", "id"], name=7, dtype=object)
     )
     assert list(examples[0].keys()) == list(dict.fromkeys(df.columns if fields is None else fields))
+
+
+def test_from_pandas_default_input_keys_empty():
+    """When input_keys is not provided (default empty), inputs() returns empty
+    and labels() returns all fields without raising."""
+    import pandas as pd
+
+    df = pd.DataFrame({"question": ["What is 2+2?"], "answer": ["4"], "context": ["math"]})
+
+    # Default input_keys=() - no input_keys provided
+    examples = DataLoader().from_pandas(df)
+
+    assert len(examples) == 1
+    ex = examples[0]
+
+    # Verify internal state
+    assert ex._input_keys == set()
+
+    # inputs() should return empty dict
+    assert ex.inputs().toDict() == {}
+
+    # labels() should return all fields
+    assert ex.labels().toDict() == {"question": "What is 2+2?", "answer": "4", "context": "math"}
+
+
+def test_from_pandas_explicit_empty_input_keys():
+    """When input_keys is explicitly set to empty tuple, same behavior as default."""
+    import pandas as pd
+
+    df = pd.DataFrame({"question": ["What is 2+2?"], "answer": ["4"]})
+
+    # Explicit empty input_keys
+    examples = DataLoader().from_pandas(df, input_keys=())
+
+    assert len(examples) == 1
+    ex = examples[0]
+
+    # Verify internal state
+    assert ex._input_keys == set()
+
+    # inputs() should return empty dict
+    assert ex.inputs().toDict() == {}
+
+    # labels() should return all fields
+    assert ex.labels().toDict() == {"question": "What is 2+2?", "answer": "4"}
