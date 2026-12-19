@@ -72,7 +72,22 @@ You can also run the hooks manually:
 Please ensure all pre-commit checks pass before creating your pull request. If you're unsure about any
 formatting issues, feel free to commit your changes and let the pre-commit hooks fix them automatically.
 
+### Internal Type Checking
+
+We are incrementally type-checking DSPy's internals with [Astral's ty](https://docs.astral.sh/ty/).
+The goal is to make inputs and outputs clear to contributors, editors, and coding agents without requiring
+them to trace an implementation. Run the same check as CI:
+
+```shell
+uv run --locked --extra dev ty check
+```
+
+The pre-commit hook runs this same command and requires `uv` on your PATH. It checks the entire configured
+typing scope on every commit, rather than only staged files, because changes to imported code can affect types.
+
 ### Step 4. Create a Pull Request
+
+If your PR changes defaults, public APIs, saved-program or cache compatibility, deprecations, or dependencies, add a short entry under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) (and under `## Scheduled Removals` if you introduce a deprecation with a removal version). Internal refactors, docs, routine bug fixes, and additive features that keep existing defaults do not need an entry.
 
 Once your changes are ready, open a pull request from your branch in your fork to the main branch in the
 [DSPy repo](https://github.com/stanfordnlp/dspy).
@@ -176,5 +191,3 @@ AI-assisted contributions are welcome under these conditions:
   code is compatible with DSPy's MIT license.
 
 PRs that violate this policy will be closed without review.
-
-

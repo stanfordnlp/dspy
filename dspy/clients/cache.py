@@ -2,14 +2,16 @@ import copy
 import inspect
 import logging
 import os
+import pickle
 import threading
 from functools import wraps
 from hashlib import sha256
 from typing import Any
 
 import cloudpickle
-import orjson
 import pydantic
+
+from dspy.utils.json_utils import dumps
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +47,7 @@ class Cache:
         disk_cache_dir: str | None,
         disk_size_limit_bytes: int | None = 1024 * 1024 * 10,
         memory_max_entries: int = 1000000,
-        restrict_pickle: bool = False,
+        restrict_pickle: bool = True,
         safe_types: list[type[Any]] | None = None,
     ):
         """
@@ -55,8 +57,8 @@ class Cache:
             disk_cache_dir: The directory where the disk cache is stored.
             disk_size_limit_bytes: The maximum size of the disk cache (in bytes).
             memory_max_entries: The maximum size of the in-memory cache (in number of items).
-            restrict_pickle: When True, restrict pickle deserialization to a known-safe
-                set of types. When False (default), use unrestricted pickle.
+            restrict_pickle: When True (default), restrict pickle deserialization to a known-safe
+                set of types. When False, use unrestricted pickle.
             safe_types: Additional types to allow when restrict_pickle is True.
         """
 
@@ -110,7 +112,7 @@ class Cache:
 
         ignored_args_for_cache_key = ignored_args_for_cache_key or []
         params = {k: _transform_value(v) for k, v in request.items() if k not in ignored_args_for_cache_key}
-        return sha256(orjson.dumps(params, option=orjson.OPT_SORT_KEYS)).hexdigest()
+        return sha256(dumps(params, sort_keys=True).encode()).hexdigest()
 
     def get(self, request: dict[str, Any], ignored_args_for_cache_key: list[str] | None = None) -> Any:
         if not self.enable_memory_cache and not self.enable_disk_cache:
@@ -133,7 +135,7 @@ class Cache:
 
             try:
                 response = self.disk_cache.get(key)
-            except DeserializationError:
+            except (DeserializationError, pickle.PickleError):
                 logger.debug("Failed to deserialize disk cache entry %s", key)
                 self.disk_cache.delete(key)
                 return None
@@ -153,7 +155,7 @@ class Cache:
         if hasattr(response, "usage"):
             # Clear the usage data when cache is hit, because no LM call is made
             response.usage = {}
-            # Strict provider models (e.g. litellm's ResponsesAPIResponse) reject
+            # Strict provider models reject
             # undeclared attributes in pydantic __setattr__, so stamp the marker
             # directly on the instance dict.
             object.__setattr__(response, "cache_hit", True)
@@ -251,7 +253,7 @@ def request_cache(
             fn_identifier = f"{fn.__module__}.{fn.__qualname__}"
 
             # Create a modified request that includes the function identifier so that it's incorporated into the cache
-            # key. Deep copy is required because litellm sometimes modifies the kwargs in place.
+            # key. Deep copy protects the key from in-place changes by the wrapped callable.
             if cache_arg_name:
                 # When `cache_arg_name` is provided, use the value of the argument with this name as the request for
                 # caching.

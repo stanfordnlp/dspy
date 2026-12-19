@@ -21,12 +21,13 @@ import json
 import logging
 import shutil
 import textwrap
-from typing import Callable
+from typing import Any, Callable
 
 import pydantic
 import pytest
 
 import dspy
+from dspy.experimental import Choice, Noul, Score
 from dspy.predict.flex import Flex
 from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.bootstrap_trace import FailedPrediction
@@ -34,6 +35,7 @@ from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
 from dspy.utils.dummies import DummyLM
 from tests.flex import _offstack_types  # imported as a module: `Contact` is never a name here
 from tests.mock_interpreter import MockInterpreter
+from tests.predict.test_decision_parameters import FakeClient
 
 deno_required = pytest.mark.skipif(shutil.which("deno") is None, reason="Deno is not installed")
 
@@ -99,7 +101,7 @@ def test_baseline_omits_a_type_the_signature_parser_cannot_read_back() -> None:
 
 @deno_required
 def test_custom_type_resolves_when_it_is_not_on_the_calling_stack() -> None:
-    """The regression `bridge._resolve_signature` exists for.
+    """The regression the explicit custom-type handoff exists for.
 
     dspy resolves a type named in a signature string by walking caller frames for the bare name,
     so `from myapp.models import Contact` accidentally works while `import myapp.models as models`
@@ -125,16 +127,18 @@ def test_custom_type_resolves_when_it_is_not_on_the_calling_stack() -> None:
     out = program(text="Ada is 36")  # raised `Unknown name: Contact` before the handoff
     assert out.contact == _offstack_types.Contact(name="Ada", age=36)
 
-    # And the host-built sub-predictor resolved `Contact` to the module's class, not a lookalike:
-    inv = program._bridge.invocation()
-    inv.construct("Predict", "text: str -> contact: Contact", "p", {})
-    assert inv._predictors["p"].signature.output_fields["contact"].annotation is _offstack_types.Contact
+    # And the host trace names `Contact` as the module's class, not a lookalike, and holds a `Contact`:
+    with dspy.context(trace=[]):
+        program(text="Ada is 36")
+        [(predictor, _, traced)] = dspy.settings.trace
+    assert predictor.signature.output_fields["contact"].annotation is _offstack_types.Contact
+    assert traced.contact == _offstack_types.Contact(name="Ada", age=36)
 
 
 @deno_required
 def test_sub_signature_naming_a_custom_type_resolves_on_the_host() -> None:
-    # The sandbox sends a signature as text; the host resolves `Person` from the Flex's own
-    # signature, since dspy's usual caller-frame lookup runs inside dspy and cannot see it.
+    # The sandbox gets `Person` rebuilt from its schema; the host resolves the trace's `Person` from the
+    # Flex's own signature, since dspy's usual caller-frame lookup runs inside dspy and cannot see it.
     source = textwrap.dedent(
         """
         class M(dspy.Module):
@@ -149,15 +153,99 @@ def test_sub_signature_naming_a_custom_type_resolves_on_the_host() -> None:
     program = Flex(Extract, interpreter_factory=_sandbox)
     program._bind_code(source)
     dspy.configure(lm=DummyLM([{"person": json.dumps({"name": "Ada", "age": 36})}] * 2))
-    program(text="Ada is 36")  # would raise `Unknown name: Person` if resolution failed
-    inv = program._bridge.invocation()
-    inv.construct("Predict", "text: str -> person: Person", "p", {})
-    assert inv._predictors["p"].signature.output_fields["person"].annotation is Person
+    with dspy.context(trace=[]):
+        program(text="Ada is 36")  # would raise `Unknown name: Person` if resolution failed
+        [(predictor, _, _)] = dspy.settings.trace
+    assert predictor.signature.output_fields["person"].annotation is Person
 
 
 # =============================================================================
 # The return path parses against the declared types (Deno)
 # =============================================================================
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+@pytest.mark.parametrize("nested", [False, True], ids=["list", "dict-of-lists"])
+def test_baseline_resolves_custom_types_inside_containers(factory, nested):
+    people = [{"name": "Ada", "age": 36}, {"name": "Bob", "age": 40}]
+    annotation = dict[str, list[Person]] if nested else list[Person]
+    payload = {"team": people} if nested else people
+    expected = {"team": [Person(**person) for person in people]} if nested else [Person(**person) for person in people]
+    signature = dspy.Signature({
+        "text": (str, dspy.InputField()),
+        "people": (annotation, dspy.OutputField()),
+    })
+    with dspy.context(lm=DummyLM([{"people": json.dumps(payload)}])):
+        assert dspy.Flex(signature, interpreter_factory=factory)(text="Ada and Bob").people == expected
+
+
+# Aliases, as this module's annotations are strings, which ruff would unquote inside them.
+Verdict = Choice[("Deceptive", "Fabricated"), ("Truthful", {"means": "Genuine -> real"})]
+Rating = Score["bad", "fair", "great"]
+Spam = Noul[(True, "Unsolicited"), (False, "Expected")]
+
+
+class Review(dspy.Signature):
+    """Judge the review."""
+
+    review: str = dspy.InputField()
+    verdict: Verdict = dspy.OutputField(desc="Is it real?")
+    rating: Rating = dspy.OutputField(desc="Rate it.")
+    spam: Spam = dspy.OutputField(desc="Is it spam?")
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_decision_outputs_reach_a_decision_lm_from_the_sandbox(factory):
+    # A TypeSafe LM answers decision requests only, so the baseline must keep the decision types, and the host,
+    # which holds the LM, must send the predictor's call as a decision request.
+    lm = FakeClient(choice="Truthful")
+    program = dspy.Flex(Review, interpreter_factory=factory)
+    program.set_lm(lm)
+    result = program(review="Clean room, friendly staff.")
+    assert result.verdict.value == "Truthful"
+    assert result.verdict.probabilities == {"Deceptive": 0.2, "Truthful": 0.8}
+    assert result.rating.value == pytest.approx(1.5)
+    assert result.spam.value is True and result.spam.probability == 0.8
+    questions = lm.calls[-1][1]
+    assert questions["verdict"]["criteria"] == {"Deceptive": "Fabricated", "Truthful": {"means": "Genuine -> real"}}
+    assert questions["rating"]["criteria"] == ["bad", "fair", "great"]
+    assert questions["spam"]["criteria"] == {"true": "Unsolicited", "false": "Expected"}
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+def test_baseline_output_can_be_named_like_a_prediction_method(factory):
+    signature = dspy.Signature({
+        "text": (str, dspy.InputField()),
+        "items": (list[Person], dspy.OutputField()),
+    })
+    with dspy.context(lm=DummyLM([{"items": '[{"name": "Ada", "age": 36}]'}])):
+        assert dspy.Flex(signature, interpreter_factory=factory)(text="Ada is 36")["items"] == [Person(name="Ada", age=36)]
+
+
+@pytest.mark.parametrize("factory", [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=deno_required)])
+@pytest.mark.parametrize("annotation", [Any, dict[Any, Any]])
+def test_native_values_keep_their_types_and_dictionary_entries(factory, annotation):
+    signature = dspy.Signature(
+        {
+            "data": (annotation, dspy.InputField()),
+            "answer": (annotation, dspy.OutputField()),
+        }
+    )
+    program = dspy.Flex(signature, interpreter_factory=factory)
+    program.load_state(
+        {
+            "module_src": textwrap.dedent("""
+        class M(dspy.Module):
+            def forward(self, data):
+                return dspy.Prediction(answer={
+                    "count": len(data), "original": data, "pair": (3, -2), "nested": [(5, -7)],
+                })
+    """)
+        }
+    )
+    out = program(data={1: "first", "1": "second"}).answer
+    assert out == {"count": 2, "original": {1: "first", "1": "second"}, "pair": (3, -2), "nested": [(5, -7)]}
+    assert isinstance(out["pair"], tuple) and isinstance(out["nested"][0], tuple)
 
 
 @deno_required

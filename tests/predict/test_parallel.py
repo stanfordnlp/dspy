@@ -203,6 +203,23 @@ def test_nested_batch_method():
     }
 
 
+def test_batch_accepts_keyword_dicts_alongside_labeled_examples():
+    class Divide(dspy.Module):
+        def forward(self, *, numerator, denominator):
+            return numerator / denominator
+
+    examples = [
+        {"numerator": 6, "denominator": 2},
+        {"numerator": 1, "denominator": 0},
+        dspy.Example(numerator=8, denominator=2, answer=4).with_inputs("numerator", "denominator"),
+    ]
+    results, failed, errors = Divide().batch(examples, num_threads=2, return_failed_examples=True)
+
+    assert results == [3, None, 4]
+    assert failed == [examples[1]]
+    assert isinstance(errors[0], ZeroDivisionError)
+
+
 def test_batch_with_failed_examples():
     class FailingModule(dspy.Module):
         def forward(self, value: int) -> str:
@@ -214,7 +231,7 @@ def test_batch_with_failed_examples():
 
     examples = [
         dspy.Example(value=1).with_inputs("value"),
-        dspy.Example(value=42).with_inputs("value"),  # This will fail
+        dspy.Example(value=42, label="hidden").with_inputs("value"),
         dspy.Example(value=3).with_inputs("value"),
     ]
 
@@ -228,6 +245,7 @@ def test_batch_with_failed_examples():
 
     assert len(failed_examples) == 1
     assert failed_examples[0].inputs()["value"] == 42
+    assert "label" not in failed_examples[0]
 
     assert len(exceptions) == 1
     assert isinstance(exceptions[0], ValueError)

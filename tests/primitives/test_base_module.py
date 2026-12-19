@@ -5,12 +5,12 @@ import threading
 from unittest.mock import patch
 
 import pytest
-from litellm import Choices, Message, ModelResponse
-from litellm.types.utils import Usage
 
 import dspy
+from dspy.lm15 import Usage
 from dspy.primitives.prediction import Prediction
 from dspy.utils.dummies import DummyLM
+from tests.test_utils.engines import make_response
 
 
 def test_deepcopy_basic():
@@ -84,6 +84,49 @@ def test_save_and_load_with_json(tmp_path):
     assert new_model.predict.demos[1] == model.predict.demos[1].toDict()
 
 
+def test_save_json_serializes_non_json_types_and_keeps_format(tmp_path):
+    import dataclasses
+    import datetime
+    import enum
+    import uuid
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    @dataclasses.dataclass
+    class Point:
+        x: int
+        at: datetime.datetime
+
+    model = dspy.Predict("q -> a")
+    model.demos = [
+        dspy.Example(
+            q="Café ✓",
+            a=datetime.date(2024, 1, 2),
+            color=Color.RED,
+            point=Point(1, datetime.datetime(2024, 1, 2, 3, 4, 5, 6, tzinfo=datetime.timezone.utc)),
+            id=uuid.UUID(int=5),
+        ).with_inputs("q")
+    ]
+    save_path = tmp_path / "model.json"
+    model.save(save_path)
+
+    text = save_path.read_bytes().decode("utf-8")
+    assert text.startswith('{\n  "traces": [],\n')
+    assert text.endswith("}\n")
+    assert '"q": "Café ✓"' in text
+
+    new_model = dspy.Predict("q -> a")
+    new_model.load(save_path)
+    assert new_model.demos[0] == {
+        "q": "Café ✓",
+        "a": "2024-01-02",
+        "color": "red",
+        "point": {"x": 1, "at": "2024-01-02T03:04:05.000006+00:00"},
+        "id": "00000000-0000-0000-0000-000000000005",
+    }
+
+
 @pytest.mark.extra
 def test_save_and_load_with_pkl(tmp_path):
     import datetime
@@ -106,7 +149,7 @@ def test_save_and_load_with_pkl(tmp_path):
     trainset = [dspy.Example(**example).with_inputs("current_date", "target_date") for example in trainset]
 
     dspy.configure(
-        lm=DummyLM([{"date_diff": "1", "reasoning": "n/a"}, {"date_diff": "2", "reasoning": "n/a"}] * 10)
+        lm=DummyLM([{"date_diff": "1", "plan": "n/a"}, {"date_diff": "2", "plan": "n/a"}] * 10)
     )
 
     cot = dspy.ChainOfThought(MySignature)
@@ -292,6 +335,7 @@ def test_multi_module_call_with_usage_tracker(lm_for_test):
 
 
 # TODO: prepare second model for testing this unit test in ci
+@pytest.mark.llm_call
 @pytest.mark.skipif(not os.getenv("OPENAI_API_KEY"), reason="Skip the test if OPENAI_API_KEY is not set.")
 def test_usage_tracker_in_parallel():
     class MyProgram(dspy.Module):
@@ -330,23 +374,10 @@ def test_usage_tracker_in_parallel():
 async def test_usage_tracker_async_parallel():
     program = dspy.Predict("question -> answer")
 
-    with patch("litellm.acompletion") as mock_completion:
-        mock_completion.return_value = ModelResponse(
-            choices=[Choices(message=Message(content="{'answer': 'Paris'}"))],
-            usage=Usage(
-                **{
-                    "prompt_tokens": 1117,
-                    "completion_tokens": 46,
-                    "total_tokens": 1163,
-                    "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 0},
-                    "completion_tokens_details": {
-                        "reasoning_tokens": 0,
-                        "audio_tokens": 0,
-                        "accepted_prediction_tokens": 0,
-                        "rejected_prediction_tokens": 0,
-                    },
-                },
-            ),
+    with patch("dspy.clients.engines.AsyncLM15Engine.complete") as mock_completion:
+        mock_completion.return_value = make_response(
+            "{'answer': 'Paris'}",
+            usage=Usage(input_tokens=1117, output_tokens=46, total_tokens=1163),
             model="openai/gpt-4o-mini",
         )
 
@@ -357,7 +388,7 @@ async def test_usage_tracker_async_parallel():
             program.acall(question="What is the capital of France?"),
         ]
         with dspy.context(
-            lm=dspy.LM("openai/gpt-4o-mini", engine="litellm", cache=False), track_usage=True, adapter=dspy.JSONAdapter()
+            lm=dspy.LM("openai/gpt-4o-mini", cache=False), track_usage=True, adapter=dspy.JSONAdapter()
         ):
             results = await asyncio.gather(*coroutines)
 
@@ -397,14 +428,12 @@ def test_module_history():
         def forward(self, question: str, **kwargs) -> Prediction:
             return self.cot(question=question)
 
-    with patch("litellm.completion") as mock_completion:
-        mock_completion.return_value = ModelResponse(
-            choices=[
-                Choices(message=Message(content="{'reasoning': 'Paris is the capital of France', 'answer': 'Paris'}"))
-            ],
+    with patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
+        mock_completion.return_value = make_response(
+            "{'plan': 'Paris is the capital of France', 'answer': 'Paris'}",
             model="openai/gpt-4o-mini",
         )
-        dspy.configure(lm=dspy.LM("openai/gpt-4o-mini", engine="litellm", cache=False), adapter=dspy.JSONAdapter())
+        dspy.configure(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter())
         program = MyProgram()
         program(question="What is the capital of France?")
 
@@ -419,7 +448,7 @@ def test_module_history():
         # The same history entity is shared across all the ancestor callers to reduce memory usage.
         assert id(program.history[0]) == id(program.cot.history[0])
 
-        assert program.history[0]["outputs"] == ["{'reasoning': 'Paris is the capital of France', 'answer': 'Paris'}"]
+        assert program.history[0]["outputs"] == ["{'plan': 'Paris is the capital of France', 'answer': 'Paris'}"]
 
         dspy.configure(disable_history=True)
 
@@ -447,12 +476,12 @@ def test_module_history_with_concurrency():
         def forward(self, question: str, **kwargs) -> Prediction:
             return self.cot(question=question)
 
-    with patch("litellm.completion") as mock_completion:
-        mock_completion.return_value = ModelResponse(
-            choices=[Choices(message=Message(content="{'reasoning': 'N/A', 'answer': 'Holy crab!'}"))],
+    with patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
+        mock_completion.return_value = make_response(
+            "{'plan': 'N/A', 'answer': 'Holy crab!'}",
             model="openai/gpt-4o-mini",
         )
-        dspy.configure(lm=dspy.LM("openai/gpt-4o-mini", engine="litellm", cache=False), adapter=dspy.JSONAdapter())
+        dspy.configure(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter())
         program = MyProgram()
 
         parallelizer = dspy.Parallel()
@@ -478,15 +507,13 @@ async def test_module_history_async():
         async def aforward(self, question: str, **kwargs) -> Prediction:
             return await self.cot.acall(question=question)
 
-    with patch("litellm.acompletion") as mock_completion:
-        mock_completion.return_value = ModelResponse(
-            choices=[
-                Choices(message=Message(content="{'reasoning': 'Paris is the capital of France', 'answer': 'Paris'}"))
-            ],
+    with patch("dspy.clients.engines.AsyncLM15Engine.complete") as mock_completion:
+        mock_completion.return_value = make_response(
+            "{'plan': 'Paris is the capital of France', 'answer': 'Paris'}",
             model="openai/gpt-4o-mini",
         )
         program = MyProgram()
-        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", engine="litellm", cache=False), adapter=dspy.JSONAdapter()):
+        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter()):
             await program.acall(question="What is the capital of France?")
 
             # Second call only call the submodule.
@@ -500,10 +527,10 @@ async def test_module_history_async():
         # The same history entity is shared across all the ancestor callers to reduce memory usage.
         assert id(program.history[0]) == id(program.cot.history[0])
 
-        assert program.history[0]["outputs"] == ["{'reasoning': 'Paris is the capital of France', 'answer': 'Paris'}"]
+        assert program.history[0]["outputs"] == ["{'plan': 'Paris is the capital of France', 'answer': 'Paris'}"]
 
         with dspy.context(
-            disable_history=True, lm=dspy.LM("openai/gpt-4o-mini", engine="litellm", cache=False), adapter=dspy.JSONAdapter()
+            disable_history=True, lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter()
         ):
             await program.acall(question="What is the capital of France?")
 
@@ -513,7 +540,7 @@ async def test_module_history_async():
         assert len(program.cot.predict.history) == 2
 
         with dspy.context(
-            disable_history=False, lm=dspy.LM("openai/gpt-4o-mini", engine="litellm", cache=False), adapter=dspy.JSONAdapter()
+            disable_history=False, lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter()
         ):
             await program.acall(question="What is the capital of France?")
         # History is recorded again when history is enabled.
