@@ -616,6 +616,22 @@ def test_strict_models_cross_as_the_json_pydantic_wrote(factory) -> None:
     assert (out.report, out.same) == ("[1, 2] hi", place)
 
 
+def test_the_optimizer_is_told_each_tools_arguments() -> None:
+    def make_offer(price: float, message: str) -> str:
+        """Send an offer to the seller."""
+        return ""
+
+    def search(query: str, tags: list[str], limit: int = 5, cursor: str | None = None) -> str:
+        """Search the catalog."""
+        return ""
+
+    renamed = dspy.Tool(make_offer, name="bid", args={"amount": {"type": "number"}})
+    blurb = Flex("q -> a", tools=[make_offer, search, renamed])._flex_ctx.render_context_blurb(sandboxed=True)
+    assert "  - make_offer(price: float, message: str): Send an offer to the seller." in blurb
+    assert "  - search(query: str, tags: list[str], limit: int = 5, cursor: str | None = None): Search the catalog." in blurb
+    assert "  - bid(amount: float): Send an offer to the seller." in blurb
+
+
 def test_the_optimizer_is_told_the_users_types_are_plain_data_in_the_sandbox() -> None:
     blurb = Flex(_Owner)._flex_ctx.render_context_blurb(sandboxed=True)
     assert "In the sandbox, values of _Account are plain data" in blurb
