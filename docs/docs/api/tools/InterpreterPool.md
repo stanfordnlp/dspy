@@ -27,6 +27,9 @@ as `dspy.Evaluate(num_threads=...)`, need one for each call in flight.
 `factory` must return interchangeable interpreters, because the pool calls it before the interpreter is needed. A
 factory whose interpreters depend on when it is called, for example on the current input, should not be pooled.
 
+A pool of interpreters with [`libraries`](../modules/Flex.md#your-own-libraries) starts each with them:
+`dspy.InterpreterPool(lambda: dspy.PythonInterpreter(libraries=[shopkit]))`.
+
 <!-- START_API_REF -->
 ::: dspy.InterpreterPool
     handler: python

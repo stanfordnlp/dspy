@@ -29,6 +29,7 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from dspy.primitives.code_interpreter import SIMPLE_TYPES, CodeExecutionError, CodeInterpreterError, FinalOutput
 from dspy.primitives.deno_utils import deno_subprocess_env
+from dspy.primitives.libraries import module_of, named, specs_of, wheels_of
 from dspy.primitives.local_interpreter import _await_in_sync
 from dspy.primitives.sandbox_bundle import bundle_root, sandbox_cache_env_enabled
 from dspy.utils.callback import BaseCallback, with_callbacks
@@ -243,6 +244,7 @@ class PythonInterpreter:
         callbacks: list[BaseCallback] | None = None,
         sandbox_cache: bool | None = None,
         sandbox_packages: Sequence[str] = ("pillow",),
+        libraries: Sequence[Any] = (),
     ) -> None:
         """
         Args:
@@ -269,6 +271,16 @@ class PythonInterpreter:
                    import them. The default, Pillow, is what ``dspy.Image.to_pil()`` needs. ``()`` leaves it out, for
                    a smaller bundle that starts a little faster; images still pass through the sandbox, and
                    ``to_pil()`` raises ``ImportError``. Each package makes the sandbox start a little slower.
+            libraries: What code in the sandbox may import besides dspy and the standard library, such as your own
+                   project's code or an SDK: modules, or single classes and functions, to point a ``dspy.Flex``'s
+                   optimizer at one part of a large package. A name works too (``"shopkit.pricing"``, or
+                   ``"shopkit.cart:Cart"`` for a class). The sandbox gets what they reach and no more: the Python
+                   source files of your own code that importing them leads to (no data files), and the installed
+                   packages those import, as this environment has them where Pyodide can run them, otherwise as
+                   Pyodide builds them. A package with compiled code that Pyodide does not ship goes in as a wheel
+                   built for this Pyodide (``pyodide build``): a path to the ``.whl`` file, installed as it is. A
+                   ``dspy.Flex`` that runs here documents the libraries for its optimizer and records them with its
+                   code; a wheel is installed only. Whatever needs your network, credentials or state stays a tool.
         """
         if isinstance(deno_command, dict):
             raise TypeError("deno_command must be a list of strings, not a dict")
@@ -293,6 +305,9 @@ class PythonInterpreter:
         if isinstance(sandbox_packages, str):
             raise TypeError(f"sandbox_packages must be a list of package names, like [{sandbox_packages!r}]")
         self.sandbox_packages = tuple(sandbox_packages)
+        specs, wheels = named(libraries)
+        # What the code may import, as dspy.primitives.libraries names each, and the wheels installed for it.
+        self.libraries: tuple[str | os.PathLike, ...] = (*specs, *wheels)
         self._tools_registered = False
         # TODO later on add enable_run (--allow-run) by proxying subprocess.run through Deno.run() to fix 'emscripten does not support processes' error
 
@@ -358,17 +373,22 @@ class PythonInterpreter:
         self._session_ended = False
 
     def provide_dspy(self) -> None:
-        """Make ``import dspy`` work in the sandbox, with the host's dspy and Pyodide builds of its dependencies.
+        """Make ``import dspy`` work in the sandbox, with the host's dspy and its dependencies, as this environment
+        has them where Pyodide can run them, otherwise as Pyodide builds them.
 
         The first call for a dspy source tree fetches the dependencies, byte-compiles the bundle, and records the
         memory of a sandbox that has imported it (see ``dspy.primitives.sandbox_bundle``). The sandbox restores that
         snapshot when it starts, so dspy is already imported. Without one, it installs the bundle and imports dspy on
-        first use. Call before the interpreter starts; a second call does nothing. With ``sandbox_cache=False`` the
-        bundle is built in a temporary directory of the process instead of the cache, and no snapshot is recorded.
+        first use. The bundle also holds what the interpreter's ``libraries`` reach (your own source files are an
+        archive of their own, so editing one rebuilds neither the bundle nor its snapshot); an interpreter with
+        libraries calls this itself as it starts. Call before the interpreter starts; a second call does nothing.
+        With ``sandbox_cache=False`` the bundle is built in a temporary directory of the process instead of the cache,
+        and no snapshot is recorded.
         """
         from dspy.primitives.sandbox_bundle import (
             SandboxBundleError,
             prepare_bundle,
+            prepare_libraries,
             prepare_snapshot,
             prepare_stdlib,
             scratch_root,
@@ -385,9 +405,18 @@ class PythonInterpreter:
             root = scratch_root()
             if any(_paths_overlap(_canonicalize_path(path), _canonicalize_path(root)) for path in self.enable_write_paths):
                 raise CodeInterpreterError("Write paths cannot overlap PythonInterpreter runtime files.")
-        bundle = _canonicalize_path(prepare_bundle(self._deno_run, self._deno_dir, self._runner, root, self.sandbox_packages))
+        modules = tuple(module_of(spec) for spec in specs_of(self))
+        wheels = tuple(wheels_of(self))
+        bundle = _canonicalize_path(
+            prepare_bundle(self._deno_run, self._deno_dir, self._runner, root, self.sandbox_packages, modules, wheels)
+        )
         self._allow_read(bundle)
         self.deno_command.append(f"--dspy-bundle={bundle}")
+        own = prepare_libraries(self._deno_run, self._deno_dir, self._runner, modules, root, wheels) if modules else None
+        if own is not None:  # the user's own source files, which the sandbox unpacks after it starts
+            own = _canonicalize_path(own)
+            self._allow_read(own)
+            self.deno_command.append(f"--dspy-libraries={own}")
         if root is not None:  # no snapshot, without the cache: each sandbox imports dspy itself
             return
         try:
@@ -632,7 +661,11 @@ class PythonInterpreter:
     def _spawn_process(self) -> None:
         if self._uses_default_deno_command:
             _validate_deno_version(self.deno_command[0])
+            if self.libraries:  # they are in the dspy bundle
+                self.provide_dspy()
             self._start_from_compiled_stdlib()
+        elif self.libraries:
+            raise CodeInterpreterError("An interpreter with libraries needs the default deno_command.")
         self._popen()
         try:
             self._health_check()

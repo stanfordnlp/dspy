@@ -35,6 +35,22 @@ The generated code always runs through a `CodeInterpreter` (`interpreter_factory
 
 A broken candidate can't crash the optimization run. If the reflection model emits source that fails to bind, GEPA scores that candidate as a failure and moves on, rather than aborting the optimization.
 
+### Programs of several files, and their tests
+
+The code GEPA writes is a small Python program: `program.py`, whose `dspy.Module` subclass is the class that runs, and as many other files as the code needs (functions, classes, constants), which import each other relatively. `module_src` holds them all, each after a line `# === name.py ===`; a program of one file is just its source. `files` gives them by name:
+
+```python
+for name, source in optimized.files.items():
+    print(name, len(source.splitlines()))
+# program.py 31
+# pricing.py 64
+# test_pricing.py 40
+```
+
+Files named `test_*.py` hold the program's tests: `test_*` functions that check its deterministic code with `assert`. A forward never imports them. The reflection model writes them alongside the code; GEPA scores the program with your metric as always.
+
+`run_tests()` runs them for you, for example after a library the program uses changed (see [What the code was validated against](#what-the-code-was-validated-against)). It returns each failure in words; empty means they all pass. The tests are the reflection model's, and GEPA judges the program by your metric alone, so an optimized program can fail some of its own tests: run `run_tests()` once after optimizing, and compare later runs with that.
+
 ## Optimizing with GEPA
 
 You optimize a `Flex` the same way you optimize any DSPy program — hand it to `dspy.GEPA` with a metric and a trainset:
@@ -118,6 +134,83 @@ solve = dspy.Flex("order: str -> total_cents: int", tools=[lookup_sku])
 
 The optimizer can then wire your tools into `dspy.RLM(..., tools=[...])` / `dspy.ReAct(..., tools=[...])`, or call them directly from `forward`.
 
+## Your Own Libraries
+
+The code can also import your own code, such as your project's abstractions or your company's SDK. Name it among the `libraries` of the interpreter the code runs in, once for your project:
+
+```python
+import shopkit                      # a package of your project
+from shopkit.cart import Cart
+
+dspy.configure(interpreter_factory=lambda: dspy.PythonInterpreter(libraries=[shopkit]))
+
+class Checkout(dspy.Signature):
+    """Total an order."""
+    order: str = dspy.InputField()
+    cart: Cart = dspy.InputField()
+    total_cents: int = dspy.OutputField()
+
+checkout = dspy.Flex(Checkout)
+```
+
+A library is a module, or a single class or function, to point the optimizer at one part of a large package (`libraries=[Cart, shopkit.vat_rate]`). A name works too, for a library that only the interpreter has: `"shopkit.pricing"`, or `"shopkit.cart:Cart"` for a class. A `Flex` that needs other libraries than the rest of your project gets an `interpreter_factory` of its own.
+
+The interpreter makes the libraries importable, and everything else follows from what it has:
+
+- **The optimizer** gets an API reference of each library, read in the interpreter: how to import it, its docstring, and its public functions and classes with their signatures and docstrings. Notes on how a library is meant to be used belong in its module docstring, where they stay with the code. The optimizer writes the imports at the top of the module, and uses your library for what it does and a DSPy module where a language model is needed.
+- **Values** of a library's classes are objects of those classes in the interpreter, so the code can call `cart.add(...)` on a `Cart` you pass in. A value the code returns comes back as plain data, which `Flex` reads as the type your signature declares.
+- **The signature stays the contract**: the outputs are parsed and checked against their declared types, and your metric scores them as usual.
+
+Where the code runs decides what a library can do there:
+
+- `dspy.PythonInterpreter` copies what the libraries reach into its sandbox, and no more: the Python source files of your own code that importing them leads to, and the installed packages those import, as your environment has them where Pyodide can run them, otherwise as Pyodide builds them. Imports are read from the source, so one made by a computed name is not seen: name such a module among the libraries. Of your own code, only code is copied. A data file next to it may hold anything, so it stays on the host: a library that reads data files of its own gets them as an input or through a tool, or runs in another interpreter. The sandbox runs Pyodide's Python, and Pyodide's version of a compiled package and of what needs one, which can differ from your environment's: a warning names each of those the libraries reach. It has no network or host files: anything that needs them goes through your [tools](#tools).
+- A package with compiled code that Pyodide doesn't ship goes into the sandbox as a wheel built for its Pyodide. Build one with `pyodide build` (from the `pyodide-build` package) in the package's source, and add the `.whl` file to the libraries: `dspy.PythonInterpreter(libraries=[shopkit, "wheels/fastcrc-1.0-cp313-cp313-pyemscripten_2025_0_wasm32.whl"])`. A wheel is installed as it is, without what it requires, and is not documented for the optimizer: name its modules among the libraries for that. Without the wheel, an error names a library with such code, and a warning each package it imports that has some.
+- `dspy.LocalInterpreter(libraries=[shopkit])` imports the libraries from your environment, so any library works, with your credentials, network and files. It isolates nothing, so run it in a VM rather than on your own machine.
+- An interpreter of your own names its libraries as `libraries`, if it has any.
+
+A `dspy.InterpreterPool` of interpreters with libraries starts each with them: `dspy.InterpreterPool(lambda: dspy.PythonInterpreter(libraries=[shopkit]))`.
+
+### What the code was validated against
+
+A library changes, and code written against it may stop working. `Flex` records what its code was validated against, read in the interpreter: its Python version, each package the libraries reach with its version there, and a hash of each of your own source files they reach.
+
+```python
+optimized = dspy.GEPA(...).compile(checkout, trainset=trainset, valset=valset)
+optimized.environment
+# {"python": "3.13",
+#  "requires": ["regex==2024.11.6"],
+#  "sources": {"shopkit": {"shopkit/cart.py": "ece11f4c56706929", "shopkit/vat.py": "cd0a1b3c5df5ba96", ...}}}
+```
+
+`dspy.GEPA` records it for the code it returns. It is saved with the program, and forgotten when the code changes. It covers what the libraries you named reach, so name everything the code imports. The first call of a program whose recorded environment differs from the one it now runs in warns, once, and says what differs:
+
+```text
+dspy.Flex Checkout: its code was validated against another environment (shopkit/vat.py changed). Run your
+evaluation again, then call pin(), or optimize it again.
+```
+
+`check_environment()` returns the same as a list, which a CI job can assert is empty. When your evaluation still passes, `pin()` records the environment as it is now. When it doesn't, optimizing again starts from the current code, so the optimizer only has to repair it.
+
+### Tools for other SDKs
+
+Code that hands your tools to another SDK, like an agent framework, can pass `tool.as_function()`: a plain function with the tool's name, description and typed arguments, which SDKs that build tools from a function's signature read like any other. Calling it calls the tool.
+
+### Side effects
+
+An SDK can do much more than a tool, and an optimizer runs your program many times. During optimization, give the program a test double, a sandbox account or test credentials for anything that changes the world. Inside the sandbox, a library can't reach the network, so side effects can only happen through your tools.
+
+Each prediction lists the calls its forward made to the provided tools, in `prediction.tool_calls`. A metric can score them and say why in its feedback, which the optimizer reads:
+
+```python
+def metric(example, prediction, trace=None, pred_name=None, pred_trace=None):
+    refunds = [call for call in prediction.tool_calls if call["name"] == "refund"]
+    if refunds and not example.should_refund:
+        return dspy.Prediction(score=0.0, feedback=f"It refunded {refunds[0]['args']}, but the customer only asked a question.")
+    return dspy.Prediction(score=float(prediction.reply == example.reply), feedback="")
+```
+
+The metric runs after the forward, so it can't stop a side effect. To stop one, check in the tool itself, or swap in a test double while optimizing.
+
 ## Saving and Loading
 
 A `Flex` serializes its `module_src`, so saving and loading a program restores the optimized code:
@@ -130,6 +223,10 @@ restored.load("solver.json")  # rebinds the saved module_src
 ```
 
 The interpreter is a **runtime dependency and is not serialized**. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox automatically; if you optimized with an `interpreter_factory` passed to the constructor, pass the same one when you reconstruct the module before calling `load`.
+
+The saved state also holds the [environment the code was validated against](#what-the-code-was-validated-against), if one is recorded: what the libraries resolved to in the interpreter, and a fingerprint of each tool. A program loaded from JSON or from a pickle warns on its first call when that differs from the environment it now runs in.
+
+It holds the interpreter's libraries too, each wheel with a hash of its contents. A loaded program whose interpreter is the default `dspy.PythonInterpreter` runs it with them, so `dspy.Flex(signature)` and `load` are all it takes. An interpreter of yours must have them: on its first call, a loaded program refuses one that lacks a library, or has another wheel of one, and says which. Once the code changes, as when you optimize it again, what it was validated with no longer holds, and nothing is refused.
 
 ## Constructor Parameters
 
@@ -156,7 +253,12 @@ The interpreter is a **runtime dependency and is not serialized**. Reconstructin
             - __call__
             - forward
             - module_src
+            - files
+            - run_tests
             - signature
+            - environment
+            - pin
+            - check_environment
             - deepcopy
             - dump_state
             - get_lm
