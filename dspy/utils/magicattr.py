@@ -8,14 +8,23 @@ Based on magicattr 0.1.6 by Jairus Martin (MIT License)
 https://github.com/frmdstryr/magicattr
 """
 import ast
-import sys
+from collections.abc import Iterator
 from functools import reduce
+from typing import Any, overload
 
 _AST_TYPES = (ast.Name, ast.Attribute, ast.Subscript, ast.Call)
 _STRING_TYPE = str
 
 
-def get(obj, attr, **kwargs):
+@overload
+def get(obj: Any, attr: str) -> Any: ...
+
+
+@overload
+def get(obj: Any, attr: str, *, default: Any) -> Any: ...
+
+
+def get(obj: Any, attr: str, **kwargs: Any) -> Any:
     """A getattr that supports nested lookups on objects, dicts, lists, and
     any combination in between.
     """
@@ -30,7 +39,7 @@ def get(obj, attr, **kwargs):
     return obj
 
 
-def set(obj, attr, val):
+def set(obj: Any, attr: str, val: Any) -> None:
     """A setattr that supports nested lookups on objects, dicts, lists, and
     any combination in between.
     """
@@ -41,7 +50,7 @@ def set(obj, attr, val):
         setattr(obj, attr_or_key, val)
 
 
-def delete(obj, attr):
+def delete(obj: Any, attr: str) -> None:
     """A delattr that supports deletion of a nested lookups on objects,
     dicts, lists, and any combination in between.
     """
@@ -52,7 +61,7 @@ def delete(obj, attr):
         delattr(obj, attr_or_key)
 
 
-def lookup(obj, attr):
+def lookup(obj: Any, attr: str) -> tuple[Any, Any, bool]:
     """Like get but instead of returning the final value it returns the
     object and action that will be done.
     """
@@ -71,7 +80,7 @@ def lookup(obj, attr):
     raise NotImplementedError("Node is not supported: %s" % node)
 
 
-def _parse(attr):
+def _parse(attr: str) -> Iterator[ast.AST]:
     """Parse and validate an attr string"""
     if not isinstance(attr, _STRING_TYPE):
         raise TypeError("Attribute name must be a string")
@@ -81,40 +90,23 @@ def _parse(attr):
     return reversed([n for n in ast.walk(nodes[0]) if isinstance(n, _AST_TYPES)])
 
 
-def _lookup_subscript_value(node):
-    """Lookup the value of ast node on the object.
-
-    Compatible with Python 3.14+ which removed ast.Num and ast.Str
-    """
-    if isinstance(node, ast.Index):
-        node = node.value
-
-    # Python 3.14+ uses ast.Constant for all constants
+def _lookup_subscript_value(node: ast.AST) -> Any:
+    """Lookup the value of an AST subscript node on Python 3.10+."""
     if isinstance(node, ast.Constant):
         return node.value
-
-    # Fallback for older Python versions
-    if sys.version_info < (3, 14):
-        # Handle numeric indexes
-        if hasattr(ast, "Num") and isinstance(node, ast.Num):
-            return node.n
-        # Handle string keys
-        elif hasattr(ast, "Str") and isinstance(node, ast.Str):
-            return node.s
 
     # Handle negative indexes
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         operand = node.operand
         if isinstance(operand, ast.Constant):
-            return -operand.value
-        # Fallback for older Python
-        elif sys.version_info < (3, 14) and hasattr(ast, "Num") and isinstance(operand, ast.Num):
-            return -operand.n
+            if isinstance(operand.value, (int, float, complex)):
+                return -operand.value
+            raise TypeError(f"bad operand type for unary -: {type(operand.value).__name__!r}")
 
     raise NotImplementedError("Subscript node is not supported: %s" % ast.dump(node))
 
 
-def _lookup(obj, node):
+def _lookup(obj: Any, node: ast.AST) -> Any:
     """Lookup the given ast node on the object."""
     if isinstance(node, ast.Attribute):
         return getattr(obj, node.attr)
