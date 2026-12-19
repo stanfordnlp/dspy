@@ -78,12 +78,16 @@ class COPRO(Teleprompter):
         self.track_stats = track_stats
 
     def _check_candidates_equal(self, candidate1, candidate2):
-        for p1, p2 in zip(candidate1["program"].predictors(), candidate2["program"].predictors(), strict=False):
+        p1_list = candidate1["program"].predictors()
+        p2_list = candidate2["program"].predictors()
+        if len(p1_list) != len(p2_list):
+            return False
+        for p1, p2 in zip(p1_list, p2_list, strict=True):
             if self._get_signature(p1).instructions != self._get_signature(p2).instructions:
                 return False
             *_, p1_last_field = self._get_signature(p1).fields.values()
             *_, p2_last_field = self._get_signature(p2).fields.values()
-            if p1_last_field != p2_last_field:
+            if p1_last_field.json_schema_extra != p2_last_field.json_schema_extra:
                 return False
         return True
 
