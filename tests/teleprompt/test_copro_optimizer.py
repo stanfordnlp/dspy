@@ -176,3 +176,70 @@ def test_statistics_tracking_during_optimization():
     ), "Optimizer did not properly populate the latest results statistics"
 
     # Additional detailed checks can be added here to verify the contents of the tracked statistics
+
+
+def test_drop_duplicates_compares_field_metadata():
+    optimizer = COPRO(metric=simple_metric, breadth=2, depth=1)
+
+    p1 = dspy.Predict("input -> output")
+    p1.signature = p1.signature.with_instructions("Solve cleanly").with_updated_fields("output", prefix="Answer:")
+
+    p2 = dspy.Predict("input -> output")
+    p2.signature = p2.signature.with_instructions("Solve cleanly").with_updated_fields("output", prefix="Answer:")
+
+    p3 = dspy.Predict("input -> output")
+    p3.signature = p3.signature.with_instructions("Solve cleanly").with_updated_fields("output", prefix="Output:")
+
+    candidates = [
+        {"program": p1, "score": 1.0},
+        {"program": p2, "score": 1.0},
+        {"program": p3, "score": 1.0},
+    ]
+
+    assert optimizer._check_candidates_equal(candidates[0], candidates[1])
+    assert not optimizer._check_candidates_equal(candidates[0], candidates[2])
+
+    deduped = optimizer._drop_duplicates(candidates)
+    assert len(deduped) == 2
+    assert [c["program"] for c in deduped] == [p1, p3]
+
+
+def test_compile_deduplicates_multi_predictor_candidates():
+    class TwoStepModule(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.step1 = dspy.Predict("input -> intermediate")
+            self.step2 = dspy.Predict("intermediate -> output")
+
+        def forward(self, input):
+            mid = self.step1(input=input).intermediate
+            return self.step2(intermediate=mid)
+
+    def step_lm_responses():
+        responses = [
+            {"proposed_instruction": "Step 1 optimized", "proposed_prefix_for_output_field": "Mid:"},
+            {"proposed_instruction": "Step 2 optimized", "proposed_prefix_for_output_field": "Out:"},
+        ]
+        # 4 candidate evaluations x 1 trainset example x 2 predictor calls each
+        for _ in range(4):
+            responses.append({"intermediate": "sky"})
+            responses.append({"output": "blue"})
+        return responses
+
+    dspy.configure(lm=DummyLM(step_lm_responses()))
+    optimizer = COPRO(metric=simple_metric, breadth=2, depth=1)
+    optimized = optimizer.compile(
+        TwoStepModule(),
+        trainset=trainset[:1],
+        eval_kwargs={"num_threads": 1, "display_progress": False},
+    )
+
+    signatures = [
+        tuple(
+            (p.signature.instructions, list(p.signature.fields.values())[-1].json_schema_extra["prefix"])
+            for p in candidate["program"].predictors()
+        )
+        for candidate in optimized.candidate_programs
+    ]
+    assert len(signatures) == len(set(signatures))
+    assert len(optimized.candidate_programs) == 3
