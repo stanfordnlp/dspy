@@ -503,12 +503,13 @@ class ToolCalls(Type):
                 saved["continuation"] = call.continuation
             calls.append(saved)
         data = {"tool_calls": calls}
-        if self.tool_call_results is not None:
-            data["tool_call_results"] = TypeAdapter(type(self.tool_call_results)).dump_python(
-                self.tool_call_results,
-                mode="json",
-                fallback=str,
-            )
+        results = self.tool_call_results
+        if results is not None:
+            try:
+                data["tool_call_results"] = TypeAdapter(type(results)).dump_python(results, mode="json", fallback=str)
+            except UnicodeDecodeError:
+                # Raw dictionaries and lists bypass ToolCallResult's field serializer.
+                data["tool_call_results"] = pydantic_core.to_jsonable_python(results, bytes_mode="base64", fallback=str)
         return data
 
     @pydantic.model_validator(mode="before")

@@ -954,6 +954,26 @@ def test_tool_call_results_history_serializes_nested_bytes(payload, encoded):
     ]
 
 
+@pytest.mark.parametrize("as_list", [False, True])
+def test_tool_calls_history_serializes_binary_in_raw_results(as_list):
+    class Quantity(BaseModel):
+        units: int
+
+        @field_serializer("units", when_used="json")
+        def serialize_units(self, units: int) -> str:
+            return f"{units} units"
+
+    call = ToolCalls.ToolCall(id="read_id", name="read", args={"file": "output.bin"})
+    result = {"call_id": call.id, "name": call.name, "value": {"data": [b"\xff"], "quantity": Quantity(units=3)}}
+    results = [result] if as_list else {"tool_call_results": [result]}
+    history = dspy.History(messages=[{"tool_calls": ToolCalls(tool_calls=[call], tool_call_results=results)}])
+
+    trace = json.loads(history.model_dump_json())["messages"][0]["tool_calls"]
+    saved = {**result, "value": {"data": ["_w=="], "quantity": {"units": "3 units"}}}
+    assert trace["tool_call_results"] == ([saved] if as_list else {"tool_call_results": [saved]})
+    assert trace["tool_calls"] == [{"id": "read_id", "name": "read", "args": {"file": "output.bin"}}]
+
+
 def test_tool_call_results_can_round_trip_as_native_tool_result_message():
     tool_call = ToolCalls.ToolCall(id="call_1", name="search", args={"query": "cats"})
     results = ToolCallResults.from_tool_calls_and_values([tool_call], ['{"items": ["cat"]}'])
