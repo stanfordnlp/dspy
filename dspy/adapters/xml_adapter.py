@@ -1,3 +1,4 @@
+import json
 import re
 import types
 import xml.etree.ElementTree as ET
@@ -12,6 +13,7 @@ from pydantic import TypeAdapter
 from typing_extensions import is_typeddict
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
+from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.utils import (
     apply_output_field_defaults,
     format_field_value,
@@ -32,6 +34,27 @@ _SCALAR_TYPE_ADAPTERS: dict[str, TypeAdapter[Any]] = {
     "integer": TypeAdapter(int),
     "number": TypeAdapter(float),
 }
+_SCHEMA_META_KEYS = frozenset({"title", "description", "default", "examples"})
+_literal_field = re.compile(r"<([A-Za-z_][\w.-]*)>(?:\n([^<]*)\n|([^<\r\n]*))</\1>(?:\n\s*|\Z)", re.ASCII)
+
+
+def _literal_fields(outputs, text):
+    """Recognize only complete, ordered scalar responses without embedded tags."""
+    fields = {}
+    pos = 0
+    for name, field in outputs.items():
+        if field.annotation not in (str, int, float, bool, Reasoning):
+            return None
+        match = _literal_field.match(text, pos)
+        if not match or name != match[1]:
+            return None
+        # Multiline leaves preserve whitespace inside the two framing newlines.
+        value = match[2].removesuffix("\r") if match[2] is not None else match[3].strip()
+        if field.annotation is Reasoning and not value.strip():
+            return None  # An empty object lacks the required content field.
+        fields[name] = value
+        pos = match.end()
+    return fields if pos == len(text) else None
 
 
 class XMLAdapter(ChatAdapter):
@@ -140,14 +163,21 @@ class XMLAdapter(ChatAdapter):
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         fields = {}
         context = "Failed to parse XML"
-        schemas = {
-            name: TypeAdapter(field.annotation).json_schema(by_alias=False)
-            for name, field in signature.output_fields.items()
-        }
+        outputs = signature.output_fields
+        text = completion.strip()
+        literals = _literal_fields(outputs, text)
+        if literals is None:
+            schemas = {name: TypeAdapter(field.annotation).json_schema(by_alias=False) for name, field in outputs.items()}
         try:
+            if literals is not None:
+                for name, value in literals.items():
+                    context = f"Failed to parse field {name}"
+                    fields[name] = parse_value(value, outputs[name].annotation)
+                return fields
+
             root = ET.Element("dspy_root")
-            prefix = _XMLPrefixParser(signature.output_fields)
-            text = prefix.feed(completion.strip(), final=True)
+            prefix = _XMLPrefixParser(outputs)
+            text = prefix.feed(text, final=True)
             if text is None:
                 raise ET.ParseError("Incomplete leading thought block")
             if prefix.fenced:
@@ -160,9 +190,9 @@ class XMLAdapter(ChatAdapter):
             parser = _XMLParser(root, {"properties": schemas}, {})
             parser.feed(text, final=True)
             elements = self._group_children(root)
-            if "<" in parser.buffer or {child.tag for child in root} - signature.output_fields.keys():
+            if "<" in parser.buffer or {child.tag for child in root} - outputs.keys():
                 raise ET.ParseError("Unexpected output field or closing tag")
-            for name, field in signature.output_fields.items():
+            for name, field in outputs.items():
                 if name not in elements:
                     continue
                 context = f"Failed to parse field {name}"
@@ -187,7 +217,7 @@ class XMLAdapter(ChatAdapter):
                 message=f"{context}: {e}",
             ) from e
         fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="XMLAdapter", signature=signature, lm_response=completion, parsed_result=fields
             )
@@ -224,7 +254,16 @@ class XMLAdapter(ChatAdapter):
     def _schemas(cls, schema: dict, definitions: dict, child: str | None = None, index: int = 0) -> list[dict]:
         schema = definitions.get(schema.get("$ref", "").rsplit("/", 1)[-1], schema)
         if choices := schema.get("anyOf", schema.get("oneOf")):
-            return [s for branch in choices for s in cls._schemas(branch, definitions, child, index)]
+            cache: dict[int, str] = {}
+            seen: set[str] = set()
+            result: list[dict] = []
+            for branch in choices:
+                for sub in cls._schemas(branch, definitions, child, index):
+                    key = cls._schema_key(sub, cache)
+                    if key not in seen:
+                        seen.add(key)
+                        result.append(sub)
+            return result
         if child is None:
             return [schema]
         if schema.get("type") == "array":
@@ -291,6 +330,32 @@ class XMLAdapter(ChatAdapter):
         return schema
 
     @classmethod
+    def _normalize_schema_for_key(cls, node: Any) -> Any:
+        if isinstance(node, dict):
+            result = {}
+            for key, item in node.items():
+                if key in _SCHEMA_META_KEYS:
+                    continue
+                if key in ("properties", "$defs") and isinstance(item, dict):
+                    result[key] = {name: cls._normalize_schema_for_key(sub) for name, sub in item.items()}
+                elif key in ("const", "enum", "discriminator"):
+                    result[key] = item
+                else:
+                    result[key] = cls._normalize_schema_for_key(item)
+            return result
+        if isinstance(node, list):
+            return [cls._normalize_schema_for_key(item) for item in node]
+        return node
+
+    @classmethod
+    def _schema_key(cls, schema: dict, cache: dict[int, str]) -> str:
+        schema_id = id(schema)
+        if (key := cache.get(schema_id)) is None:
+            key = json.dumps(cls._normalize_schema_for_key(schema), sort_keys=True, separators=(",", ":"))
+            cache[schema_id] = key
+        return key
+
+    @classmethod
     def _matches_schema(
         cls,
         value: Any,
@@ -298,6 +363,32 @@ class XMLAdapter(ChatAdapter):
         definitions: dict,
         *,
         _seen_refs: frozenset[str] = frozenset(),
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool] | None = None,
+        _schema_keys: dict[int, str] | None = None,
+    ) -> bool:
+        if _match_cache is None or _schema_keys is None:
+            return cls._matches_schema_uncached(
+                value, schema, definitions, _seen_refs=_seen_refs, _match_cache={}, _schema_keys={}
+            )
+        cache_key = (id(value), cls._schema_key(schema, _schema_keys), _seen_refs)
+        if (cached := _match_cache.get(cache_key)) is not None:
+            return cached
+        result = cls._matches_schema_uncached(
+            value, schema, definitions, _seen_refs=_seen_refs, _match_cache=_match_cache, _schema_keys=_schema_keys
+        )
+        _match_cache[cache_key] = result
+        return result
+
+    @classmethod
+    def _matches_schema_uncached(
+        cls,
+        value: Any,
+        schema: dict,
+        definitions: dict,
+        *,
+        _seen_refs: frozenset[str],
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool],
+        _schema_keys: dict[int, str],
     ) -> bool:
         visited = set(_seen_refs)
         schema = cls._resolve_ref(schema, definitions, visited)
@@ -305,7 +396,17 @@ class XMLAdapter(ChatAdapter):
         if "$ref" in schema:
             return False
         if choices := schema.get("anyOf", schema.get("oneOf")):
-            return any(cls._matches_schema(value, branch, definitions, _seen_refs=seen_refs) for branch in choices)
+            return any(
+                cls._matches_schema(
+                    value,
+                    branch,
+                    definitions,
+                    _seen_refs=seen_refs,
+                    _match_cache=_match_cache,
+                    _schema_keys=_schema_keys,
+                )
+                for branch in choices
+            )
         if "const" in schema or "enum" in schema:
             allowed = schema["enum"] if "enum" in schema else [schema["const"]]
             if any(value == option and type(value) is type(option) for option in allowed):
@@ -344,7 +445,10 @@ class XMLAdapter(ChatAdapter):
             for i, item in enumerate(value):
                 item_schema = prefix[i] if i < len(prefix) else rest
                 if item_schema is False or (
-                    isinstance(item_schema, dict) and not cls._matches_schema(item, item_schema, definitions)
+                    isinstance(item_schema, dict)
+                    and not cls._matches_schema(
+                        item, item_schema, definitions, _match_cache=_match_cache, _schema_keys=_schema_keys
+                    )
                 ):
                     return False
             return True
@@ -364,7 +468,9 @@ class XMLAdapter(ChatAdapter):
                     prop_schema = additional
                 else:
                     continue
-                if not cls._matches_schema(item, prop_schema, definitions):
+                if not cls._matches_schema(
+                    item, prop_schema, definitions, _match_cache=_match_cache, _schema_keys=_schema_keys
+                ):
                     return False
             return True
         return True
@@ -378,6 +484,57 @@ class XMLAdapter(ChatAdapter):
         *,
         _coerce_literal: bool = True,
         _seen_refs: frozenset[str] = frozenset(),
+        _value_cache: dict[tuple[tuple[int, ...], str, bool, frozenset[str]], tuple[bool, Any]] | None = None,
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool] | None = None,
+        _schema_keys: dict[int, str] | None = None,
+    ) -> Any:
+        if _value_cache is None:
+            _value_cache = {}
+        if _match_cache is None:
+            _match_cache = {}
+        if _schema_keys is None:
+            _schema_keys = {}
+        # Cache conversions and schema checks per parse so recursive unions stay linear across branches.
+        cache_key = (
+            tuple(id(el) for el in elements),
+            cls._schema_key(schema, _schema_keys),
+            _coerce_literal,
+            _seen_refs,
+        )
+        if (cached := _value_cache.get(cache_key)) is not None:
+            ok, payload = cached
+            if ok:
+                return payload
+            raise payload
+        try:
+            value = cls._elements_to_value_uncached(
+                elements,
+                schema,
+                definitions,
+                _coerce_literal=_coerce_literal,
+                _seen_refs=_seen_refs,
+                _value_cache=_value_cache,
+                _match_cache=_match_cache,
+                _schema_keys=_schema_keys,
+            )
+        except ValueError as err:
+            _value_cache[cache_key] = (False, err)
+            raise
+        _value_cache[cache_key] = (True, value)
+        return value
+
+    @classmethod
+    def _elements_to_value_uncached(
+        cls,
+        elements: list[ET.Element],
+        schema: dict,
+        definitions: dict,
+        *,
+        _coerce_literal: bool,
+        _seen_refs: frozenset[str],
+        _value_cache: dict[tuple[tuple[int, ...], str, bool, frozenset[str]], tuple[bool, Any]],
+        _match_cache: dict[tuple[int, str, frozenset[str]], bool],
+        _schema_keys: dict[int, str],
     ) -> Any:
         visited = set(_seen_refs)
         schema = cls._resolve_ref(schema, definitions, visited)
@@ -395,7 +552,14 @@ class XMLAdapter(ChatAdapter):
             tags = cls._group_children(elements[0]).get(discriminator.get("propertyName"), [])
             if len(tags) == 1 and (ref := discriminator.get("mapping", {}).get((tags[0].text or "").strip())):
                 return cls._elements_to_value(
-                    elements, {"$ref": ref}, definitions, _coerce_literal=_coerce_literal, _seen_refs=seen_refs
+                    elements,
+                    {"$ref": ref},
+                    definitions,
+                    _coerce_literal=_coerce_literal,
+                    _seen_refs=seen_refs,
+                    _value_cache=_value_cache,
+                    _match_cache=_match_cache,
+                    _schema_keys=_schema_keys,
                 )
             non_null = [choice for choice in choices if choice.get("type") != "null"]
             if non_null:
@@ -426,7 +590,14 @@ class XMLAdapter(ChatAdapter):
                     ordered = non_null
                 if len(ordered) == 1:
                     return cls._elements_to_value(
-                        elements, ordered[0], definitions, _coerce_literal=coerce_literal, _seen_refs=seen_refs
+                        elements,
+                        ordered[0],
+                        definitions,
+                        _coerce_literal=coerce_literal,
+                        _seen_refs=seen_refs,
+                        _value_cache=_value_cache,
+                        _match_cache=_match_cache,
+                        _schema_keys=_schema_keys,
                     )
                 first_value = None
                 has_value = False
@@ -434,12 +605,26 @@ class XMLAdapter(ChatAdapter):
                 for candidate in ordered:
                     try:
                         value = cls._elements_to_value(
-                            elements, candidate, definitions, _coerce_literal=coerce_literal, _seen_refs=seen_refs
+                            elements,
+                            candidate,
+                            definitions,
+                            _coerce_literal=coerce_literal,
+                            _seen_refs=seen_refs,
+                            _value_cache=_value_cache,
+                            _match_cache=_match_cache,
+                            _schema_keys=_schema_keys,
                         )
                     except ValueError as err:
                         last_error = err
                         continue
-                    if cls._matches_schema(value, candidate, definitions, _seen_refs=seen_refs):
+                    if cls._matches_schema(
+                        value,
+                        candidate,
+                        definitions,
+                        _seen_refs=seen_refs,
+                        _match_cache=_match_cache,
+                        _schema_keys=_schema_keys,
+                    ):
                         return value
                     if not has_value:
                         first_value = value
@@ -460,7 +645,14 @@ class XMLAdapter(ChatAdapter):
                 elements = items
             prefix = schema.get("prefixItems", [])
             return [
-                cls._elements_to_value([element], prefix[i] if i < len(prefix) else schema.get("items", {}), definitions)
+                cls._elements_to_value(
+                    [element],
+                    prefix[i] if i < len(prefix) else schema.get("items", {}),
+                    definitions,
+                    _value_cache=_value_cache,
+                    _match_cache=_match_cache,
+                    _schema_keys=_schema_keys,
+                )
                 for i, element in enumerate(elements)
             ]
         element = elements[0]
@@ -468,7 +660,7 @@ class XMLAdapter(ChatAdapter):
             raise ValueError("Scalar values cannot contain child fields")
         children = cls._group_children(element)
         if not children:
-            if schema.get("type") == "object" and not (element.text or "").strip() and not schema.get("required"):
+            if schema.get("type") == "object" and not (element.text or "").strip():
                 return {}
             values = [element.text or "" for element in elements]
             if coerce_literal and ("enum" in schema or "const" in schema):
@@ -483,7 +675,14 @@ class XMLAdapter(ChatAdapter):
         if not isinstance(child_schema, dict):
             child_schema = {}
         return {
-            name: cls._elements_to_value(items, properties.get(name, child_schema), definitions)
+            name: cls._elements_to_value(
+                items,
+                properties.get(name, child_schema),
+                definitions,
+                _value_cache=_value_cache,
+                _match_cache=_match_cache,
+                _schema_keys=_schema_keys,
+            )
             for name, items in children.items()
         }
 

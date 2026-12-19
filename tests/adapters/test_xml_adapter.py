@@ -30,6 +30,25 @@ def test_xml_adapter_format_and_parse_basic():
     assert parsed == {"answer": "Paris"}
 
 
+def test_xml_adapter_ordered_scalars_preserve_framing_and_validation():
+    signature = dspy.Signature("-> text, count: int, ready: bool")
+    adapter = XMLAdapter()
+    response = "<text>\n  first\nsecond  \n</text>\n\n<count> 2 </count>\n<ready>true</ready>"
+    assert adapter.parse(signature, response) == {"text": "  first\nsecond  ", "count": 2, "ready": True}
+    with pytest.raises(dspy.AdapterParseError, match="Failed to parse field count"):
+        adapter.parse(signature, response.replace(" 2 ", " invalid "))
+    with pytest.raises(dspy.AdapterParseError):
+        adapter.parse(signature, response + "\n<unknown>extra</unknown>")
+
+
+def test_xml_adapter_reasoning_requires_content():
+    signature = dspy.Signature("question -> plan: dspy.Reasoning")
+    adapter = XMLAdapter()
+    with pytest.raises(dspy.AdapterParseError):
+        adapter.parse(signature, "<plan>\n  \n</plan>")
+    assert adapter.parse(signature, "<plan><content>Subtract</content></plan>")["plan"] == "Subtract"
+
+
 @pytest.mark.parametrize(
     "annotation, text, expected",
     [
@@ -1922,3 +1941,101 @@ def test_xml_adapter_nested_union_falls_through_to_matching_later_branch():
     strict_sig = dspy.Signature({"out": (StrictOuter, dspy.OutputField())})
     with pytest.raises(dspy.utils.exceptions.AdapterParseError):
         adapter.parse(strict_sig, "<out><choice><value>not-a-number</value></choice></out>")
+
+
+@pytest.mark.parametrize("child_first", [False, True])
+def test_xml_adapter_recursive_union_avoids_exponential_backtracking(child_first, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    if child_first:
+
+        class NodeA(pydantic.BaseModel):
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch A child")
+            kind: Literal["a"]
+
+        class NodeB(pydantic.BaseModel):
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch B child")
+            kind: Literal["b"]
+    else:
+
+        class NodeA(pydantic.BaseModel):
+            kind: Literal["a"]
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch A child")
+
+        class NodeB(pydantic.BaseModel):
+            kind: Literal["b"]
+            child: "NodeA | NodeB | None" = pydantic.Field(default=None, description="branch B child")
+
+    NodeA.model_rebuild()
+    NodeB.model_rebuild()
+
+    def build_case(depth: int, root_kind: str = "b"):
+        expected_obj: NodeB | None = None
+        wire = "<root>"
+        for i in range(depth):
+            kind = root_kind if i == 0 else "b"
+            if root_kind == "b":
+                expected_obj = NodeB(kind="b", child=expected_obj)
+            wire += f"<kind>{kind}</kind><child>"
+        wire = wire.removesuffix("<child>") + "</child>" * (depth - 1) + "</root>"
+        return expected_obj, wire
+
+    def build_dict(depth: int, root_kind: str = "b"):
+        node: dict | None = None
+        for i in range(depth - 1, -1, -1):
+            kind = root_kind if i == 0 else "b"
+            node = {"kind": kind} if node is None else {"kind": kind, "child": node}
+        return node
+
+    signature = dspy.Signature({"root": (NodeA | NodeB, dspy.OutputField())})
+    adapter = XMLAdapter(use_json_adapter_fallback=False)
+    root_schema = pydantic.TypeAdapter(NodeA | NodeB).json_schema(by_alias=False)
+    definitions = root_schema.get("$defs", {})
+
+    convert_calls = 0
+    match_calls = 0
+    orig_convert = XMLAdapter._elements_to_value_uncached.__func__
+    orig_match = XMLAdapter._matches_schema_uncached.__func__
+
+    def count_convert(cls, *args, **kwargs):
+        nonlocal convert_calls
+        convert_calls += 1
+        return orig_convert(cls, *args, **kwargs)
+
+    def count_match(cls, *args, **kwargs):
+        nonlocal match_calls
+        match_calls += 1
+        return orig_match(cls, *args, **kwargs)
+
+    monkeypatch.setattr(XMLAdapter, "_elements_to_value_uncached", classmethod(count_convert))
+    monkeypatch.setattr(XMLAdapter, "_matches_schema_uncached", classmethod(count_match))
+
+    # Exercise deep chains directly against _elements_to_value so Pydantic's own
+    # undiscriminated-union validator does not dominate runtime.
+    deep = 25
+    _, deep_wire = build_case(deep)
+    deep_element = ET.fromstring(deep_wire)
+    assert adapter._elements_to_value([deep_element], root_schema, definitions) == build_dict(deep)
+    assert convert_calls < 10 * deep
+    assert match_calls < 10 * deep
+
+    _, invalid_deep_wire = build_case(deep, root_kind="c")
+    convert_calls = 0
+    match_calls = 0
+    invalid_element = ET.fromstring(invalid_deep_wire)
+    assert adapter._elements_to_value([invalid_element], root_schema, definitions) == build_dict(deep, root_kind="c")
+    assert convert_calls < 10 * deep
+    assert match_calls < 10 * deep
+
+    # End-to-end parse check at a depth where Pydantic validates quickly.
+    shallow = 8
+    expected_shallow, shallow_wire = build_case(shallow)
+    convert_calls = 0
+    match_calls = 0
+    assert adapter.parse(signature, shallow_wire)["root"] == expected_shallow
+    assert convert_calls < 10 * shallow
+    assert match_calls < 10 * shallow
+
+    _, invalid_shallow_wire = build_case(shallow, root_kind="c")
+    with pytest.raises(dspy.utils.exceptions.AdapterParseError):
+        adapter.parse(signature, invalid_shallow_wire)

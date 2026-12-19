@@ -108,7 +108,9 @@ Tries `copy.deepcopy`, falls back to attribute-by-attribute copy on `TypeError`.
 ### Batch execution
 
 **`Module.batch(examples, num_threads=None, max_errors=None, return_failed_examples=False, ...)`**  
-Runs the module against many examples in parallel. Internally wraps `dspy.Parallel`, which snapshots `dspy.settings` and re-applies the snapshot inside each worker thread (so an outer `dspy.context(lm=...)` is honored). Returns predictions in input order. Use it for evaluation, demo collection, and any embarrassingly-parallel inference.
+Pass one dictionary per call: `qa.batch([{"question": "Why?"}, {"question": "How?"}])`. Every key becomes a keyword argument. For labeled data, use `dspy.Example` with `with_inputs()` to keep labels out of the call.
+
+`batch` runs calls in parallel with the current `dspy.context` and returns results in input order.
 
 ### Debugging
 

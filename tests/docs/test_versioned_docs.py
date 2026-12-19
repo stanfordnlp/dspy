@@ -283,6 +283,7 @@ def test_mike_current_is_mutable_and_default(tmp_path):
     assert 'location.replace("/current/guide/"' in branch_file(repository, "versioned-docs", "guide/index.html")
     host_config = json.loads(branch_file(repository, "versioned-docs", "vercel.json"))
     assert host_config["framework"] is None
+    assert host_config["installCommand"] == ""
     assert host_config["buildCommand"] == "true"
     assert host_config["outputDirectory"] == "."
     assert host_config["redirects"] == [
