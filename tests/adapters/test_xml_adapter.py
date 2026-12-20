@@ -30,6 +30,25 @@ def test_xml_adapter_format_and_parse_basic():
     assert parsed == {"answer": "Paris"}
 
 
+def test_xml_adapter_ordered_scalars_preserve_framing_and_validation():
+    signature = dspy.Signature("-> text, count: int, ready: bool")
+    adapter = XMLAdapter()
+    response = "<text>\n  first\nsecond  \n</text>\n\n<count> 2 </count>\n<ready>true</ready>"
+    assert adapter.parse(signature, response) == {"text": "  first\nsecond  ", "count": 2, "ready": True}
+    with pytest.raises(dspy.AdapterParseError, match="Failed to parse field count"):
+        adapter.parse(signature, response.replace(" 2 ", " invalid "))
+    with pytest.raises(dspy.AdapterParseError):
+        adapter.parse(signature, response + "\n<unknown>extra</unknown>")
+
+
+def test_xml_adapter_reasoning_requires_content():
+    signature = dspy.Signature("question -> plan: dspy.Reasoning")
+    adapter = XMLAdapter()
+    with pytest.raises(dspy.AdapterParseError):
+        adapter.parse(signature, "<plan>\n  \n</plan>")
+    assert adapter.parse(signature, "<plan><content>Subtract</content></plan>")["plan"] == "Subtract"
+
+
 @pytest.mark.parametrize(
     "annotation, text, expected",
     [

@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 from typing_extensions import is_typeddict
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
+from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.utils import (
     apply_output_field_defaults,
     format_field_value,
@@ -27,6 +28,26 @@ from dspy.utils.exceptions import AdapterParseError
 _compile_xml_pattern = lru_cache(maxsize=128)(regex.compile)
 _xml_whitespace = re.compile(r"\s*")
 _xml_newline = re.compile(r"[ \t]*\r?\n")
+_literal_field = re.compile(r"<([A-Za-z_][\w.-]*)>(?:\n([^<]*)\n|([^<\r\n]*))</\1>(?:\n\s*|\Z)", re.ASCII)
+
+
+def _literal_fields(outputs, text):
+    """Recognize only complete, ordered scalar responses without embedded tags."""
+    fields = {}
+    pos = 0
+    for name, field in outputs.items():
+        if field.annotation not in (str, int, float, bool, Reasoning):
+            return None
+        match = _literal_field.match(text, pos)
+        if not match or name != match[1]:
+            return None
+        # Multiline leaves preserve whitespace inside the two framing newlines.
+        value = match[2].removesuffix("\r") if match[2] is not None else match[3].strip()
+        if field.annotation is Reasoning and not value.strip():
+            return None  # An empty object lacks the required content field.
+        fields[name] = value
+        pos = match.end()
+    return fields if pos == len(text) else None
 
 
 class XMLAdapter(ChatAdapter):
@@ -135,14 +156,21 @@ class XMLAdapter(ChatAdapter):
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         fields = {}
         context = "Failed to parse XML"
-        schemas = {
-            name: TypeAdapter(field.annotation).json_schema(by_alias=False)
-            for name, field in signature.output_fields.items()
-        }
+        outputs = signature.output_fields
+        text = completion.strip()
+        literals = _literal_fields(outputs, text)
+        if literals is None:
+            schemas = {name: TypeAdapter(field.annotation).json_schema(by_alias=False) for name, field in outputs.items()}
         try:
+            if literals is not None:
+                for name, value in literals.items():
+                    context = f"Failed to parse field {name}"
+                    fields[name] = parse_value(value, outputs[name].annotation)
+                return fields
+
             root = ET.Element("dspy_root")
-            prefix = _XMLPrefixParser(signature.output_fields)
-            text = prefix.feed(completion.strip(), final=True)
+            prefix = _XMLPrefixParser(outputs)
+            text = prefix.feed(text, final=True)
             if text is None:
                 raise ET.ParseError("Incomplete leading thought block")
             if prefix.fenced:
@@ -155,9 +183,9 @@ class XMLAdapter(ChatAdapter):
             parser = _XMLParser(root, {"properties": schemas}, {})
             parser.feed(text, final=True)
             elements = self._group_children(root)
-            if "<" in parser.buffer or {child.tag for child in root} - signature.output_fields.keys():
+            if "<" in parser.buffer or {child.tag for child in root} - outputs.keys():
                 raise ET.ParseError("Unexpected output field or closing tag")
-            for name, field in signature.output_fields.items():
+            for name, field in outputs.items():
                 if name not in elements:
                     continue
                 context = f"Failed to parse field {name}"
@@ -182,7 +210,7 @@ class XMLAdapter(ChatAdapter):
                 message=f"{context}: {e}",
             ) from e
         fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="XMLAdapter", signature=signature, lm_response=completion, parsed_result=fields
             )

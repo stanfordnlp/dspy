@@ -16,8 +16,10 @@ import inspect
 from collections.abc import AsyncIterator, Iterator
 from typing import Protocol, runtime_checkable
 
-from dspy._vendor.lm15.types import StreamEvent
+# Initialize lm15 before its submodules when clients and adapters load concurrently.
 from dspy.lm15 import Request, Response
+
+from dspy._vendor.lm15.types import StreamEvent  # isort: skip
 
 
 class Engine(Protocol):

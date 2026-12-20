@@ -2565,6 +2565,27 @@ def test_citations_output_field_keeps_json_schema_in_prompt():
 
 
 @pytest.mark.parametrize("adapter", [dspy.ChatAdapter(), dspy.JSONAdapter(), dspy.XMLAdapter()])
+def test_format_reads_current_inputs_examples_and_signature_metadata(adapter):
+    signature = dspy.Signature("city -> country", "First task")
+    demos = [dspy.Example(city="Vienna", country="Austria")]
+    first = adapter.format(signature, demos, {"city": "Paris"})
+    demos[0].country = "AT"
+    second = adapter.format(signature, demos, {"city": "Brussels"})
+    assert first.system == second.system
+    assert "Austria" in first.messages[1].text and "AT" in second.messages[1].text
+    assert "Paris" in first.messages[2].text and "Paris" not in second.messages[2].text
+    assert "Brussels" in second.messages[2].text
+
+    signature.instructions = "Second task"
+    assert "Second task" in adapter.format(signature, [], {"city": "Madrid"}).system
+    signature.output_fields["country"].json_schema_extra["desc"] = "ISO code"
+    third = adapter.format(signature, [], {"city": "Madrid"})
+    assert len(third.messages) == 1
+    assert "ISO code" in third.system and "Second task" in third.system
+    assert "First task" not in third.system
+
+
+@pytest.mark.parametrize("adapter", [dspy.ChatAdapter(), dspy.JSONAdapter(), dspy.XMLAdapter()])
 def test_history_replay_preserves_previous_request_prefix(adapter):
     class Conversation(dspy.Signature):
         question: str = dspy.InputField()

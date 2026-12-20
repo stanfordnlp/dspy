@@ -31,3 +31,33 @@ body:
       label: "Additional Context"
       description: "Any links, references, or extra details?"
       placeholder: "Example: This feature exists in XYZ tool."
+
+  - type: dropdown
+    id: origin
+    attributes:
+      label: "Where does this request come from?"
+      description: "See [AI-Generated Contributions](https://github.com/stanfordnlp/dspy/blob/main/CONTRIBUTING.md#ai-generated-contributions)."
+      options:
+        - A need I ran into while using DSPy for a real task
+        - A sweep for issues (e.g. AI or automated code review)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: "What is your use case?"
+      description: "Describe the real task this would help with, or how the sweep was run (tools, prompts). Don't share private or sensitive details."
+      placeholder: "Example: I optimize a multi-hop QA program nightly and need to resume optimization from a checkpoint."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: ai-policy
+    attributes:
+      label: "AI contribution policy"
+      description: "Issues from fully autonomous AI agents will be closed without review."
+      options:
+        - label: I am a human submitting this request myself, not a fully autonomous AI agent.
+          required: true
