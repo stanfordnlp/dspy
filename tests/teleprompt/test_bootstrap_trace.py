@@ -216,6 +216,39 @@ def test_gepa_reflective_dataset_matches_shared_signature_predictors_by_name():
     assert "failed to parse" in reflective["second"][0]["Feedback"]
 
 
+
+@pytest.mark.parametrize("wrapper", [dspy.BestOfN, dspy.Refine])
+def test_gepa_reflective_dataset_matches_wrapped_predictors_by_name(wrapper):
+    from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
+
+    class Pipeline(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = dspy.Predict("text -> answer")
+            self.second = dspy.Predict("text -> answer")
+
+        def forward(self, text):
+            intermediate = self.first(text=text).answer
+            return self.second(text=intermediate)
+
+    program = wrapper(Pipeline(), N=1, reward_fn=lambda args, pred: 1.0, threshold=1.0)
+    adapter = dspy.JSONAdapter()
+    lm = DummyLM([{"answer": "intermediate"}, {"answer": "final"}], adapter=adapter)
+    candidate = {name: pred.signature.instructions for name, pred in program.named_predictors()}
+    gepa_adapter = DspyAdapter(
+        student_module=program,
+        metric_fn=lambda *args, **kwargs: 1.0,
+        feedback_map={name: lambda **kwargs: {"score": 1.0, "feedback": "ok"} for name in candidate},
+    )
+    batch = [Example(text="original").with_inputs("text")]
+    with dspy.context(lm=lm, adapter=adapter):
+        eval_batch = gepa_adapter.evaluate(batch, candidate, capture_traces=True, num_threads=1)
+        reflective = gepa_adapter.make_reflective_dataset(candidate, eval_batch, list(candidate))
+
+    assert reflective["module.first"][0]["Inputs"] == {"text": "original"}
+    assert reflective["module.second"][0]["Inputs"] == {"text": "intermediate"}
+
+
 def test_bootstrap_trace_data_passes_callback_metadata(monkeypatch):
     from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
 

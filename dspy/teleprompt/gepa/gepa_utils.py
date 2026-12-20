@@ -261,6 +261,11 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
             # bootstrap_trace_data-like flow with trace capture
             from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
 
+            # The evaluated program is a copy of the student. Record each predictor's path
+            # before execution so further copies made by BestOfN or Refine keep that identity.
+            for name, pred in program.named_predictors():
+                pred._gepa_predictor_name = name
+
             trajs = bootstrap_trace_module.bootstrap_trace_data(
                 program=program,
                 dataset=batch,
@@ -272,15 +277,12 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
                 format_failure_score=self.failure_score,
                 callback_metadata=callback_metadata,
             )
-            # Record each traced step's predictor path so make_reflective_dataset attributes
-            # failures to the exact predictor even when multiple predictors share a signature.
-            pred_names = {id(pred): name for name, pred in program.named_predictors()}
             # bootstrap_trace_data drops examples whose program raised, but gepa indexes results by
             # batch position, so keep outputs and scores batch-sized (dropped -> failure_score).
             outputs: list[Any] = [None] * len(batch)
             raw_scores: list[Any] = [None] * len(batch)
             for t in trajs:
-                t["predictor_names"] = [pred_names.get(id(step[0])) for step in t["trace"]]
+                t["predictor_names"] = [getattr(step[0], "_gepa_predictor_name", None) for step in t["trace"]]
                 outputs[t["example_ind"]] = t["prediction"]
                 raw_scores[t["example_ind"]] = t.get("score")
             return self._make_evaluation_batch(outputs=outputs, raw_scores=raw_scores, trajectories=trajs)
