@@ -201,7 +201,7 @@ class Tool(Type):
             try:
                 instance = _json_schema_instance(v)
                 type_str = self.args[k].get("type")
-                if type_str is not None and type_str != "Any":
+                if type_str != "Any":
                     validate(instance=instance, schema=self.args[k])
             except ValidationError as e:
                 raise ValueError(f"Arg {k} is invalid: {e.message}")
@@ -432,7 +432,7 @@ class ToolCalls(Type):
             elif isinstance(functions, list):
                 for tool in functions:
                     if tool.name == self.name:
-                        func = tool.func
+                        func = tool
                         break
 
             if func is None:
