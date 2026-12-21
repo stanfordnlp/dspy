@@ -1029,6 +1029,21 @@ def test_disable_trace():
     assert dspy.settings.trace is None
 
 
+def test_trace_snapshots_inputs_independently_of_the_adapter():
+    class Capture(dspy.utils.BaseCallback):
+        def on_adapter_format_start(self, call_id, instance, inputs):
+            self.inputs = inputs["inputs"]
+
+    callback = Capture()
+    program = Predict("question -> answer")
+    trace = []
+    with dspy.context(lm=DummyLM([{"answer": "Paris"}, {"answer": "Rome"}]), callbacks=[callback], trace=trace):
+        result = program(question="France?", _trace=True)
+        callback.inputs.clear()
+        program(question="Italy?", _trace=False)
+    assert trace == [(program, {"question": "France?"}, result)]
+
+
 def test_per_module_history_size_limit():
     program = Predict("question -> answer")
     dspy.configure(lm=DummyLM([{"answer": "Paris"}]), max_history_size=5)

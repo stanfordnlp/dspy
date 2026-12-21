@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from typing import Any, TextIO, TypeVar
 
 from dspy.dsp.utils.settings import settings
-from dspy.predict.parallel import Parallel
 from dspy.primitives.base_module import BaseModule
 from dspy.primitives.example import Example
 from dspy.primitives.prediction import Prediction
@@ -299,6 +298,8 @@ class Module(BaseModule, metaclass=ProgramMeta):
         Returns:
             List of results, and optionally failed examples and exceptions.
         """
+        from dspy.predict.parallel import Parallel
+
         exec_pairs = [(self, ex if isinstance(ex, dict) else ex.inputs()) for ex in examples]
         parallel = Parallel(
             num_threads=num_threads,

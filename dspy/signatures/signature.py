@@ -187,6 +187,7 @@ class SignatureMeta(type(BaseModel)):
 
         # Let Pydantic do its thing
         cls = super().__new__(mcs, signature_name, bases, namespace, **kwargs)
+        cls._partition_fields()
 
         # If we don't have instructions, it might be because we are a derived generic type.
         # In that case, we should inherit the instructions from the base class.
@@ -202,27 +203,36 @@ class SignatureMeta(type(BaseModel)):
         if cls.__doc__ is None:
             cls.__doc__ = _default_instructions(cls)
 
-        # Ensure all fields are declared with InputField or OutputField
-        cls._validate_fields()
-
-        # Ensure all fields have a prefix
-        for name, field in cls.model_fields.items():
-            if "prefix" not in field.json_schema_extra:
-                field.json_schema_extra["prefix"] = infer_prefix(name) + ":"
-            if "desc" not in field.json_schema_extra:
-                field.json_schema_extra["desc"] = f"${{{name}}}"
-
         return cls
 
-    def _validate_fields(cls):
-        for name, field in cls.model_fields.items():
+    def _partition_fields(cls):
+        fields = cls.__pydantic_fields__
+        inputs, outputs = {}, {}
+        for name, field in fields.items():
             extra = field.json_schema_extra or {}
             field_type = extra.get("__dspy_field_type")
-            if field_type not in ["input", "output"]:
+            if field_type not in ("input", "output"):
                 raise TypeError(
                     f"Field `{name}` in `{cls.__name__}` must be declared with InputField or OutputField, but "
                     f"field `{name}` has `field.json_schema_extra={field.json_schema_extra}`",
                 )
+            if "prefix" not in extra:
+                extra["prefix"] = infer_prefix(name) + ":"
+            extra.setdefault("desc", f"${{{name}}}")
+            group = inputs if field_type == "input" else outputs
+            group[name] = field
+
+        groups = inputs, outputs
+        cls.__dspy_field_groups__ = fields, groups
+        return groups
+
+    @property
+    def _field_groups(cls):
+        # Unpickling a signature or resolving forward references can replace Pydantic's field dict.
+        fields, groups = cls.__dspy_field_groups__
+        if fields is not cls.__pydantic_fields__:
+            return cls._partition_fields()
+        return groups
 
     @property
     def instructions(cls) -> str:
@@ -234,26 +244,25 @@ class SignatureMeta(type(BaseModel)):
 
     @property
     def input_fields(cls) -> dict[str, FieldInfo]:
-        return cls._get_fields_with_type("input")
+        inputs, _ = cls._field_groups
+        return inputs.copy()
 
     @property
     def output_fields(cls) -> dict[str, FieldInfo]:
-        return cls._get_fields_with_type("output")
+        _, outputs = cls._field_groups
+        return outputs.copy()
 
     @property
     def fields(cls) -> dict[str, FieldInfo]:
         # Make sure to give input fields before output fields
-        return {**cls.input_fields, **cls.output_fields}
+        inputs, outputs = cls._field_groups
+        return inputs | outputs
 
     @property
     def signature(cls) -> str:
         """The string representation of the signature."""
-        input_fields = ", ".join(cls.input_fields.keys())
-        output_fields = ", ".join(cls.output_fields.keys())
-        return f"{input_fields} -> {output_fields}"
-
-    def _get_fields_with_type(cls, field_type) -> dict[str, FieldInfo]:
-        return {k: v for k, v in cls.model_fields.items() if v.json_schema_extra["__dspy_field_type"] == field_type}
+        inputs, outputs = cls._field_groups
+        return f"{', '.join(inputs)} -> {', '.join(outputs)}"
 
     def __repr__(cls):
         """Output a representation of the signature.
@@ -632,11 +641,7 @@ def make_signature(
             raise ValueError(f"Field values must be Field instances, but received: {field}.")
         fixed_fields[name] = (type_, field)
 
-    # Default prompt when no instructions are provided
-    if instructions is None:
-        sig = Signature(signature, "", custom_types=custom_types)  # Simple way to parse input/output fields
-        instructions = _default_instructions(sig)
-
+    # SignatureMeta derives default instructions from the final fields.
     return create_model(
         signature_name,
         __base__=Signature,
