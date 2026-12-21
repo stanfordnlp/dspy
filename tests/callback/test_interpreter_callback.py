@@ -182,6 +182,30 @@ def test_shutdown_callbacks_fire_for_each_idempotent_call():
 
 
 @pytest.mark.deno
+def test_sandbox_tool_call_callbacks_receive_kwargs_for_positional_or_keyword_tools():
+    callback = RecordingCallback()
+
+    def search(query: str, limit: int = 10) -> str:
+        return f"{query}:{limit}"
+
+    with dspy.PythonInterpreter(tools={"search": search}, callbacks=[callback]) as interpreter:
+        assert interpreter.execute('search("hi")') == "hi:10"
+        assert interpreter.execute('search(query="hi", limit=3)') == "hi:3"
+
+    starts = events_for(callback, "tool_start")
+    assert starts[0]["inputs"] == {
+        "tool_name": "search",
+        "kwargs": {"query": "hi", "limit": 10},
+        "args": [],
+    }
+    assert starts[1]["inputs"] == {
+        "tool_name": "search",
+        "kwargs": {"query": "hi", "limit": 3},
+        "args": [],
+    }
+
+
+@pytest.mark.deno
 def test_real_interpreter_callbacks_preserve_lazy_startup_tool_nesting_and_final_output():
     observed = []
     global_callback = RecordingCallback("global", observed)

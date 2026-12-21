@@ -1683,6 +1683,31 @@ def test_tool_parameter_names_do_not_collide_with_wrapper_locals():
         assert interpreter.execute('collect(result="r", parsed="p", args="a", kwargs="k")') == "r|p|a|k"
 
 
+def test_tool_wraps_kwargs_only_entrypoint():
+    """facade.py::_entrypoint keeps the wrapped signature but accepts only keywords."""
+    import functools
+
+    def search(query: str) -> str:
+        return f"found:{query}"
+
+    @functools.wraps(search)
+    def entrypoint(**kwargs):
+        return search(**kwargs)
+
+    with PythonInterpreter(tools={"search": entrypoint}) as interpreter:
+        assert interpreter.execute('search("hi")') == "found:hi"
+        assert interpreter.execute('search(query="hi")') == "found:hi"
+
+
+def test_tool_positional_only_then_positional_or_keyword():
+    def greet(prefix: str, /, name: str) -> str:
+        return f"{prefix} {name}"
+
+    with PythonInterpreter(tools={"greet": greet}) as interpreter:
+        assert interpreter.execute('greet("Hello", "Ada")') == "Hello Ada"
+        assert interpreter.execute('greet("Hello", name="Ada")') == "Hello Ada"
+
+
 # =============================================================================
 # Large Variable Injection Tests
 # =============================================================================

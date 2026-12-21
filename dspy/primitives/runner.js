@@ -89,20 +89,29 @@ const makeToolWrapper = (toolName, parameters = []) => {
   }
   if (sawPositionalOnly && !insertedSlash) sigParts.push("/");
 
-  const positionalNames = [];
+  const positionalOnlyNames = [];
+  const positionalOrKeywordNames = [];
   let varPositionalName = null;
-  const keywordNames = [];
+  const keywordOnlyNames = [];
   let varKeywordName = null;
   for (const parameter of parameters) {
     const kind = paramKind(parameter);
-    if (kind === "positional_only" || kind === "positional_or_keyword") positionalNames.push(parameter.name);
+    if (kind === "positional_only") positionalOnlyNames.push(parameter.name);
+    else if (kind === "positional_or_keyword") positionalOrKeywordNames.push(parameter.name);
     else if (kind === "var_positional") varPositionalName = parameter.name;
-    else if (kind === "keyword_only") keywordNames.push(parameter.name);
+    else if (kind === "keyword_only") keywordOnlyNames.push(parameter.name);
     else if (kind === "var_keyword") varKeywordName = parameter.name;
   }
 
-  const argItems = [...positionalNames];
-  if (varPositionalName) argItems.push(`*${varPositionalName}`);
+  // Positional-only values must stay in args. Positional-or-keyword values stay
+  // in kwargs unless *args is present: then they fill the slots before *args.
+  const argItems = [...positionalOnlyNames];
+  const keywordNames = [...keywordOnlyNames];
+  if (varPositionalName) {
+    argItems.push(...positionalOrKeywordNames, `*${varPositionalName}`);
+  } else {
+    keywordNames.unshift(...positionalOrKeywordNames);
+  }
   const argsLiteral = `[${argItems.join(", ")}]`;
 
   const kwargParts = keywordNames.map((name) => `"${name}": ${name}`);
