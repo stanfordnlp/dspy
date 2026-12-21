@@ -166,6 +166,66 @@ def test_cache_key_is_stable_across_releases(cache):
     assert cache.cache_key(request) == "1e939ae4006a21667815d6d02b00bef4965f2b048baac5ff65d39d5eff8f4645"
 
 
+@pytest.mark.parametrize(
+    ("request_payload", "legacy_key"),
+    [
+        # Small-float boundaries where stdlib json.dumps emits 1e-05..1e-09 while 3.5.0 (orjson)
+        # emitted fixed decimal (0.00001) for 1e-5 <= |x| < 1e-4 and 1e-6..1e-9 without a leading zero.
+        (
+            {"model": "custom/example", "temperature": 0.00001, "prompt": "hello"},
+            "c41201a5075e18e7f7edd4625d404e6e55e28bd4c9cde2e056cbc94ec36b2653",
+        ),
+        (
+            {"model": "custom/example", "temperature": 9.999999999999999e-5, "prompt": "hello"},
+            "d207cdb2d374d6947b6f195ba634f6cffe3124b3dacc24e4c89ee551c7a32768",
+        ),
+        (
+            {"model": "custom/example", "temperature": -0.00001, "prompt": "hello"},
+            "78d0c53f6bda72cfea1a25616929fd831bfbb6f80634813897ac24d8adf0aa70",
+        ),
+        (
+            {"model": "custom/example", "temperature": 1e-6, "prompt": "hello"},
+            "0c452ec1d43503b29a5704eb35b634dc3e866b3be2f1764fa6259209556c1bf9",
+        ),
+        (
+            {"model": "custom/example", "temperature": 1e-9, "prompt": "hello"},
+            "9156f5659480ec9f060f1f5ce8cb0249279cff61185ef550e49c91c84058717c",
+        ),
+        # Controls: normal float, fixed-decimal boundary, two-digit negative exponent, and literal
+        # "1e-05"/"1e-06" text inside strings with escaped quotes/backslashes.
+        (
+            {"model": "custom/example", "temperature": 0.5, "prompt": "hello"},
+            "58029c99017bcbd75df2507f424ca3b12a865b299043875f9df075121823e970",
+        ),
+        (
+            {"model": "custom/example", "temperature": 0.0001, "prompt": "hello"},
+            "b95ef250efea0cfc89a5bacea5cefa42b50cbc96d0c2be2660def2a3406d0177",
+        ),
+        (
+            {"model": "custom/example", "temperature": 1e-10, "prompt": "hello"},
+            "1ae70867f983c9de5a9d32523afbfcff03dc10030fd3cdf5d648e030ed613703",
+        ),
+        (
+            {"model": "custom/example", "temperature": 0.00001, "prompt": 'keep "1e-05" \\"1e-06\\" literal'},
+            "ec3293dbad6ee522bc3ff861a46010fac63dd7d5cf96c0bbf7dc83f0ac804141",
+        ),
+    ],
+)
+def test_legacy_3_5_0_disk_cache_reuse_at_small_float_boundaries(tmp_path, request_payload, legacy_key):
+    """Disk-only Cache reuses entries written under 3.5.0 (orjson) keys across float boundaries."""
+    writer = Cache(enable_disk_cache=True, enable_memory_cache=False, disk_cache_dir=str(tmp_path))
+    writer.disk_cache.set(legacy_key, {"answer": 17})
+    writer.disk_cache.close()
+
+    reader = Cache(enable_disk_cache=True, enable_memory_cache=False, disk_cache_dir=str(tmp_path))
+    try:
+        assert reader.cache_key(request_payload) == legacy_key
+        assert legacy_key in reader
+        assert reader.get(request_payload) == {"answer": 17}
+    finally:
+        reader.disk_cache.close()
+
+
 def test_put_and_get(cache):
     """Test putting and getting from cache."""
     # Test putting and getting from memory cache
