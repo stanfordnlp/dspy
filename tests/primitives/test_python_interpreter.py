@@ -1601,6 +1601,88 @@ def test_extract_parameters_complex_types():
     assert params[1] == {"name": "data", "default": None}
 
 
+def test_extract_parameters_records_special_kinds():
+    """POSITIONAL_OR_KEYWORD omits kind; the other four kinds are recorded."""
+
+    def example_fn(pos_only: int, /, standard: str, *args: str, kw_only: bool, **kwargs: int):
+        pass
+
+    params = PythonInterpreter()._extract_parameters(example_fn)
+
+    assert params == [
+        {"name": "pos_only", "type": "int", "kind": "positional_only"},
+        {"name": "standard", "type": "str"},
+        {"name": "args", "type": "str", "kind": "var_positional"},
+        {"name": "kw_only", "type": "bool", "kind": "keyword_only"},
+        {"name": "kwargs", "type": "int", "kind": "var_keyword"},
+    ]
+
+
+def test_invoke_tool_forwards_positional_args_and_keeps_kwargs_callers():
+    def add(a: int, b: int, /) -> int:
+        return a + b
+
+    def greet(name: str) -> str:
+        return f"hi {name}"
+
+    interpreter = PythonInterpreter(tools={"add": add, "greet": greet})
+    assert interpreter.invoke_tool("add", {}, [1, 2]) == 3
+    assert interpreter.invoke_tool("greet", {"name": "Ada"}) == "hi Ada"
+
+
+def test_tool_keyword_only_after_default():
+    def fetch(url: str = "x", *, timeout: int) -> str:
+        return f"{url}:{timeout}"
+
+    with PythonInterpreter(tools={"fetch": fetch}) as interpreter:
+        assert interpreter.execute("fetch(timeout=5)") == "x:5"
+        assert interpreter.execute('fetch("y", timeout=3)') == "y:3"
+
+
+def test_tool_var_keyword():
+    def search(query: str, **kwargs) -> dict:
+        return {"query": query, **kwargs}
+
+    with PythonInterpreter(tools={"search": search}) as interpreter:
+        assert interpreter.execute('search("hi")') == {"query": "hi"}
+        assert interpreter.execute('search("hi", limit=5)') == {"query": "hi", "limit": 5}
+
+
+def test_tool_var_positional():
+    def join(sep: str, *parts) -> str:
+        return sep.join(parts)
+
+    with PythonInterpreter(tools={"join": join}) as interpreter:
+        assert interpreter.execute('join(",")') == ""
+        assert interpreter.execute('join(",", "a", "b")') == "a,b"
+
+
+def test_tool_positional_only():
+    def add(a: int, b: int, /) -> int:
+        return a + b
+
+    with PythonInterpreter(tools={"add": add}) as interpreter:
+        assert interpreter.execute("add(1, 2)") == 3
+
+
+def test_tool_mixed_parameter_kinds():
+    def mixed(a: int, /, b: int, *args: int, c: int, **kwargs) -> list:
+        return [a, b, list(args), c, kwargs]
+
+    with PythonInterpreter(tools={"mixed": mixed}) as interpreter:
+        assert interpreter.execute("mixed(1, 2, 3, 4, c=5, extra=6)") == [1, 2, [3, 4], 5, {"extra": 6}]
+        assert interpreter.execute("mixed(1, b=2, c=5)") == [1, 2, [], 5, {}]
+
+
+def test_tool_parameter_names_do_not_collide_with_wrapper_locals():
+    def collect(result: str, parsed: str, args: str, kwargs: str) -> str:
+        return f"{result}|{parsed}|{args}|{kwargs}"
+
+    with PythonInterpreter(tools={"collect": collect}) as interpreter:
+        assert interpreter.execute('collect("r", "p", "a", "k")') == "r|p|a|k"
+        assert interpreter.execute('collect(result="r", parsed="p", args="a", kwargs="k")') == "r|p|a|k"
+
+
 # =============================================================================
 # Large Variable Injection Tests
 # =============================================================================

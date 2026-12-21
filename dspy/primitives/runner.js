@@ -45,7 +45,7 @@ if 'SUBMIT' not in dir():
 `;
 
 // Generate a tool wrapper function with typed signature.
-// Parameters is an array of {name, type?, default?} objects.
+// Parameters is an array of {name, type?, default?, kind?} objects.
 // Convert a JavaScript/JSON value to Python literal syntax
 const toPythonLiteral = (value) => {
   const serialized = JSON.stringify(value);
@@ -54,27 +54,76 @@ const toPythonLiteral = (value) => {
 
 const toPythonType = (type) => type === "NoneType" ? "type(None)" : type;
 
-const makeToolWrapper = (toolName, parameters = []) => {
-  // Build signature parts: "query: str, limit: int = 10"
-  const sigParts = parameters.map(p => {
-    let part = p.name;
-    if (p.type) part += `: ${toPythonType(p.type)}`;
-    if (p.default !== undefined) part += ` = ${toPythonLiteral(p.default)}`;
-    return part;
-  });
-  const signature = sigParts.join(', ');
-  const argNames = parameters.map(p => p.name);
-  const kwargParts = argNames.map(n => `"${n}": ${n}`).join(', ');
+const paramKind = (parameter) => parameter.kind || "positional_or_keyword";
 
+const formatToolParameter = (parameter) => {
+  const kind = paramKind(parameter);
+  let part = kind === "var_positional" ? `*${parameter.name}` : kind === "var_keyword" ? `**${parameter.name}` : parameter.name;
+  if (parameter.type) part += `: ${toPythonType(parameter.type)}`;
+  if (parameter.default !== undefined && kind !== "var_positional" && kind !== "var_keyword") {
+    part += ` = ${toPythonLiteral(parameter.default)}`;
+  }
+  return part;
+};
+
+const makeToolWrapper = (toolName, parameters = []) => {
+  // Build signature parts, preserving `/`, `*args`, bare `*`, and `**kwargs`.
+  const sigParts = [];
+  let sawPositionalOnly = false;
+  let sawVarPositional = false;
+  let insertedSlash = false;
+  let insertedStar = false;
+  for (const parameter of parameters) {
+    const kind = paramKind(parameter);
+    if (sawPositionalOnly && kind !== "positional_only" && !insertedSlash) {
+      sigParts.push("/");
+      insertedSlash = true;
+    }
+    if (kind === "keyword_only" && !sawVarPositional && !insertedStar) {
+      sigParts.push("*");
+      insertedStar = true;
+    }
+    sigParts.push(formatToolParameter(parameter));
+    if (kind === "positional_only") sawPositionalOnly = true;
+    if (kind === "var_positional") sawVarPositional = true;
+  }
+  if (sawPositionalOnly && !insertedSlash) sigParts.push("/");
+
+  const positionalNames = [];
+  let varPositionalName = null;
+  const keywordNames = [];
+  let varKeywordName = null;
+  for (const parameter of parameters) {
+    const kind = paramKind(parameter);
+    if (kind === "positional_only" || kind === "positional_or_keyword") positionalNames.push(parameter.name);
+    else if (kind === "var_positional") varPositionalName = parameter.name;
+    else if (kind === "keyword_only") keywordNames.push(parameter.name);
+    else if (kind === "var_keyword") varKeywordName = parameter.name;
+  }
+
+  const argItems = [...positionalNames];
+  if (varPositionalName) argItems.push(`*${varPositionalName}`);
+  const argsLiteral = `[${argItems.join(", ")}]`;
+
+  const kwargParts = keywordNames.map((name) => `"${name}": ${name}`);
+  let kwargsLiteral;
+  if (varKeywordName) {
+    kwargsLiteral = kwargParts.length ? `{${kwargParts.join(", ")}, **${varKeywordName}}` : `{**${varKeywordName}}`;
+  } else {
+    kwargsLiteral = `{${kwargParts.join(", ")}}`;
+  }
+
+  // Private locals so a user parameter named result/parsed/args/kwargs cannot
+  // shadow the bridge payload or the decoded return value.
   return `
 import json
 from pyodide.ffi import run_sync
-def ${toolName}(${signature}):
-    result = run_sync(_js_tool_call("${toolName}", json.dumps({"kwargs": {${kwargParts}}})))
-    parsed = json.loads(result)
-    if isinstance(parsed, dict) and parsed.get("${TOOL_BRIDGE_ERROR_KEY}"):
-        raise RuntimeError(parsed.get("message", "Tool bridge error"))
-    return parsed
+def ${toolName}(${sigParts.join(", ")}):
+    _dspy_result = run_sync(_js_tool_call("${toolName}", json.dumps({"args": ${argsLiteral}, "kwargs": ${kwargsLiteral}})))
+    _dspy_parsed = json.loads(_dspy_result)
+    if isinstance(_dspy_parsed, dict) and _dspy_parsed.get("${TOOL_BRIDGE_ERROR_KEY}"):
+        raise RuntimeError(_dspy_parsed.get("message", "Tool bridge error"))
+    return _dspy_parsed
 `;
 };
 
@@ -331,6 +380,7 @@ async function toolCallBridge(name, argsJson) {
     // Send tool call request to host using JSON-RPC
     console.log(jsonrpcRequest("tool_call", {
       name: name,
+      args: parsedArgs.args || [],
       kwargs: parsedArgs.kwargs || {}
     }, requestId));
 

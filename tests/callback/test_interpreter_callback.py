@@ -124,7 +124,7 @@ def test_invoke_tool_reports_raw_result_and_propagates_exception():
 
     starts = events_for(callback, "tool_start")
     ends = events_for(callback, "tool_end")
-    assert starts[0]["inputs"] == {"tool_name": "succeed", "kwargs": {}}
+    assert starts[0]["inputs"] == {"tool_name": "succeed", "kwargs": {}, "args": None}
     assert ends[0]["call_id"] == starts[0]["call_id"]
     assert ends[0]["outputs"] is raw_result
     assert ends[0]["exception"] is None
