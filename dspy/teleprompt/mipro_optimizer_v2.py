@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import dspy
 from dspy.evaluate.evaluate import Evaluate
-from dspy.propose import GroundedProposer
 from dspy.teleprompt.teleprompt import Teleprompter
 from dspy.teleprompt.utils import (
     create_minibatch,
@@ -463,6 +462,9 @@ class MIPROv2(Teleprompter):
         fewshot_aware_proposer: bool,
         num_instruct_candidates: int,
     ) -> dict[int, list[str]]:
+        # The proposer itself imports teleprompt.utils.
+        from dspy.propose import GroundedProposer
+
         logger.info("\n==> STEP 2: PROPOSE INSTRUCTION CANDIDATES <==")
         logger.info(
             "We will use the few-shot examples from the previous step, a generated dataset summary, a summary of the program code, and a randomly selected prompting tip to propose instructions."
