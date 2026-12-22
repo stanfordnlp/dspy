@@ -216,10 +216,24 @@ def locate_answers(tokenized_answers, text):
     text_words, text_word_positions = tokenized_text.words(uncased=True), tokenized_text.offsets()
     answers_words = [ans.words(uncased=True) for ans in tokenized_answers]
 
+    # NFD can expand a character into multiple code points, even across token boundaries.
+    boundaries = None
+    if not unicodedata.is_normalized("NFD", text):
+        boundaries = {0: 0}
+        position = 0
+        for index, char in enumerate(text, start=1):
+            position += len(unicodedata.normalize("NFD", char))
+            boundaries[position] = index
+
     for single_answer in answers_words:
         for i in range(0, len(text_words) - len(single_answer) + 1):
             if single_answer == text_words[i : i + len(single_answer)]:
                 (offset, _), (_, endpos) = text_word_positions[i], text_word_positions[i + len(single_answer) - 1]
+                if boundaries is not None:
+                    # A partial match inside one character (e.g. "=" in "≠") has no original span.
+                    if offset not in boundaries or endpos not in boundaries:
+                        continue
+                    offset, endpos = boundaries[offset], boundaries[endpos]
                 occurrences.append((offset, endpos))
 
     return occurrences
