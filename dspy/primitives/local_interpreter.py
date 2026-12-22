@@ -127,7 +127,7 @@ class LocalInterpreter:
             return
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("local_interpreter_worker.py"))],
+                [sys.executable, "-I", "-X", "utf8", str(Path(__file__).with_name("local_interpreter_worker.py"))],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
