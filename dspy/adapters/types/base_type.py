@@ -1,5 +1,6 @@
 import json
 import re
+import weakref
 from typing import TYPE_CHECKING, Any, Optional, get_args, get_origin
 
 import pydantic
@@ -16,6 +17,11 @@ if TYPE_CHECKING:
 CUSTOM_TYPE_START_IDENTIFIER = "<<CUSTOM-TYPE-START-IDENTIFIER>>"
 CUSTOM_TYPE_END_IDENTIFIER = "<<CUSTOM-TYPE-END-IDENTIFIER>>"
 _MARKER_PATTERN = re.compile(rf"{CUSTOM_TYPE_START_IDENTIFIER}(.*?){CUSTOM_TYPE_END_IDENTIFIER}", re.DOTALL)
+
+# The media parts of live dspy.Types, by payload. A prompt reaches the LM as text with each Type's parts
+# serialized inside it, so decoding them anew would give every request, and every history entry, its own
+# copy of the payload. Requests share the Type's part instead; its entry goes away with the Type.
+_PARTS_BY_DATA: dict[str, Part] = {}
 
 
 class TypeFormatError(TypeError):
@@ -92,6 +98,11 @@ class Type(pydantic.BaseModel):
                     f"{type(self).__name__}.format() must return a string or dspy.lm15 content parts; "
                     "OpenAI-style content dictionaries are no longer accepted (DSPy 3.5)."
                 )
+            for part in formatted:
+                data = getattr(part, "data", None)
+                if isinstance(data, str) and data not in _PARTS_BY_DATA:
+                    _PARTS_BY_DATA[data] = part
+                    weakref.finalize(self, _PARTS_BY_DATA.pop, data, None)
             payload = json.dumps([part_to_dict(part) for part in formatted], ensure_ascii=False)
             return f"{CUSTOM_TYPE_START_IDENTIFIER}{payload}{CUSTOM_TYPE_END_IDENTIFIER}"
         return formatted
@@ -166,7 +177,11 @@ def parts_from_text(text: str) -> tuple[Part, ...]:
             continue
         values = _values_from_payload(chunk.strip()) if index % 2 else [chunk]
         for value in values:
-            part = part_from_dict(value) if isinstance(value, dict) else TextPart(str(value))
+            if isinstance(value, dict):
+                shared = _PARTS_BY_DATA.get(value.get("data"))
+                part = shared if shared is not None and part_to_dict(shared) == value else part_from_dict(value)
+            else:
+                part = TextPart(str(value))
             # Only coalesce plain text; continuation metadata belongs to its original part.
             if (
                 merged
