@@ -151,6 +151,22 @@ class DataLoader(Dataset):
 
         return random.sample(dataset, n, *args, **kwargs)
 
+    @staticmethod
+    def _validate_split_size(size: int | float, name: str, dataset_size: int) -> int:
+        """Validate a split size and return it as an absolute sample count."""
+        valid = (
+            isinstance(size, bool) is False
+            and isinstance(size, (int, float))
+            and ((0 < size < 1) if isinstance(size, float) else (0 <= size <= dataset_size))
+        )
+        if not valid:
+            raise ValueError(
+                f"Invalid `{name}`. Please provide a float between 0 and 1 to represent the proportion of the "
+                f"dataset to include in the split or an int between 0 and the dataset size to represent the "
+                f"absolute number of samples. Received `{name}`: {size}."
+            )
+        return int(dataset_size * size) if isinstance(size, float) else size
+
     def train_test_split(
         self,
         dataset: list[dspy.Example],
@@ -164,35 +180,18 @@ class DataLoader(Dataset):
         dataset_shuffled = dataset.copy()
         random.shuffle(dataset_shuffled)
 
-        if train_size is not None and isinstance(train_size, float) and (0 < train_size < 1):
-            train_end = int(len(dataset_shuffled) * train_size)
-        elif train_size is not None and isinstance(train_size, int):
-            train_end = train_size
-        else:
-            raise ValueError(
-                "Invalid `train_size`. Please provide a float between 0 and 1 to represent the proportion of the "
-                "dataset to include in the train split or an int to represent the absolute number of samples to "
-                f"include in the train split. Received `train_size`: {train_size}."
-            )
+        dataset_size = len(dataset_shuffled)
+        train_end = self._validate_split_size(train_size, "train_size", dataset_size)
 
         if test_size is not None:
-            if isinstance(test_size, float) and (0 < test_size < 1):
-                test_end = int(len(dataset_shuffled) * test_size)
-            elif isinstance(test_size, int):
-                test_end = test_size
-            else:
-                raise ValueError(
-                    "Invalid `test_size`. Please provide a float between 0 and 1 to represent the proportion of the "
-                    "dataset to include in the test split or an int to represent the absolute number of samples to "
-                    f"include in the test split. Received `test_size`: {test_size}."
-                )
-            if train_end + test_end > len(dataset_shuffled):
+            test_end = self._validate_split_size(test_size, "test_size", dataset_size)
+            if train_end + test_end > dataset_size:
                 raise ValueError(
                     "`train_size` + `test_size` cannot exceed the total number of samples. Received "
-                    f"`train_size`: {train_end}, `test_size`: {test_end}, and `dataset_size`: {len(dataset_shuffled)}."
+                    f"`train_size`: {train_end}, `test_size`: {test_end}, and `dataset_size`: {dataset_size}."
                 )
         else:
-            test_end = len(dataset_shuffled) - train_end
+            test_end = dataset_size - train_end
 
         train_dataset = dataset_shuffled[:train_end]
         test_dataset = dataset_shuffled[train_end : train_end + test_end]
