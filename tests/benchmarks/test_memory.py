@@ -19,7 +19,6 @@ def image(seed):
 
 
 @pytest.mark.memory
-@pytest.mark.xfail(strict=True, reason="Image.format's lru_cache pins the last 32 images (#10273)")
 def test_retained_after_40_image_calls(retained_memory):
     # Each call gets its own 1 MB image, which the caller drops. The trace and history keep calls on purpose,
     # up to max_trace_size and max_history_size entries, so they're off: whatever is left, DSPy holds by itself.
@@ -36,7 +35,6 @@ def test_retained_after_40_image_calls(retained_memory):
 
 
 @pytest.mark.memory
-@pytest.mark.xfail(strict=True, reason="each history entry keeps its own copy of the images (#8848)")
 def test_retained_after_gepa_on_4_images(retained_memory):
     # GEPA with images (#8848): history keeps every request, and each request carries its images.
     trainset = [dspy.Example(image=image(seed), color="red").with_inputs("image") for seed in range(4)]
