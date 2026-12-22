@@ -1,0 +1,113 @@
+name: Refresh LiteLLM metadata
+
+# Requires the repository setting allowing Actions to create pull requests.
+# GITHUB_TOKEN-created PRs require a maintainer to approve their CI runs.
+# No PAT, provider secrets, auto-merge, or changes to the separate lm15 job.
+on:
+  schedule:
+    - cron: '17 9 * * *'
+      timezone: America/New_York
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: refresh-model-metadata
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    if: github.repository == 'stanfordnlp/dspy' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      manifest: ${{ steps.select.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned version parser (not LiteLLM)
+        run: |
+          echo 'packaging==26.3 --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c' > "$RUNNER_TEMP/packaging.txt"
+          python -I -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/packaging.txt"
+      - name: Select an eligible release without downloading its wheel
+        id: select
+        run: |
+          manifest=$(python -I scripts/update_model_metadata.py --select)
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: fetch
+    if: needs.fetch.outputs.manifest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: '0.13.4'
+          enable-cache: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Verify and extract data only
+        env:
+          MANIFEST: ${{ needs.fetch.outputs.manifest }}
+        run: python -I -S scripts/update_model_metadata.py --manifest "$MANIFEST"
+      - name: Download locked test wheels without executing build backends
+        run: |
+          mkdir -p "$RUNNER_TEMP/metadata-wheels" "$RUNNER_TEMP/metadata-source"
+          uv export --frozen --no-default-groups --extra dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/metadata-wheels/requirements.txt"
+          # Never resolve/install the candidate LiteLLM, including through a changed dependency graph.
+          if grep -Eiq '^[[:space:]]*litellm([= @<>!~;\[]|$)' "$RUNNER_TEMP/metadata-wheels/requirements.txt"; then
+            echo 'LiteLLM is forbidden in the validation environment' >&2
+            exit 1
+          fi
+          python -I -m pip download --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/metadata-wheels/requirements.txt" -d "$RUNNER_TEMP/metadata-wheels"
+          # No .git directory, checkout credentials, or runner files enter the sandbox.
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/metadata-source"
+          cp dspy/clients/model_metadata/{snapshot.json.gz,LICENSE,provenance.json} "$RUNNER_TEMP/metadata-source/dspy/clients/model_metadata/"
+      - name: Run offline tests with no network, credentials, or host sockets
+        run: |
+          docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+            --read-only --tmpfs /tmp:exec --user 65534:65534 --pids-limit 256 --memory 4g \
+            --mount "type=bind,src=$RUNNER_TEMP/metadata-source,dst=/src,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/metadata-wheels,dst=/wheels,readonly" \
+            --workdir /src --env HOME=/tmp --env LITELLM_LOCAL_MODEL_COST_MAP=True \
+            python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 \
+            sh -eu -c 'python -I -m pip install --no-index --find-links=/wheels --require-hashes --target=/tmp/deps -r /wheels/requirements.txt
+              PYTHONPATH=/tmp/deps:/src python -m pytest -p no:cacheprovider tests/clients/test_native_metadata.py tests/test_update_model_metadata.py'
+
+  publish:
+    needs: [fetch, validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Same trusted base commit as fetch/validate. Never checkout a candidate PR,
+      # download executable artifacts, install dependencies, or run tests here.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Reconstruct from verified public sources, not worker artifacts
+        env:
+          MANIFEST: ${{ needs.fetch.outputs.manifest }}
+        run: python -I -S scripts/update_model_metadata.py --manifest "$MANIFEST" > "$RUNNER_TEMP/metadata-summary.json"
+      - name: Propose only the three generated data files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -S scripts/publish_model_metadata.py "$RUNNER_TEMP/metadata-summary.json"

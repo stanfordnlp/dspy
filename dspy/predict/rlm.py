@@ -29,14 +29,13 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator
 import pydantic
 
 import dspy
-from dspy._vendor.lm15.types import Part, TextPart
 from dspy.adapters.base import Prompt, _tool_result_content
 from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import parse_value, translate_field_type
 from dspy.clients.requests import build_request
-from dspy.lm15 import Message
+from dspy.lm15 import Message, TextPart
 from dspy.primitives.code_interpreter import (
     SIMPLE_TYPES,
     CodeExecutionError,
@@ -67,6 +66,7 @@ from dspy.signatures.signature import ensure_signature
 from dspy.utils.exceptions import format_error_for_lm
 
 if TYPE_CHECKING:
+    from dspy._vendor.lm15.types import Part
     from dspy.signatures.signature import Signature
 
 logger = logging.getLogger(__name__)

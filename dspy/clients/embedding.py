@@ -5,6 +5,7 @@ import os
 from typing import Any, Callable
 
 from dspy.clients.cache import request_cache
+from dspy.utils.callback import BaseCallback, with_callbacks
 from dspy.utils.lazy_import import require
 
 np = require("numpy")
@@ -37,6 +38,7 @@ class Embedder:
             or a callable that represents a custom embedding model.
         batch_size (int, optional): The default batch size for processing inputs in batches. Defaults to 200.
         caching (bool, optional): Whether to cache the embedding response when using a hosted model. Defaults to True.
+        callbacks (list[BaseCallback], optional): Callbacks to run before and after each embedding call.
         **kwargs: Additional default keyword arguments to pass to the embedding model.
 
     Examples:
@@ -83,10 +85,18 @@ class Embedder:
         ```
     """
 
-    def __init__(self, model: str | Callable, batch_size: int = 200, caching: bool = True, **kwargs: dict[str, Any]):
+    def __init__(
+        self,
+        model: str | Callable,
+        batch_size: int = 200,
+        caching: bool = True,
+        callbacks: list[BaseCallback] | None = None,
+        **kwargs: dict[str, Any],
+    ):
         self.model = model
         self.batch_size = batch_size
         self.caching = caching
+        self.callbacks = callbacks or []
         self.default_kwargs = kwargs
 
     def _preprocess(self, inputs, batch_size=None, caching=None, **kwargs):
@@ -165,6 +175,7 @@ class Embedder:
             return embeddings[0]
         return embeddings
 
+    @with_callbacks
     def __call__(
         self,
         inputs: str | list[str],
@@ -197,6 +208,7 @@ class Embedder:
             embeddings_list.extend(compute_embeddings(self.model, batch, caching=caching, **kwargs))
         return self._postprocess(embeddings_list, is_single_input)
 
+    @with_callbacks
     async def acall(self, inputs, batch_size=None, caching=None, **kwargs):
         input_batches, caching, kwargs, is_single_input = self._preprocess(inputs, batch_size, caching, **kwargs)
 

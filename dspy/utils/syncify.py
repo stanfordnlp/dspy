@@ -1,4 +1,3 @@
-import asyncio
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -8,6 +7,8 @@ if TYPE_CHECKING:
 
 def run_async(coro):
     """Run an async coroutine from a synchronous context."""
+    import asyncio
+
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
