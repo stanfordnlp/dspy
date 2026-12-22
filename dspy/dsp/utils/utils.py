@@ -206,6 +206,9 @@ def process_grouped_by_first_item(lst):
         last_group = first
         started = True
 
+    if started:
+        yield (last_group, groups[last_group])
+
     return groups
 
 
