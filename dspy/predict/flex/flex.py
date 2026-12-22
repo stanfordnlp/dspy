@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from typing import Any, Callable
 
 from dspy.clients.base_lm import BaseLM
@@ -180,8 +181,9 @@ class Flex(Module, Parameter):
         if tool_names:
             validate_rlm_tool_names(tool_names, set(cls.input_fields))
             reserved = {"self", "super", self._class_name(), *self._flex_ctx.custom_types()}
-            if preamble:
-                reserved.add(sig_arg)
+            if preamble:  # the signature's class: its name, and the names it uses, like `list`
+                names = (node for node in ast.walk(ast.parse(preamble)) if isinstance(node, ast.Name))
+                reserved |= {sig_arg, *(node.id for node in names if isinstance(node.ctx, ast.Load))}
             for name in tool_names:
                 # Python mangles private names inside the generated class.
                 if name in reserved or (name.startswith("__") and not name.endswith("__")):

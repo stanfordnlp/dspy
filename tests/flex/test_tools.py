@@ -88,13 +88,16 @@ def test_tools_and_lms_require_available_baseline_names(name) -> None:
         Flex(Echo, lms={name: DummyLM([])})
 
 
-def test_tool_cannot_shadow_generated_signature() -> None:
+@pytest.mark.parametrize("name", ["Review", "list", "str"])
+def test_tools_and_lms_cannot_shadow_generated_signature(name) -> None:
     class Review(dspy.Signature):
-        q: str = dspy.InputField(desc="Question to review")
+        q: list[str] = dspy.InputField(desc="Questions to review")
         a: str = dspy.OutputField()
 
-    with pytest.raises(ValueError, match="Review"):
-        Flex(Review, tools=[dspy.Tool(shout, name="Review")])
+    with pytest.raises(ValueError, match=name):
+        Flex(Review, tools=[dspy.Tool(shout, name=name)])
+    with pytest.raises(ValueError, match=name):
+        Flex(Review, lms={name: DummyLM([])})
 
 
 def test_baseline_is_predict_without_tools() -> None:
