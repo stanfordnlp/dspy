@@ -20,7 +20,8 @@ from dspy.signatures.signature import Signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import AdapterParseError
 
-field_header_pattern = re.compile(r"\[\[ ## (\w+) ## \]\]")
+field_header_pattern = re.compile(r"\[\[ ## (\w+) ##\s*\]\]")
+line_ending_header_pattern = re.compile(field_header_pattern.pattern + r"\s*$")
 
 
 class FieldInfoWithName(NamedTuple):
@@ -218,6 +219,14 @@ class ChatAdapter(Adapter):
 
         for line in completion.splitlines():
             match = field_header_pattern.match(line.strip())
+            if not match and line.rstrip().endswith("]]"):
+                # A header that ends a line after content (`...}[[ ## completed ## ]]`) starts a line of its own, where
+                # it names an output field or the completion marker. A header in the middle of a line stays in the value.
+                found = line_ending_header_pattern.search(line)
+                if found and (found.group(1) in signature.output_fields or found.group(1) == "completed"):
+                    sections[-1][1].append(line[: found.start()])
+                    line = line[found.start() :]
+                    match = field_header_pattern.match(line.strip())
             if match:
                 # If the header pattern is found, split the rest of the line as content
                 header = match.group(1)
