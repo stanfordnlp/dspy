@@ -1783,3 +1783,55 @@ def test_missing_optional_output_fields_fall_back_to_defaults():
 
     with pytest.raises(AdapterParseError):
         adapter.parse(OptionalOutputSignature, '{"note": "present"}')
+
+
+def test_json_adapter_preserves_explicit_json_strings_in_unions():
+    class Profile(pydantic.BaseModel):
+        name: str
+        age: int
+
+    class IntUnionSig(dspy.Signature):
+        answer: int | str | None = dspy.OutputField()
+
+    class NonNullableIntUnionSig(dspy.Signature):
+        answer: int | str = dspy.OutputField()
+
+    class DictUnionSig(dspy.Signature):
+        answer: dict[str, int] | str | None = dspy.OutputField()
+
+    class ListUnionSig(dspy.Signature):
+        answer: list[int] | str | None = dspy.OutputField()
+
+    class ModelUnionSig(dspy.Signature):
+        answer: Profile | str | None = dspy.OutputField()
+
+    class BoolUnionSig(dspy.Signature):
+        answer: bool | str | None = dspy.OutputField()
+
+    adapter = dspy.JSONAdapter()
+
+    # Explicitly quoted JSON strings remain str when str is a valid union branch.
+    assert adapter.parse(IntUnionSig, '{"answer": "null"}') == {"answer": "null"}
+    assert adapter.parse(IntUnionSig, '{"answer": "None"}') == {"answer": "None"}
+    assert adapter.parse(IntUnionSig, '{"answer": "5"}') == {"answer": "5"}
+    assert adapter.parse(IntUnionSig, '{"answer": "plain text"}') == {"answer": "plain text"}
+    assert adapter.parse(NonNullableIntUnionSig, '{"answer": "5"}') == {"answer": "5"}
+    assert adapter.parse(DictUnionSig, '{"answer": "{\\"a\\": 1}"}') == {"answer": '{"a": 1}'}
+    assert adapter.parse(ListUnionSig, '{"answer": "[1, 2, 3]"}') == {"answer": "[1, 2, 3]"}
+    assert adapter.parse(ModelUnionSig, '{"answer": "{\\"name\\": \\"John\\", \\"age\\": 30}"}') == {
+        "answer": '{"name": "John", "age": 30}'
+    }
+    assert adapter.parse(BoolUnionSig, '{"answer": "true"}') == {"answer": "true"}
+
+    # Actual typed JSON values still resolve to the corresponding non-string union branches.
+    assert adapter.parse(IntUnionSig, '{"answer": null}') == {"answer": None}
+    assert adapter.parse(IntUnionSig, '{"answer": 5}') == {"answer": 5}
+    assert adapter.parse(NonNullableIntUnionSig, '{"answer": 5}') == {"answer": 5}
+    assert adapter.parse(DictUnionSig, '{"answer": {"a": 1}}') == {"answer": {"a": 1}}
+    assert adapter.parse(DictUnionSig, '{"answer": null}') == {"answer": None}
+    assert adapter.parse(ListUnionSig, '{"answer": [1, 2, 3]}') == {"answer": [1, 2, 3]}
+    assert adapter.parse(ModelUnionSig, '{"answer": {"name": "John", "age": 30}}') == {
+        "answer": Profile(name="John", age=30)
+    }
+    assert adapter.parse(BoolUnionSig, '{"answer": true}') == {"answer": True}
+
