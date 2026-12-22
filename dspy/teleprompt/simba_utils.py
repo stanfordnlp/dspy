@@ -85,11 +85,12 @@ def append_a_demo(demo_input_field_maxlen):
         for step in trace:
             predictor, _inputs, _outputs = step
 
-            for k, v in _inputs.items():
+            demo_inputs = dict(_inputs)
+            for k, v in demo_inputs.items():
                 if demo_input_field_maxlen and len(str(v)) > demo_input_field_maxlen:
-                    _inputs[k] = f"{str(v)[:demo_input_field_maxlen]}\n\t\t... <TRUNCATED FOR BREVITY>"
+                    demo_inputs[k] = f"{str(v)[:demo_input_field_maxlen]}\n\t\t... <TRUNCATED FOR BREVITY>"
 
-            demo = dspy.Example(augmented=True, **_inputs, **_outputs)
+            demo = dspy.Example(augmented=True, **demo_inputs, **_outputs)
             name = predictor2name.get(id(predictor))
             if name is None:
                 continue
