@@ -38,6 +38,15 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- `dspy.Flex` now rejects duplicate tool names, and tool names that its baseline can't use (keywords, input fields, `print`, `SUBMIT`, ...), when it is constructed. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
+- A `dspy.LMError` raised by a tool given to `dspy.Flex` or `dspy.RLM` now reaches sandboxed code as the same dspy error instead of a `RuntimeError`, so `except RuntimeError` no longer catches it. A tool called directly in a `dspy.LocalInterpreter` REPL still raises `RuntimeError`. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
+
+### Saved State & Caches
+
+- `dspy.Flex` state now records the names of its tools, and loading it into a `Flex` that lacks one raises `ValueError` instead of failing when the code first runs. State saved before still loads. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))

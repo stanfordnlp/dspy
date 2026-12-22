@@ -307,7 +307,7 @@ def test_load_program_saved_before_named_lms(tmp_path) -> None:
     program.save(tmp_path, save_program=True)
 
     loaded = dspy.load(tmp_path, allow_pickle=True)
-    assert loaded.dump_state()["required_lms"] == []
+    assert loaded.dump_state()["lms"] == {}
     with dspy.context(lm=DummyLM([{"a": "echoed-back"}])):
         assert loaded(q="hello").a == "echoed-back"
 

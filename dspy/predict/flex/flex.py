@@ -33,17 +33,20 @@ class Flex(Module, Parameter):
     The optimizer-authored code runs isolated; only provided-tool calls and LM calls go back to the
     host, which makes the real LM calls.
 
-    State-only saves record the names of all supplied tools and named LMs, even if the optimized
-    code doesn't call them. When loading, provide at least those names in their original categories.
-    The implementations can differ.
+    State-only saves record the names of all supplied tools, even if the optimized code doesn't call
+    them. When loading, provide at least those names; the implementations can differ. Named LMs are
+    saved without their API keys and restored, except for those given to the constructor again.
 
     Args:
         signature: A ``dspy.Signature`` class or string declaring inputs/outputs.
         tools: ``dspy.Tool`` instances or named callables.
-        lms: Extra models exposed as named tools. For example, ``lms={"critic": review_lm}``
-            lets the baseline and optimized code call ``critic(prompt="...")`` for a text answer.
+        lms: Extra models by name, each an LM or an ``(LM, when to use it)`` pair. For example,
+            ``lms={"critic": (review_lm, "Expensive. Only to check a final answer.")}`` lets the baseline and
+            optimized code call ``critic(prompt="...")`` for a text answer. The description is shown to the
+            baseline's LM and to GEPA's reflection LM, which decide where to call it.
             The configured LM or ``set_lm`` still drives the baseline and ordinary predictors.
-            Calls share ``max_predictor_calls``. Like tools, supply these models again when loading state.
+            Calls share ``max_predictor_calls`` and are in the trace, where the predictor's ``lm`` is
+            the LM and its signature's name is ``critic``.
         interpreter_factory: Zero-argument callable returning a fresh ``CodeInterpreter`` for each
             interpreter session. Defaults to ``dspy.PythonInterpreter`` (sandbox, requires Deno).
             ``dspy.configure(interpreter_factory=...)`` replaces the default.
@@ -56,7 +59,7 @@ class Flex(Module, Parameter):
         signature: Any,
         *,
         tools: list[Any] | None = None,
-        lms: dict[str, BaseLM] | None = None,
+        lms: dict[str, BaseLM | tuple[BaseLM, str]] | None = None,
         interpreter_factory: Callable[[], CodeInterpreter] = PythonInterpreter,
         max_predictor_calls: int | None = 100,
     ):
@@ -64,10 +67,13 @@ class Flex(Module, Parameter):
 
         self._signature_cls = ensure_signature(signature)
         self._name = getattr(self._signature_cls, "__name__", None) or "Flex"
-        self._flex_ctx = FlexContext(signature_cls=self._signature_cls, tools=list(tools or []), lms=dict(lms or {}))
-        for name, lm in self._flex_ctx.lms.items():
-            if not isinstance(lm, BaseLM):
-                raise TypeError(f"Expected a dspy.BaseLM for {name!r}")
+        self._flex_ctx = FlexContext(signature_cls=self._signature_cls, tools=list(tools or []))
+        for name, entry in (lms or {}).items():
+            lm, when = entry if isinstance(entry, tuple) and len(entry) == 2 else (entry, "")
+            if not isinstance(lm, BaseLM) or not isinstance(when, str):
+                raise TypeError(f"Expected a dspy.BaseLM, or a (dspy.BaseLM, description) pair, for {name!r}")
+            self._flex_ctx.lms[name] = (lm, " ".join(f"Ask {lm.model} for a text response. {when}".split()))
+        self._given_lms = frozenset(self._flex_ctx.lms)  # loading a state keeps these and replaces the others
 
         self._module_src: str | None = None
         self.lm = None
@@ -90,7 +96,7 @@ class Flex(Module, Parameter):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
         if not hasattr(self._flex_ctx, "lms"):  # Whole programs saved before named LMs.
-            self._flex_ctx.lms = {}
+            self._flex_ctx.lms, self._given_lms = {}, frozenset()
         self._rebuild_bridge()
         if self._module_src is not None:
             self._bridge.bind(self._module_src)
@@ -108,29 +114,29 @@ class Flex(Module, Parameter):
             "module_src": self._module_src,
             "lm": self.lm.dump_state() if self.lm else None,
             "required_tools": sorted(self._flex_ctx.tools_by_name()),
-            "required_lms": sorted(self._flex_ctx.lms),
+            "lms": {name: {"lm": lm.dump_state(), "description": desc} for name, (lm, desc) in self._flex_ctx.lms.items()},
         }
 
     def load_state(self, state: dict[str, Any], *, allow_unsafe_lm_state: bool = False) -> None:
-        missing = []
-        if tools := sorted(set(state.get("required_tools", [])) - self._flex_ctx.tools_by_name().keys()):
-            missing.append(f"tools={tools}")
-        if lms := sorted(set(state.get("required_lms", [])) - self._flex_ctx.lms.keys()):
-            missing.append(f"lms={lms}")
-        if missing:
-            raise ValueError(f"Missing Flex dependencies: {', '.join(missing)}. Supply them by name when constructing Flex.")
+        tools = self._flex_ctx.tools_by_name()
+        if missing := sorted(set(state.get("required_tools", [])) - tools.keys()):
+            raise ValueError(f"Missing Flex tools: {missing}. Supply them by name when constructing Flex.")
 
-        module_src = state.get("module_src")
-        if module_src:
+        def load_lm(saved: dict[str, Any]) -> BaseLM:
+            sanitized = _sanitize_lm_state(saved, allow_unsafe_lm_state)
+            return BaseLM.load_state(sanitized, allow_custom_lm_class=allow_unsafe_lm_state)
+
+        lms = {name: entry for name, entry in self._flex_ctx.lms.items() if name in self._given_lms}
+        for name, saved in state.get("lms", {}).items():
+            if name in tools:
+                raise ValueError(f"The saved Flex has an LM named {name!r}, which is a tool here. Rename the tool.")
+            if name not in lms:
+                lms[name] = (load_lm(saved["lm"]), saved["description"])
+        lm = load_lm(state["lm"]) if state.get("lm") else None
+
+        if module_src := state.get("module_src"):
             self._bind_code(module_src)
-        lm_state = state.get("lm")
-        if lm_state:
-            sanitized = _sanitize_lm_state(lm_state, allow_unsafe_lm_state)
-            self.lm = (
-                BaseLM.load_state(sanitized, allow_custom_lm_class=allow_unsafe_lm_state) if sanitized else None
-            )
-        else:
-            self.lm = None
+        self.lm, self._flex_ctx.lms = lm, lms
 
     def reset(self) -> None:
         """Clear the LM; ``module_src`` is kept, and predictors are rebuilt from it each forward."""

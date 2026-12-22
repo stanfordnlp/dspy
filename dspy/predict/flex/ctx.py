@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import types
 import typing
@@ -18,7 +19,11 @@ class FlexContext:
 
     signature_cls: type
     tools: list[Any] = field(default_factory=list)
-    lms: dict[str, BaseLM] = field(default_factory=dict)
+    lms: dict[str, tuple[BaseLM, str]] = field(default_factory=dict)  # with the description each is shown by
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FlexContext:
+        """A copy calls the same LMs, so metrics can compare a trace's ``predictor.lm`` with one, as GEPA copies programs."""
+        return FlexContext(self.signature_cls, copy.deepcopy(self.tools, memo), dict(self.lms))
 
     def tools_by_name(self) -> dict[str, Any]:
         """User-provided tools, before named LMs are exposed as tools."""
@@ -112,15 +117,23 @@ class FlexContext:
 
     def render_context_blurb(self, sandboxed: bool = False) -> str:
         parts: list[str] = []
-        if self.tools or self.lms:
+        if self.tools:
             tool_lines: list[str] = []
             for tname, tool in self.tools_by_name().items():
                 tdesc = getattr(tool, "desc", None) or getattr(tool, "__doc__", "") or ""
                 tdesc = tdesc.strip().splitlines()[0] if tdesc else ""
                 tool_lines.append(f"  - {tname}: {tdesc}")
-            for name, lm in self.lms.items():
-                tool_lines.append(f"  - {name}(prompt: str) -> str: Ask {lm.model} for a text response.")
             parts.append("Available tools (in scope by name):\n" + "\n".join(tool_lines))
+        if self.lms:
+            lm_lines = [f"  - {name}(prompt: str) -> str: {desc}" for name, (_, desc) in self.lms.items()]
+            parts.append(
+                "Other LMs (functions in scope by name):\n" + "\n".join(lm_lines) + "\n"
+                "Every predictor runs on the default LM; these functions are the only way to use another one. Call one "
+                "where its description or the feedback says it helps, not by default: each call is an LM call. It sees "
+                "only the prompt you write, so put the instructions, the data and the answer format in it, and parse "
+                "the text it returns. To let a `dspy.RLM` or `dspy.ReAct` decide when to call it, pass it in `tools=[...]`; "
+                "it can't be an RLM's `sub_lm`."
+            )
         if sandboxed:
             parts.append(
                 "This module runs in a sandbox: the tools listed above run on the host, and functions you "

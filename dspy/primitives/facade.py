@@ -76,10 +76,12 @@ from dspy.primitives.sandbox_guest import (
     decode_options,
     decode_prompt,
     encode_options,
+    name_args,
 )
 from dspy.primitives.sandbox_serializable import KEEP_IN_DUMP, SandboxSerializable
 from dspy.signatures.field import InputField, OutputField
 from dspy.signatures.signature import _split_signature, make_signature
+from dspy.utils import exceptions
 from dspy.utils.exceptions import LMError, LMNotConfiguredError
 
 logger = logging.getLogger(__name__)
@@ -418,8 +420,8 @@ def _entrypoint(tool: Any) -> Callable[..., Any]:
         return tool
 
     @functools.wraps(tool.func)
-    def entrypoint(**kwargs: Any) -> Any:
-        return tool(**kwargs)
+    def entrypoint(*args: Any, **kwargs: Any) -> Any:
+        return tool(**name_args(tool, args), **kwargs)
 
     return entrypoint
 
@@ -437,14 +439,14 @@ class SandboxSession:
         self,
         tools: dict[str, Any],
         *,
-        named_lms: dict[str, BaseLM] | None = None,
+        named_lms: dict[str, tuple[BaseLM, str]] | None = None,
         custom_types: dict[str, type] | None = None,
         lm: Any = None,
         reserve: Callable[[int], None] | None = None,
         interpreter_factory: Callable[[], Any] | None = None,
     ) -> None:
         if named_lms:
-            tools = {**tools, **{name: self._lm_tool(name, model) for name, model in named_lms.items()}}
+            tools = {**tools, **{name: self._lm_tool(name, *entry) for name, entry in named_lms.items()}}
         self._tools = tools
         self._custom_types = custom_types or {}
         self._values = HostValues(tools)
@@ -467,8 +469,12 @@ class SandboxSession:
         self.lm_error = (error, tag)
         return tag
 
-    def _lm_tool(self, name: str, lm: BaseLM) -> Tool:
+    def _lm_tool(self, name: str, lm: BaseLM, desc: str) -> Tool:
+        """A named LM as a tool. Its calls go in the host's trace as a predictor's do: signature ``name``, on ``lm``."""
         from dspy.clients.requests import build_request
+
+        predictor = dspy.Predict(make_signature("prompt: str -> response: str", signature_name=name))
+        predictor.lm = lm
 
         def query(prompt: str) -> str:
             if self._reserve is not None:
@@ -476,14 +482,19 @@ class SandboxSession:
             try:
                 text = lm(build_request(lm, prompt)).text
             except Exception as error:
-                # Direct and nested tool calls send exception text to the guest, including for non-DSPy errors.
-                tag = self._record_lm_error(error)
-                raise CodeInterpreterError(f"{tag} Named LM call failed") from None
+                # The guest may carry on without this LM, so say here what failed. It gets the kind of error only:
+                # direct and nested tool calls send exception text to it, and a provider's may hold credentials.
+                logger.warning("Named LM %r failed: %s", name, _redact(f"{type(error).__name__}: {error}", lm))
+                message = f"{self._record_lm_error(error)} Named LM call failed"
+                if isinstance(error, LMError):
+                    raise getattr(exceptions, type(error).__name__, LMError)(message=message) from None
+                raise CodeInterpreterError(message) from None
             if text is None:
                 raise TypeError(f"LM tool {name!r} returned no text")
+            _add_to_trace(predictor, {"prompt": prompt}, {"response": text})
             return text
 
-        return Tool(query, name=name, desc=f"Ask {lm.model} for a text response.")
+        return Tool(query, name=name, desc=desc)
 
     def install(self, interpreter: Any, *, import_dspy: bool) -> None:
         """Bootstrap the bridge in ``interpreter``; with ``import_dspy``, import dspy there right away."""
@@ -588,27 +599,28 @@ class SandboxSession:
         if not isinstance(provided, Tool):
             declared = Tool(provided).arg_types
             kwargs = {name: _as_declared(value, declared.get(name)) for name, value in kwargs.items()}
-        result = function(**kwargs)
-        if asyncio.iscoroutine(result):
-            from dspy.primitives.python_interpreter import _await_in_sync
+        try:
+            result = function(**kwargs)
+            if asyncio.iscoroutine(result):
+                from dspy.primitives.python_interpreter import _await_in_sync
 
-            result = _await_in_sync(result)
+                result = _await_in_sync(result)
+        except LMError as e:  # raised in the sandbox as the same dspy error, like one of ``_serve_lm``
+            return {LM_ERROR_KEY: {"type": type(e).__name__, "message": str(e)}}
         return self._values.encode(result)
 
     def _serve_trace(self, entry: dict[str, Any]) -> None:
         """The ``TRACE_TOOL`` host tool: add a predictor call recorded in the sandbox to the host's trace, with the
-        predictor rebuilt from its signature."""
-        trace = dspy.settings.trace
-        if trace is None or dspy.settings.max_trace_size <= 0:
-            return
+        predictor rebuilt from its signature. Its ``lm`` is ``None`` if it ran on the default LM, as outside a sandbox."""
         signature = self._signature(entry["signature"]) if entry.get("signature") else None
         inputs, outputs = self._values.decode(entry["inputs"]), self._values.decode(entry.get("outputs") or {})
         if signature is not None:  # read as the declared types, as the user's arrive as plain data
             inputs = {name: _typed(value, signature.input_fields.get(name)) for name, value in inputs.items()}
             outputs = {name: _typed(value, signature.output_fields.get(name)) for name, value in outputs.items()}
-        if len(trace) >= dspy.settings.max_trace_size:
-            trace.pop(0)
-        trace.append((dspy.Predict(signature) if signature is not None else None, inputs, dspy.Prediction(**outputs)))
+        predictor = dspy.Predict(signature) if signature is not None else None
+        if predictor is not None:
+            predictor.lm = self._lm
+        _add_to_trace(predictor, inputs, outputs)
 
     def _signature(self, signature: dict[str, Any]) -> Any:
         fields = {name: dict(kwargs) for name, kwargs in signature.get("fields", {}).items()}
@@ -729,6 +741,15 @@ class SandboxSession:
                 f"Sandboxed code may not change request setting(s) {changed or ['extensions']}; they come from the host LM."
             )
         return dataclasses.replace(prompt, config=dataclasses.replace(prompt.config, **self._sealed[index]))
+
+
+def _add_to_trace(predictor: Any, inputs: dict[str, Any], outputs: dict[str, Any]) -> None:
+    trace = dspy.settings.trace
+    if trace is None or dspy.settings.max_trace_size <= 0:
+        return
+    if len(trace) >= dspy.settings.max_trace_size:
+        trace.pop(0)
+    trace.append((predictor, inputs, dspy.Prediction(**outputs)))
 
 
 def _redact(text: str, lm: Any) -> str:
