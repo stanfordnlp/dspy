@@ -610,3 +610,32 @@ def test_evaluate_raises_on_empty_devset():
     )
     with pytest.raises(ValueError, match="devset"):
         ev(program)
+
+
+def test_evaluate_save_as_csv_and_json_use_utf8(tmp_path, monkeypatch):
+    import builtins
+
+    open_calls = []
+    real_open = builtins.open
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        if str(file).endswith((".csv", ".json")) and "w" in mode:
+            open_calls.append((str(file), kwargs.get("encoding")))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    class Program(dspy.Module):
+        def forward(self, question):
+            return dspy.Prediction(answer="Don't guess — 北京 (Běijīng)")
+
+    examples = [dspy.Example(question="Capital?", answer="北京").with_inputs("question")]
+    csv_path = tmp_path / "utf8.csv"
+    json_path = tmp_path / "utf8.json"
+
+    ev = Evaluate(devset=examples, metric=lambda ex, pred, trace=None: 1.0, display_progress=False)
+    ev(Program(), save_as_csv=str(csv_path), save_as_json=str(json_path))
+
+    assert (str(csv_path), "utf-8") in open_calls
+    assert (str(json_path), "utf-8") in open_calls
+    assert "北京" in csv_path.read_text(encoding="utf-8")
