@@ -245,15 +245,17 @@ class Evaluate:
     def _prepare_results_output(
             results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str
     ):
-        return [
-            (
-                merge_dicts(example, prediction, reserved_keys=(metric_name,)) | {metric_name: score}
-                if prediction_is_dictlike(prediction)
-                else merge_dicts(example, {}, reserved_keys=("prediction", metric_name))
-                | {"prediction": prediction, metric_name: score}
-            )
-            for example, prediction, score in results
-        ]
+        prepared = []
+        for example, prediction, score in results:
+            if prediction_is_dictlike(prediction):
+                row = merge_dicts(example, prediction, reserved_keys=(metric_name,))
+            else:
+                row = merge_dicts(example, {}, reserved_keys=("prediction", metric_name))
+                prediction_key = _allocate_non_colliding_key("prediction", set(row) | {metric_name})
+                row[prediction_key] = prediction
+            row[metric_name] = score
+            prepared.append(row)
+        return prepared
 
     def _construct_result_table(
         self, results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str
@@ -355,22 +357,37 @@ def merge_dicts(d1, d2, *, reserved_keys: tuple[str, ...] | set[str] = ()) -> di
             if prefixed not in unmovable_keys:
                 claimed_keys.add(prefixed)
 
-    merged = {}
-    for prefix, fields in sources:
-        for key, value in fields.items():
+    # Pre-assign colliding keys in a canonical order (unshared reserved fields first,
+    # then shared-prefix collisions, sorted by source and key) so dict insertion order
+    # cannot swap suffix numbers across rows.
+    output_keys: dict[tuple[str, str], str] = {}
+    unshared_reserved: list[tuple[int, str, str]] = []
+    shared_collisions: list[tuple[int, str, str, str]] = []
+
+    for source_idx, (prefix, fields) in enumerate(sources):
+        for key in fields:
             if key in shared_keys:
                 candidate = f"{prefix}_{key}"
                 if candidate in unmovable_keys:
-                    output_key = _allocate_non_colliding_key(candidate, claimed_keys)
+                    shared_collisions.append((source_idx, prefix, key, candidate))
                 else:
-                    output_key = candidate
+                    output_keys[(prefix, key)] = candidate
             elif key in reserved:
-                output_key = _allocate_non_colliding_key(key, claimed_keys)
+                unshared_reserved.append((source_idx, prefix, key))
             else:
-                output_key = key
-            merged[output_key] = value
+                output_keys[(prefix, key)] = key
 
-    return merged
+    for _, prefix, key in sorted(unshared_reserved, key=lambda item: (item[0], item[2])):
+        output_keys[(prefix, key)] = _allocate_non_colliding_key(key, claimed_keys)
+
+    for _, prefix, key, candidate in sorted(shared_collisions, key=lambda item: (item[0], item[2])):
+        output_keys[(prefix, key)] = _allocate_non_colliding_key(candidate, claimed_keys)
+
+    return {
+        output_keys[(prefix, key)]: value
+        for prefix, fields in sources
+        for key, value in fields.items()
+    }
 
 
 def truncate_cell(content) -> str:

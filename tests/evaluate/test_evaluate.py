@@ -708,3 +708,66 @@ def test_evaluate_save_as_json_preserves_non_dictlike_reserved_fields(tmp_path):
             "metric": 1,
         }
     ]
+
+
+def test_evaluate_save_as_json_preserves_non_dictlike_output_when_metric_named_prediction(tmp_path):
+    def program(question):
+        return "program-output"
+
+    def prediction(example, pred):
+        return 1
+
+    output = tmp_path / "scores.json"
+    evaluator = Evaluate(
+        devset=[dspy.Example(question="q", prediction="dataset prediction").with_inputs("question")],
+        metric=prediction,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )
+    evaluator(program)
+
+    assert json.loads(output.read_text()) == [
+        {
+            "question": "q",
+            "prediction_2": "dataset prediction",
+            "prediction_3": "program-output",
+            "prediction": 1,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"answer": "gold", "example_answer": "metadata"},
+        {"example_answer": "metadata", "answer": "gold"},
+    ],
+    ids=["answer-first", "example_answer-first"],
+)
+def test_evaluate_save_as_json_keeps_column_mapping_order_independent_for_reserved_overlap(tmp_path, fields):
+    def program(question):
+        return dspy.Prediction(answer="pred")
+
+    def example_answer(example, prediction):
+        return 1
+
+    output = tmp_path / "scores.json"
+    evaluator = Evaluate(
+        devset=[dspy.Example(question="q", **fields).with_inputs("question")],
+        metric=example_answer,
+        num_threads=1,
+        display_progress=False,
+        save_as_json=str(output),
+    )
+    evaluator(program)
+
+    assert json.loads(output.read_text()) == [
+        {
+            "question": "q",
+            "example_answer_2": "metadata",
+            "example_answer_3": "gold",
+            "pred_answer": "pred",
+            "example_answer": 1,
+        }
+    ]
