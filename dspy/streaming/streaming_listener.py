@@ -57,10 +57,10 @@ class StreamListener:
         self.adapter_identifiers = {
             "ChatAdapter": {
                 "start_identifier": f"[[ ## {self.signature_field_name} ## ]]",
-                "end_identifier": re.compile(r"\[\[ ## (\w+) ## \]\]"),
+                "end_identifier": re.compile(r"\[\[\s*##\s*(\w+)\s*##\s*\]\]"),
                 "start_indicator": "[",
-                "end_pattern_prefixes": ["[", "[[", "[[ ", "[[ #", "[[ ##"],
-                "end_pattern_contains": "[[ ##",
+                "end_pattern_prefixes": ["[", "[[", "[[#", "[[##"],
+                "end_pattern_contains": "##",
             },
             "JSONAdapter": {
                 "start_identifier": f'"{self.signature_field_name}":',
@@ -117,13 +117,19 @@ class StreamListener:
         end_pattern_contains = adapter_config.get("end_pattern_contains")
 
         # First check: does it end with a potential start of the pattern?
-        if any(concat_message.endswith(prefix) for prefix in end_pattern_prefixes):
+        # Strip trailing whitespace since end_identifier regexes use \s* between tokens.
+        trimmed = concat_message.rstrip()
+        if any(trimmed.endswith(prefix) for prefix in end_pattern_prefixes):
             return True
 
         # Second check: if there's a pattern marker, check if message contains it
-        # This handles cases like "[[ ## com" where we have partial field name
+        # preceded by "[[" to avoid false positives from Markdown headings (## Notes).
+        # This handles cases like "[[ ## com" where we have partial field name.
         if end_pattern_contains and end_pattern_contains in concat_message:
-            return True
+            marker_pos = concat_message.find(end_pattern_contains)
+            prefix_before = concat_message[:marker_pos].rstrip()
+            if adapter_name != "ChatAdapter" or prefix_before.endswith("[["):
+                return True
 
         return False
 
