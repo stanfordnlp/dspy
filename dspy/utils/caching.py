@@ -13,7 +13,7 @@ def default_cache_dir() -> str:
         return ".dspy_cache"
 
 
-DSPY_CACHEDIR = default_cache_dir()
+DSPY_CACHEDIR: str = default_cache_dir()
 
 
 def create_subdir_in_cachedir(subdir: str) -> str:

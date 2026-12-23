@@ -1,6 +1,15 @@
 import asyncio
 
 import dspy
+from dspy.utils.syncify import run_async
+
+
+def test_run_async_returns_coroutine_result():
+    async def compute(value: int) -> int:
+        await asyncio.sleep(0)
+        return value * 2
+
+    assert run_async(compute(21)) == 42
 
 
 def test_syncify_in_place():

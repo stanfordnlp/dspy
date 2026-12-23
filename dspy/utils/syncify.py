@@ -1,11 +1,17 @@
+from __future__ import annotations
+
+from collections.abc import Coroutine
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 if TYPE_CHECKING:
     from dspy.primitives.module import Module
 
+T = TypeVar("T")
+ModuleT = TypeVar("ModuleT", bound="Module")
 
-def run_async(coro):
+
+def run_async(coro: Coroutine[Any, Any, T]) -> T:
     """Run an async coroutine from a synchronous context."""
     import asyncio
 
@@ -16,7 +22,7 @@ def run_async(coro):
 
     if loop and loop.is_running():
         # If we're in a running event loop (e.g., Jupyter), use asyncio.create_task and run until done
-        import nest_asyncio
+        import nest_asyncio  # ty: ignore[unresolved-import]
 
         nest_asyncio.apply()
         return asyncio.get_event_loop().run_until_complete(coro)
@@ -24,7 +30,19 @@ def run_async(coro):
         return asyncio.run(coro)
 
 
-def syncify(program: "Module", in_place: bool = True) -> "Module":
+@overload
+def syncify(program: ModuleT, in_place: Literal[True] = True) -> ModuleT: ...
+
+
+@overload
+def syncify(program: Module, in_place: Literal[False]) -> Module: ...
+
+
+@overload
+def syncify(program: Module, in_place: bool = True) -> Module: ...
+
+
+def syncify(program: Module, in_place: bool = True) -> Module:
     """Convert an async DSPy module to a sync program.
 
     There are two modes of this function:
@@ -42,20 +60,20 @@ def syncify(program: "Module", in_place: bool = True) -> "Module":
     """
     if in_place:
 
-        def forward(self, *args, **kwargs):
+        def forward(self: Module, *args: Any, **kwargs: Any) -> Any:
             return run_async(self.aforward(*args, **kwargs))
 
-        # Create the `forward` method in place.
-        program.forward = MethodType(forward, program)
+        # Create the `forward` method in place; Module does not declare `forward` yet.
+        program.forward = MethodType(forward, program)  # ty: ignore[unresolved-attribute]
         return program
     else:
         from dspy.primitives.module import Module
 
         class SyncWrapper(Module):
-            def __init__(self, program: "Module"):
+            def __init__(self, program: Module) -> None:
                 self.program = program
 
-            def forward(self, *args, **kwargs):
+            def forward(self, *args: Any, **kwargs: Any) -> Any:
                 return run_async(self.program.aforward(*args, **kwargs))
 
         return SyncWrapper(program)

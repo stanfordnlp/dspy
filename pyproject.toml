@@ -138,10 +138,13 @@ exclude_lines = [
 include = [
     "dspy/signatures/utils.py",
     "dspy/utils/asyncify.py",
+    "dspy/utils/caching.py",
     "dspy/utils/callback.py",
     "dspy/utils/callback_context.py",
+    "dspy/utils/constants.py",
     "dspy/utils/parallelizer.py",
     "dspy/utils/saving.py",
+    "dspy/utils/syncify.py",
     "dspy/utils/usage_tracker.py",
     "tests/typing",
 ]
