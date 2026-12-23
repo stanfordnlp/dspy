@@ -152,3 +152,5 @@ def test_get_annotation_name_literal_round_trips_special_characters(value):
     assert annotation_name.startswith("Literal[") and annotation_name.endswith("]")
     quoted = annotation_name[len("Literal[") : -1]
     assert ast.literal_eval(quoted) == value
+    assert parse_value(quoted, Literal[value]) == value
+    assert parse_value(annotation_name, Literal[value]) == value

@@ -235,6 +235,12 @@ def parse_value(value, annotation):
             if v.startswith(("Literal[", "str[")) and v.endswith("]"):
                 v = v[v.find("[") + 1 : -1]
             if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+                try:
+                    parsed = ast.literal_eval(v)
+                except (ValueError, SyntaxError):
+                    parsed = None
+                if isinstance(parsed, str) and parsed in allowed:
+                    return parsed
                 v = v[1:-1]
 
             if v in allowed:
