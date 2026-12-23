@@ -475,13 +475,14 @@ def with_types(libraries: Libraries, types: Iterable[type]) -> Libraries:
     return libraries | Libraries([module for module in modules if reach([module])[0].keys() - reached])
 
 
-def requirements(tops: Iterable[str]) -> dict[str, str]:
+def requirements(tops: Iterable[str], required: Iterable[str] = ()) -> dict[str, str]:
     """The installed distributions that provide the top-level modules ``tops`` and those their metadata requires, at
     any depth, by normalized name, with the version each has here. dspy's own are left out: an interpreter has the
-    dspy of its host, whose version dspy saves with every program."""
+    dspy of its host, whose version dspy saves with every program. ``required`` adds those that requirements name."""
     known = providers()
     own = {normalize(name) for name in known.get("dspy", ())}
-    return {name: dist.version for name, dist in closure([name for top in tops for name in known.get(top, ())], own).items()}
+    names = [*(name for top in tops for name in known.get(top, ())), *required]
+    return {name: dist.version for name, dist in closure(names, own).items()}
 
 
 def closure(names: Iterable[str], skip: Iterable[str] = ()) -> dict[str, metadata.Distribution]:
@@ -525,10 +526,11 @@ def normalize(name: str) -> str:
 # -- what an environment resolves them to -----------------------------------------------------------------------------
 
 
-def describe(libraries: list[str]) -> str:
+def describe(libraries: list[str], required: Iterable[str] = ()) -> str:
     """What the ``libraries`` (their specs) resolve to in this environment, as JSON: its Python version, each
     installed package they reach with its version, as a requirement (``name==version``), and a hash of each source
-    file of a project's own code they reach. Nothing is imported."""
+    file of a project's own code they reach. ``required`` adds packages, by the requirements of a wheel that is not
+    installed here. Nothing is imported."""
     modules = [module_of(spec) for spec in libraries]
     if absent := missing(modules):
         raise ImportError(f"{', '.join(absent)} cannot be imported in this interpreter.")
@@ -538,7 +540,7 @@ def describe(libraries: list[str]) -> str:
         sources.setdefault(key.split("/")[0].removesuffix(".py"), {})[key] = _digest(path)
     return json.dumps({
         "python": _python(),
-        "requires": sorted(f"{name}=={version}" for name, version in requirements(packages).items()),
+        "requires": sorted(f"{name}=={version}" for name, version in requirements(packages, required).items()),
         "sources": sources,
     })
 

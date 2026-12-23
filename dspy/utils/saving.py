@@ -62,4 +62,6 @@ def load(path: str | Path, allow_pickle: bool = False) -> Module:
             )
 
     with open(target_path / "program.pkl", "rb") as f:
-        return cast("Module", cloudpickle.load(f))
+        program = cast("Module", cloudpickle.load(f))
+    program._warn_of_library_changes(metadata.get("libraries"))
+    return program

@@ -18,6 +18,10 @@ from dspy.utils.saving import get_dependency_versions
 logger = logging.getLogger(__name__)
 
 
+# Where a module's state has the libraries it declares, by attribute path: a name no parameter has.
+_LIBRARIES = "__libraries__"
+
+
 class BaseModule:
     def __init__(self):
         pass
@@ -155,11 +159,124 @@ class BaseModule:
 
         return new_instance
 
+    def named_libraries(self):
+        """The ``dspy.Libraries`` attributes of this module and its sub-modules, by attribute path.
+
+        They are saved with the module's state and checked when it is loaded. A ``dspy.Flex`` inside this module saves
+        its own, so they are not listed here."""
+        from dspy.primitives.libraries import Libraries
+
+        return [
+            (f"{prefix}{name}", value)
+            for prefix, module in self._library_owners()
+            for name, value in module.__dict__.items()
+            if isinstance(value, Libraries)
+        ]
+
+    def _library_owners(self):
+        """This module and the sub-modules whose libraries its state holds, by path prefix (``""``, ``"quote."``,
+        ``"steps[0]."``), walked as ``named_parameters`` walks them: not inside a leaf module, which saves its own, or a
+        pre-compiled one, which is kept frozen."""
+        import dspy
+        from dspy.predict.parameter import Parameter
+
+        if isinstance(self, Parameter):
+            return []
+        owners = [("", self)]
+
+        def add(name, value):
+            if isinstance(value, dspy.Module) and not isinstance(value, Parameter):
+                # When a sub-module is pre-compiled, keep it frozen.
+                if not getattr(value, "_compiled", False):
+                    owners.extend((f"{name}.{prefix}", module) for prefix, module in value._library_owners())
+
+        for name, value in self.__dict__.items():
+            if isinstance(value, (list, tuple)):
+                for idx, item in enumerate(value):
+                    add(f"{name}[{idx}]", item)
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    add(f"{name}['{key}']", item)
+            else:
+                add(name, value)
+
+        return owners
+
     def dump_state(self, json_mode=True):
-        return {name: param.dump_state(json_mode=json_mode) for name, param in self.named_parameters()}
+        state = {name: param.dump_state(json_mode=json_mode) for name, param in self.named_parameters()}
+        if declared := {name: libraries.declaration() for name, libraries in self.named_libraries() if libraries}:
+            state[_LIBRARIES] = declared
+        return state
+
+    def _check_libraries(self, state):
+        """Refuse a saved ``state`` whose modules were written against other libraries than they declare, including a
+        module that no longer has the attribute its libraries were saved under."""
+        from dspy.primitives.libraries import Libraries
+
+        recorded = state.get(_LIBRARIES) or {}
+        for prefix, module in self._library_owners():
+            declared = {
+                f"{prefix}{name}": value.declaration() for name, value in vars(module).items() if isinstance(value, Libraries)
+            }
+            dropped = [key for key in recorded if key.startswith(prefix) and key[len(prefix) :].isidentifier()]
+            for key in dict.fromkeys([*declared, *dropped]):
+                saved, now = recorded.get(key, []), declared.get(key, [])
+                if sorted(saved) != sorted(now):
+                    raise ValueError(
+                        f"{key}: this program was saved with the libraries {saved or 'none'}, and the module declares "
+                        f"{now or 'none'}. Libraries are part of the task: declare the same, or optimize the module "
+                        "again."
+                    )
+
+    def _library_records(self):
+        """For each module that declares libraries, what they are in this environment: the Python version, the
+        versions of the packages they reach, hashes of the project's own files they reach (``libraries.describe``),
+        and hashes of their wheels. Saved with a program, so that loading it can tell what changed since."""
+        from dspy.primitives import libraries
+
+        records = {}
+        for name, declared in self.named_libraries():
+            if not declared:
+                continue
+            try:
+                contents = [libraries.wheel_contents(wheel) for wheel in declared.wheels]
+                from_wheels = {top for _, tops, _ in contents for top in tops}
+                specs = [spec for spec in declared.specs if libraries.module_of(spec).split(".")[0] not in from_wheels]
+                record = json.loads(libraries.describe(specs, [need for _, _, needs in contents for need in needs]))
+                record["wheels"] = {wheel.name: libraries.wheel_digest(wheel) for wheel in declared.wheels}
+            except Exception:  # what this environment cannot describe, a load cannot compare
+                logger.debug("%s: could not record its libraries", name, exc_info=True)
+                continue
+            records[name] = record
+        return records
+
+    def _warn_of_library_changes(self, records):
+        """Warn of what changed in the libraries of each module that ``records`` (``_library_records``) lists."""
+        from dspy.primitives import libraries
+
+        declared = dict(self.named_libraries())
+        for name, record in (records or {}).items():
+            if name not in declared:
+                continue
+            try:
+                found = json.loads(libraries.verify(record))
+                changes = libraries.differences(record, found["python"], found["versions"], found["hashes"])
+                changes += libraries.wheel_changes(record.get("wheels") or {}, declared[name].wheels)
+            except Exception:  # a record that cannot be read: nothing to tell
+                logger.debug("%s: could not compare its libraries", name, exc_info=True)
+                continue
+            if changes:
+                logger.warning(
+                    "%s: this program was saved with other versions of its libraries (%s). It may behave differently: "
+                    "run your evaluation again, or optimize it again.",
+                    name,
+                    "; ".join(changes),
+                )
 
     def load_state(self, state, *, allow_unsafe_lm_state=False):
         from dspy import Module
+
+        self._check_libraries(state)  # before anything is loaded
 
         def _apply(module):
             for name, param in module.named_parameters():
@@ -199,6 +316,8 @@ class BaseModule:
         """
         metadata = {}
         metadata["dependency_versions"] = get_dependency_versions()
+        if records := self._library_records():
+            metadata["libraries"] = records
         path = Path(path)
 
         if save_program:
@@ -288,3 +407,4 @@ class BaseModule:
                     "saving environment."
                 )
         self.load_state(state, allow_unsafe_lm_state=allow_unsafe_lm_state)
+        self._warn_of_library_changes(state["metadata"].get("libraries"))

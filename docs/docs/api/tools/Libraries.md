@@ -36,6 +36,31 @@ is inside a function or a `try`, it may be optional, so you only get a warning.
 A `dspy.LocalInterpreter` imports the libraries from your environment. It doesn't install wheels, so install those
 packages yourself.
 
+## Using libraries in your own module
+
+`dspy.Flex` and `dspy.RLM` take `libraries=`. In your own module, set them as an attribute. Then give them to each
+interpreter before it starts:
+
+```python
+class Quote(dspy.Module):
+    def __init__(self):
+        super().__init__()
+        self.libraries = dspy.Libraries([shopkit])
+
+    def forward(self, order):
+        interpreter = dspy.resolve_interpreter_factory()()
+        interpreter.provide(self.libraries)
+        ...
+```
+
+## Saving and loading
+
+A saved module lists its libraries.
+
+- Loading it into a module with different libraries raises an error.
+- Saving also records their versions and a hash of your own files. Loading warns if they changed. A `dspy.Flex` warns on
+  its first call instead.
+
 <!-- START_API_REF -->
 ::: dspy.Libraries
     handler: python
