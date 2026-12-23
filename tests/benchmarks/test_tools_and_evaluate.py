@@ -90,3 +90,20 @@ def test_evaluate_100_examples(benchmark):
             return evaluate(program)
 
     assert benchmark(run).score == 100.0
+
+
+def test_evaluate_local_batch(benchmark):
+    # Keep each prediction cheap so the cost of tracking progress is visible.
+    class Parity(dspy.Module):
+        def forward(self, number):
+            return dspy.Prediction(even=number % 2 == 0)
+
+    evaluate = dspy.Evaluate(
+        devset=[dspy.Example(number=i).with_inputs("number") for i in range(1000)],
+        metric=lambda example, prediction: prediction.even,
+        num_threads=1,
+        display_progress=False,
+    )
+    result = benchmark(evaluate, Parity())
+    assert result.score == 50.0
+    assert len(result.results) == 1000
