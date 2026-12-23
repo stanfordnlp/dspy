@@ -88,6 +88,12 @@ class CodeInterpreter(Protocol):
         registered tools must be callable as globals, and state must persist across
         execute() calls. An interpreter that runs code in the host's memory keeps using the
         host's ``dspy`` module as is.
+
+    Libraries:
+        A module with ``dspy.Libraries`` calls ``provide(libraries)`` on each interpreter before it
+        starts. ``PythonInterpreter`` builds them into its sandbox. ``LocalInterpreter`` adds their
+        folders to its worker's path. An interpreter without ``provide`` must have them in its own
+        environment.
     """
 
     @property

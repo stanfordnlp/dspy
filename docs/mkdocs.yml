@@ -171,6 +171,7 @@ nav:
             - ColBERTv2: api/tools/ColBERTv2.md
             - Embeddings: api/tools/Embeddings.md
             - InterpreterPool: api/tools/InterpreterPool.md
+            - Libraries: api/tools/Libraries.md
             - LocalInterpreter: api/tools/LocalInterpreter.md
             - PythonInterpreter: api/tools/PythonInterpreter.md
         - Utils:

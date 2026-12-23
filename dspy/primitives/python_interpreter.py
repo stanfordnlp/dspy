@@ -29,6 +29,7 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from dspy.primitives.code_interpreter import SIMPLE_TYPES, CodeExecutionError, CodeInterpreterError, FinalOutput
 from dspy.primitives.deno_utils import deno_subprocess_env
+from dspy.primitives.libraries import Libraries
 from dspy.primitives.local_interpreter import _await_in_sync
 from dspy.primitives.sandbox_bundle import bundle_root, sandbox_cache_env_enabled
 from dspy.utils.callback import BaseCallback, with_callbacks
@@ -356,6 +357,36 @@ class PythonInterpreter:
         self._handling_tool_call = False
         self._pending_large_vars = {}
         self._session_ended = False
+        self._libraries = Libraries()  # see provide
+
+    @property
+    def libraries(self) -> Libraries:
+        """The libraries this interpreter's code may import (``provide``)."""
+        return self._libraries
+
+    def provide(self, libraries: Libraries | Any) -> None:
+        """Make ``libraries`` importable in the sandbox. Call it before the interpreter starts.
+
+        The sandbox gets your modules and everything they import. Your code is copied as source, without data files.
+        Packages come from your environment where Pyodide can run them, and otherwise from Pyodide. Wheels are installed
+        as they are.
+
+        You can call this more than once before the start. After it, a library the interpreter lacks raises a
+        ``CodeInterpreterError``. A library that Pyodide can't run raises an error when the sandbox is prepared.
+        """
+        libraries = Libraries(libraries)
+        merged = self._libraries | libraries
+        if merged == self._libraries:
+            return
+        if self.deno_process is not None or any(arg.startswith("--dspy-bundle=") for arg in self.deno_command):
+            if not (lacking := libraries.beyond(self._libraries)):
+                return
+            raise CodeInterpreterError(
+                f"This interpreter started without {', '.join(lacking)}. Libraries are given before an interpreter "
+                "starts: use a factory of new interpreters, or a dspy.InterpreterPool(libraries=...) that starts its "
+                "interpreters with them."
+            )
+        self._libraries = merged
 
     def provide_dspy(self) -> None:
         """Make ``import dspy`` work in the sandbox, with the host's dspy and its dependencies, as this environment
@@ -364,12 +395,15 @@ class PythonInterpreter:
         The first call for a dspy source tree fetches the dependencies, byte-compiles the bundle, and records the
         memory of a sandbox that has imported it (see ``dspy.primitives.sandbox_bundle``). The sandbox restores that
         snapshot when it starts, so dspy is already imported. Without one, it installs the bundle and imports dspy on
-        first use. Call before the interpreter starts; a second call does nothing. With ``sandbox_cache=False`` the
-        bundle is built in a temporary directory of the process instead of the cache, and no snapshot is recorded.
+        first use. The bundle also holds what the interpreter's libraries reach (``provide``), whose own source files
+        are an archive of their own; an interpreter with libraries calls this itself as it starts. Call before the
+        interpreter starts; a second call does nothing. With ``sandbox_cache=False`` the bundle is built in a temporary
+        directory of the process instead of the cache, and no snapshot is recorded.
         """
         from dspy.primitives.sandbox_bundle import (
             SandboxBundleError,
             prepare_bundle,
+            prepare_libraries,
             prepare_snapshot,
             prepare_stdlib,
             scratch_root,
@@ -386,9 +420,17 @@ class PythonInterpreter:
             root = scratch_root()
             if any(_paths_overlap(_canonicalize_path(path), _canonicalize_path(root)) for path in self.enable_write_paths):
                 raise CodeInterpreterError("Write paths cannot overlap PythonInterpreter runtime files.")
-        bundle = _canonicalize_path(prepare_bundle(self._deno_run, self._deno_dir, self._runner, root, self.sandbox_packages))
+        modules, wheels = self._libraries.modules, self._libraries.wheels
+        bundle = _canonicalize_path(
+            prepare_bundle(self._deno_run, self._deno_dir, self._runner, root, self.sandbox_packages, modules, wheels)
+        )
+        own = prepare_libraries(self._deno_run, self._deno_dir, self._runner, modules, root, wheels) if modules else None
         self._allow_read(bundle)
-        self.deno_command.append(f"--dspy-bundle={bundle}")
+        self.deno_command.append(f"--dspy-bundle={bundle}")  # once both are there: a call that failed can be made again
+        if own is not None:  # the source files of your project's modules, which the sandbox unpacks after it starts
+            own = _canonicalize_path(own)
+            self._allow_read(own)
+            self.deno_command.append(f"--dspy-libraries={own}")
         if root is not None:  # no snapshot, without the cache: each sandbox imports dspy itself
             return
         try:
@@ -633,7 +675,11 @@ class PythonInterpreter:
     def _spawn_process(self) -> None:
         if self._uses_default_deno_command:
             _validate_deno_version(self.deno_command[0])
+            if self._libraries:  # they are in the dspy bundle
+                self.provide_dspy()
             self._start_from_compiled_stdlib()
+        elif self._libraries:
+            raise CodeInterpreterError("An interpreter with libraries needs the default deno_command.")
         self._popen()
         try:
             self._health_check()

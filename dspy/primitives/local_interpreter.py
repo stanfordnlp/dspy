@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import importlib.util
 import inspect
 import json
 import keyword
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from dspy.primitives.code_interpreter import CodeExecutionError, CodeInterpreterError, FinalOutput
+from dspy.primitives.libraries import Libraries, missing, reach, wheel_contents
 from dspy.utils.callback import BaseCallback, with_callbacks
 
 
@@ -90,6 +92,7 @@ class LocalInterpreter:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._ended = False
+        self._libraries = Libraries()  # see provide
 
     @staticmethod
     def _validate_tool_names(tools: dict[str, Callable[..., Any]]) -> None:
@@ -118,6 +121,59 @@ class LocalInterpreter:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"output fields must be JSON-compatible: {exc}") from exc
 
+    @property
+    def libraries(self) -> Libraries:
+        """The libraries this interpreter's code may import (``provide``)."""
+        return self._libraries
+
+    def provide(self, libraries: Libraries | Any) -> None:
+        """Make ``libraries`` importable in the worker. Call it before the worker starts.
+
+        The worker runs this environment's Python but sees only installed packages. So the folders of your own modules
+        are added to its path. A wheel is not installed: its package must be installed here already.
+
+        You can call this more than once before the start. After it, a library the worker lacks raises a
+        ``CodeInterpreterError``.
+        """
+        libraries = Libraries(libraries)
+        if absent := [wheel.name for wheel in libraries.wheels if missing(wheel_contents(wheel)[1])]:
+            raise CodeInterpreterError(
+                f"LocalInterpreter runs this environment's Python and installs no wheels: install the package of "
+                f"{', '.join(absent)} here."
+            )
+        merged = self._libraries | libraries
+        if merged == self._libraries:
+            return
+        if self._process is not None:
+            lacking = Libraries(libraries.specs).beyond(self._libraries)
+            if not lacking:
+                return
+            raise CodeInterpreterError(
+                f"This interpreter started without {', '.join(lacking)}. Libraries are given before an interpreter "
+                "starts: use a factory of new interpreters, or a dspy.InterpreterPool(libraries=...) that starts its "
+                "interpreters with them."
+            )
+        self._libraries = merged
+
+    def _library_folders(self) -> list[str]:
+        """The folders that the libraries' modules, and the modules and packages they lead to, are imported from here."""
+        if not self._libraries:
+            return []
+        if absent := missing(self._libraries.modules):
+            raise CodeInterpreterError(f"{', '.join(absent)} cannot be imported in this environment. Install it here.")
+        files, packages = reach(self._libraries.modules)
+        folders = []
+        for name in dict.fromkeys([*self._libraries.modules, *sorted(packages)]):
+            spec = importlib.util.find_spec(name.split(".")[0])
+            if spec is None:
+                continue
+            if spec.submodule_search_locations:
+                folders += [str(Path(location).parent) for location in spec.submodule_search_locations]
+            elif spec.origin and spec.origin not in ("built-in", "frozen"):
+                folders.append(str(Path(spec.origin).parent))
+        folders += [str(path.parents[name.count("/")]) for name, path in files.items()]
+        return list(dict.fromkeys(folders))
+
     @with_callbacks
     def start(self) -> None:
         """Start the worker, or return immediately if it is already running."""
@@ -127,7 +183,7 @@ class LocalInterpreter:
             return
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("local_interpreter_worker.py"))],
+                [sys.executable, "-I", str(Path(__file__).with_name("local_interpreter_worker.py")), *self._library_folders()],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

@@ -15,6 +15,9 @@ read and written on the host by the session's ``HostValues``:
   reads back as the type (``HostValues``).
 - ``INTERPRETER_TOOL``: a fresh interpreter from ``interpreter_factory`` for each code-executing module built in the
   sandbox, so its code shares nothing with the sandbox that built it.
+- The session's ``libraries``, the module's (``dspy.Libraries``), are given to each interpreter (``provide``), where
+  they run. A value of one of their classes is an object of that class there. Coming back it is plain data like any
+  other value of the user's types, which the host reads as the type where a signature declares it.
 
 An interpreter that runs code in the host's own memory (an in-process interpreter) uses the host's dspy as is:
 the bootstrap leaves it alone, and the caller scopes its execution with ``SandboxSession.scope``.
@@ -61,6 +64,7 @@ from dspy.primitives.code_interpreter import (
     _create_interpreter,
     resolve_interpreter_factory,
 )
+from dspy.primitives.libraries import Libraries
 from dspy.primitives.sandbox_bundle import sandbox_modules
 from dspy.primitives.sandbox_guest import (
     CALL_TOOL,
@@ -444,12 +448,14 @@ class SandboxSession:
         lm: Any = None,
         reserve: Callable[[int], None] | None = None,
         interpreter_factory: Callable[[], Any] | None = None,
+        libraries: Libraries | Any = (),
     ) -> None:
         if named_lms:
             tools = {**tools, **{name: self._lm_tool(name, *entry) for name, entry in named_lms.items()}}
         self._tools = tools
+        self._libraries = Libraries(libraries)  # what sandboxed code may import, given to each interpreter
         self._custom_types = custom_types or {}
-        self._values = HostValues(tools)
+        self._values = HostValues(tools, self._libraries.modules)
         self._lm = lm
         self._reserve = reserve
         self._interpreter_factory = interpreter_factory
@@ -498,6 +504,7 @@ class SandboxSession:
 
     def install(self, interpreter: Any, *, import_dspy: bool) -> None:
         """Bootstrap the bridge in ``interpreter``; with ``import_dspy``, import dspy there right away."""
+        self._provide_libraries(interpreter)
         provide = getattr(interpreter, "provide_dspy", None)
         if callable(provide):
             provide()
@@ -522,6 +529,13 @@ class SandboxSession:
             namespace.update({**{k: v for k, v in TYPING_NAMES.items() if k not in namespace}, **self._custom_types})
         if import_dspy:
             interpreter.execute("import dspy")
+
+    def _provide_libraries(self, interpreter: Any) -> None:
+        """Give ``interpreter`` the session's libraries before it starts. One without ``provide`` is taken to have them
+        in its own environment."""
+        provide = getattr(interpreter, "provide", None)
+        if self._libraries and callable(provide):
+            provide(self._libraries)
 
     def encode(self, value: Any) -> Any:
         """``value`` as it crosses into the sandbox."""
@@ -570,6 +584,7 @@ class SandboxSession:
         if nested is None:
             raise CodeInterpreterError(f"Unknown nested interpreter {id!r}")
         if op == "provide":
+            self._provide_libraries(nested.interpreter)
             provide = getattr(nested.interpreter, "provide_dspy", None)
             if callable(provide):
                 provide()
@@ -660,7 +675,7 @@ class SandboxSession:
             "session": session,
             "lm": _lm_spec(lm) if lm is not None else None,
             "tools": {name: _tool_spec(name, tool) for name, tool in self._tools.items()},
-            "types": {name: _type_binding(t) for name, t in self._custom_types.items()},
+            "types": {name: _type_binding(t, self._libraries.modules) for name, t in self._custom_types.items()},
             "execution_instructions": self._execution_instructions(),
             "trace": dspy.settings.trace is not None and dspy.settings.max_trace_size > 0,
         }
@@ -835,20 +850,24 @@ class HostValues(Wire):
     pydantic's own contract, which the host reads back as the type where a signature declares it (``from_wire``).
     Sandboxed code can name the type (``sandbox_guest.HostType``), but the type and its code stay here. An object of a
     class both sides have (dspy's, the standard library's) crosses as that class, with a reference to it kept here, so
-    one that comes back unchanged is the host's own object again. Types only go one way: the host never builds a class
-    from what the sandbox sends.
+    one that comes back unchanged is the host's own object again. So does an object of a class of the session's
+    ``libraries``, which the sandbox imports, on its way there. Types only go one way: the host never builds a class
+    from what the sandbox sends, so what comes back of a library's class is its fields, read as the type where a
+    signature declares it, like any other value of the user's types.
     """
 
-    def __init__(self, tools: dict[str, Any] | None = None) -> None:
+    def __init__(self, tools: dict[str, Any] | None = None, libraries: tuple[str, ...] = ()) -> None:
         self._tools = tools or {}  # the provided tools, which a tool crossing back may name
+        self._libraries = tuple(libraries)  # the modules the sandbox imports besides dspy's
         self._objects: list[Any] = []
         self._refs: dict[int, int] = {}  # by id, the reference of each object sent
 
     def encode_enum(self, member: enum.Enum) -> Any:
-        return self.encode(_jsonable(member)) if _import_path(type(member)) is None else super().encode_enum(member)
+        there = _import_path(type(member), self._libraries)
+        return self.encode(_jsonable(member)) if there is None else super().encode_enum(member)
 
     def encode_object(self, value: Any, fields: dict[str, Any]) -> Any:
-        if _import_path(type(value)) is None:  # the user's: plain data, as its type writes it for a round trip
+        if _import_path(type(value), self._libraries) is None:  # the user's: plain data, as its type writes it
             return self.encode(_plain_data(value))
         return {**super().encode_object(value, fields), "ref": self._keep(value)}
 
@@ -925,15 +944,19 @@ def _plain_data(value: Any) -> Any:
     return plain if marked is None else merge(marked, plain)
 
 
-def _type_binding(t: Any) -> dict[str, Any]:
+def _type_binding(t: Any, libraries: tuple[str, ...] = ()) -> dict[str, Any]:
     """How sandboxed code names the custom type ``t``: imported there if it can be, like dspy's types, or else by name
-    only (``sandbox_guest.HostType``), described by the JSON schema of what crosses of it."""
+    only (``sandbox_guest.HostType``), described by the JSON schema of what crosses of it. A type of the session's
+    ``libraries`` is imported there as well, and still comes with its schema, for a sandbox whose libraries do not
+    reach it."""
     if (path := _import_path(t)) is not None:
         return {"import": path}
     try:
-        return {"schema": _inline_refs(pydantic.TypeAdapter(t).json_schema(schema_generator=_CrossingSchema))}
+        schema = _inline_refs(pydantic.TypeAdapter(t).json_schema(schema_generator=_CrossingSchema))
     except Exception:  # a type pydantic can't describe
-        return {"schema": {}}
+        schema = {}
+    path = _import_path(t, libraries)
+    return {"schema": schema} if path is None else {"import": path, "schema": schema}
 
 
 class _CrossingSchema(GenerateJsonSchema):
@@ -965,17 +988,22 @@ def _inline_refs(schema: dict[str, Any]) -> dict[str, Any]:
     return inline(schema, frozenset())
 
 
-def _in_sandbox(module: str) -> bool:
-    """Whether the sandbox can import ``module``: the standard library's, or a package of dspy's own install."""
+def _in_sandbox(module: str, libraries: tuple[str, ...] = ()) -> bool:
+    """Whether the sandbox can import ``module``: the standard library's, a package of dspy's own install, or one of
+    a session's ``libraries``."""
     top = module.split(".")[0]
-    return (top in sys.stdlib_module_names and not top.startswith("_")) or top in sandbox_modules()
+    if (top in sys.stdlib_module_names and not top.startswith("_")) or top in sandbox_modules():
+        return True
+    return any(top == library.split(".")[0] for library in libraries)
 
 
-def _import_path(t: Any) -> str | None:
-    """Where the sandbox imports ``t`` from, if it can (dspy's types, the standard library's, pydantic's...)."""
+def _import_path(t: Any, libraries: tuple[str, ...] = ()) -> str | None:
+    """Where the sandbox imports ``t`` from, if it can (dspy's types, the standard library's, pydantic's..., and
+    those of a session's ``libraries``)."""
     module, name = getattr(t, "__module__", None), getattr(t, "__qualname__", "")
     importable = isinstance(name, str) and all(part.isidentifier() for part in name.split("."))  # no <locals>
-    return f"{module}.{name}" if isinstance(module, str) and importable and _in_sandbox(module) else None
+    there = isinstance(module, str) and importable and _in_sandbox(module, libraries)
+    return f"{module}.{name}" if there else None
 
 
 def _loaded_class(path: str) -> type:

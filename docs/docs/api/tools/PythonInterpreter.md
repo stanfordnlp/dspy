@@ -41,6 +41,9 @@ sandbox. The others are Pyodide's builds. `dspy.Flex` and `dspy.RLM` call it on 
 snapshot of one that has already imported dspy, which DSPy records once per dspy source, so it starts faster than a
 plain one. To start interpreters before they are needed, see [`InterpreterPool`](InterpreterPool.md).
 
+`provide(libraries)` adds your own [`libraries`](Libraries.md) to the sandbox. Call it before the interpreter starts.
+After that, a library the interpreter lacks raises an error.
+
 ## Execution Instructions
 
 `PythonInterpreter.execution_instructions` describes stable constraints of its Pyodide execution environment. It
@@ -57,7 +60,9 @@ factory without it remains valid and uses RLM's generic action prompt.
         members:
             - __call__
             - execute
+            - provide
             - provide_dspy
+            - libraries
             - shutdown
             - start
         show_source: true
