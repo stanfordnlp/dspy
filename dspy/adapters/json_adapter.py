@@ -11,7 +11,7 @@ from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
     format_tool_calls,
     get_annotation_name,
@@ -148,21 +148,19 @@ class JSONAdapter(ChatAdapter):
                 message="LM response cannot be serialized to a JSON object.",
             )
 
-        fields = {k: v for k, v in fields.items() if k in signature.output_fields}
-
-        # Attempt to cast each value to type signature.output_fields[k].annotation.
+        outputs = signature.output_fields
+        fields = {k: v for k, v in fields.items() if k in outputs}
         for k, v in fields.items():
-            if k in signature.output_fields:
-                try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as exc:
-                    raise AdapterParseError(
-                        adapter_name=type(self).__name__, signature=signature, lm_response=completion,
-                        message=f"Failed to parse field {k}: {exc}", parsed_result=fields,
-                    ) from exc
+            try:
+                fields[k] = parse_value(v, outputs[k].annotation)
+            except ValueError as exc:
+                raise AdapterParseError(
+                    adapter_name=type(self).__name__, signature=signature, lm_response=completion,
+                    message=f"Failed to parse field {k}: {exc}", parsed_result=fields,
+                ) from exc
 
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="JSONAdapter",
                 signature=signature,

@@ -2902,6 +2902,7 @@ def test_chat_adapter_parses_completion_marker_on_the_same_line_as_a_value():
 
     completion = (
         "[[ ## note ## ]]\nsee [[ ## other ## ]]\nend with [[ ## completed ## ]] when done\n"
+        "[[ ## other ## ]]\nignored\n[[ ## note ## ]]\nignored duplicate\n"
         '[[ ## deck ## ]]\n{"slides": [{"title": "A"}]}[[ ## completed ## ]]'
     )
     parsed = dspy.ChatAdapter().parse(MySignature, completion)

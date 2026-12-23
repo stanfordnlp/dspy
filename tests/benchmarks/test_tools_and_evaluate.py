@@ -25,6 +25,13 @@ def test_build_tool(benchmark):
     assert set(tool.args) == {"destination", "nights", "travelers", "refundable"}
 
 
+def test_call_scalar_tool(benchmark):
+    def convert(amount: float, rate: float, digits: int) -> float:
+        return round(amount * rate, digits)
+
+    assert benchmark(dspy.Tool(convert), amount=15.0, rate=1.25, digits=2) == 18.75
+
+
 def test_tool_as_function_schema(benchmark):
     tool = dspy.Tool(book_trip)
     assert benchmark(tool.as_function_tool) is not None

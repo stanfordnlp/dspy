@@ -7,7 +7,7 @@ from pydantic.fields import FieldInfo
 from dspy.adapters.base import Adapter, prompt_to_openai_messages
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
     get_annotation_name,
     get_field_description_string,
@@ -215,7 +215,9 @@ class ChatAdapter(Adapter):
         return assistant_message_content
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
-        sections = [(None, [])]
+        outputs = signature.output_fields
+        sections = {}
+        current = None
 
         for line in completion.splitlines():
             match = field_header_pattern.match(line.strip())
@@ -223,34 +225,36 @@ class ChatAdapter(Adapter):
                 # A header that ends a line after content (`...}[[ ## completed ## ]]`) starts a line of its own, where
                 # it names an output field or the completion marker. A header in the middle of a line stays in the value.
                 found = line_ending_header_pattern.search(line)
-                if found and (found.group(1) in signature.output_fields or found.group(1) == "completed"):
-                    sections[-1][1].append(line[: found.start()])
+                if found and (found.group(1) in outputs or found.group(1) == "completed"):
+                    if current is not None:
+                        current.append(line[: found.start()])
                     line = line[found.start() :]
                     match = field_header_pattern.match(line.strip())
             if match:
-                # If the header pattern is found, split the rest of the line as content
+                # Keep only the first occurrence of each declared output.
                 header = match.group(1)
-                remaining_content = line[match.end() :].strip()
-                sections.append((header, [remaining_content] if remaining_content else []))
-            else:
-                sections[-1][1].append(line)
-
-        sections = [(k, "\n".join(v).strip()) for k, v in sections]
+                current = None
+                if header in outputs and header not in sections:
+                    current = sections[header] = []
+                    if remaining := line[match.end() :].strip():
+                        current.append(remaining)
+            elif current is not None:
+                current.append(line)
 
         fields = {}
-        for k, v in sections:
-            if (k not in fields) and (k in signature.output_fields):
-                try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as e:
-                    raise AdapterParseError(
-                        adapter_name="ChatAdapter",
-                        signature=signature,
-                        lm_response=completion,
-                        message=f"Failed to parse field {k} with value {v} from the LM response. Error message: {e}",
-                    )
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        for k, lines in sections.items():
+            v = "\n".join(lines).strip()
+            try:
+                fields[k] = parse_value(v, outputs[k].annotation)
+            except ValueError as e:
+                raise AdapterParseError(
+                    adapter_name="ChatAdapter",
+                    signature=signature,
+                    lm_response=completion,
+                    message=f"Failed to parse field {k} with value {v} from the LM response. Error message: {e}",
+                )
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="ChatAdapter",
                 signature=signature,
