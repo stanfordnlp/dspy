@@ -316,8 +316,8 @@ class GEPA(Teleprompter):
         num_threads: The total number of threads available for candidate and example evaluation. Multi-proposal
             candidate evaluations share this budget. Optional.
         timeout: Seconds after which a slow example may be started a second time while the first copy is still
-            running, as in `dspy.Evaluate`. Both copies can make LM calls. Set it to `0` to start each example
-            only once, or raise it for slow programs. Default is 120.
+            running. Both copies can make LM calls. Set it to `0` to start each example only once, or raise it
+            for slow programs. Default is 120.
         failure_score: The score to assign to failed examples. Default is 0.0.
         perfect_score: The maximum score achievable by the metric. Default is 1.0. Used by GEPA
             to determine if all examples in a minibatch are perfect.
