@@ -60,7 +60,7 @@ def syncify(program: Module, in_place: bool = True) -> Module:
     """
     if in_place:
 
-        def forward(self: Module, *args: Any, **kwargs: Any) -> Any:
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
             return run_async(self.aforward(*args, **kwargs))
 
         # Create the `forward` method in place; Module does not declare `forward` yet.
