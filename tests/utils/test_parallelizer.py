@@ -243,6 +243,27 @@ def test_sequential_compare_results():
 
 
 @pytest.mark.parametrize("num_threads", [1, 3])
+def test_scored_progress_excludes_none_and_failures(num_threads):
+    def task(i):
+        if i == 7:
+            raise ValueError("failed")
+        return None if i == 11 else (i, i / 4)
+
+    executor = ParallelExecutor(num_threads=num_threads, compare_results=True, disable_progress_bar=True)
+    with mock.patch.object(executor, "_update_progress") as update:
+        results = executor.execute(task, range(40))
+
+    assert executor.failed_indices == [7]
+    assert results == [None if i in (7, 11) else (i, i / 4) for i in range(40)]
+    assert update.call_args == mock.call(mock.ANY, (780 - 7 - 11) / 4, 38)
+
+
+def test_parallel_results_can_be_arbitrary_strings():
+    values = ["ready", "cancelled", "done"] * 20
+    assert ParallelExecutor(num_threads=2, disable_progress_bar=True).execute(str, values) == values
+
+
+@pytest.mark.parametrize("num_threads", [1, 3])
 def test_none_returning_tasks_are_counted_as_complete(num_threads):
     data = [1, 2, 3, 4, 5]
     executor = ParallelExecutor(num_threads=num_threads, disable_progress_bar=True)
