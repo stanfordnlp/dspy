@@ -33,3 +33,15 @@ def test_answer_exact_match_no_match():
     pred = Predict("question -> answer")
     pred.answer = "3"
     assert not answer_exact_match(example, pred)
+
+
+def test_metrics_handle_empty_answers_list():
+    from dspy.evaluate.metrics import EM, F1, HotPotF1
+
+    assert EM("answer", []) is False
+    assert F1("answer", []) == 0.0
+    assert HotPotF1("answer", []) == 0.0
+    example = dspy.Example(question="q", answer=[]).with_inputs("question")
+    pred = Predict("question -> answer")
+    pred.answer = "answer"
+    assert answer_exact_match(example, pred) is False
