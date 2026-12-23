@@ -59,7 +59,7 @@ class JSONAdapter(ChatAdapter):
         if "response_format" not in lm.supported_params:
             return
         has_tool_calls = any(field.annotation == ToolCalls for field in signature.output_fields.values())
-        if _has_open_ended_mapping(signature) or (not self.use_native_function_calling and has_tool_calls) or not lm.supports_response_schema:
+        if _has_open_ended_mapping(signature) or has_tool_calls or not lm.supports_response_schema:
             lm_kwargs["response_format"] = {"type": "json_object"}
             return
         try:
@@ -76,8 +76,12 @@ class JSONAdapter(ChatAdapter):
         signature: type[Signature],
         inputs: dict[str, Any],
     ) -> type[Signature]:
+        tool_call_field = self._get_tool_call_output_field_name(signature)
         signature = super()._call_preprocess(lm, lm_kwargs, signature, inputs)
-        self._prepare_response_format(lm, lm_kwargs, signature)
+        if tool_call_field and tool_call_field not in signature.output_fields:
+            lm_kwargs["response_format"] = None
+        else:
+            self._prepare_response_format(lm, lm_kwargs, signature)
         return signature
 
     def format_field_structure(self, signature: type[Signature]) -> str:
