@@ -147,7 +147,7 @@ def zipstar(data_list, lazy=False):
     if len(data_list) == 0:
         return data_list
 
-    width = len(data_list[0])
+    width = min(len(elem) for elem in data_list)
 
     if width < 100:
         return [[elem[idx] for elem in data_list] for idx in range(width)]
