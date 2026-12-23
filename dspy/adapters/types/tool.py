@@ -58,10 +58,9 @@ def _json_schema_instance(value: Any, bytes_mode: Literal["utf8", "base64", "hex
         return {k: _json_schema_instance(v, bytes_mode) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_json_schema_instance(v, bytes_mode) for v in value]
-    # Root values need JSON conversion too, but numbers already support numeric schema constraints.
-    if bytes_mode is not None and not isinstance(value, Number):
-        return _json_field_value(value, bytes_mode)
-    return value
+    # Scalar native values (dates, UUIDs, paths, enums) must match their JSON schema even at the root of an anyOf.
+    # Keep numbers numeric so explicitly numeric schemas continue to accept Decimal values.
+    return value if isinstance(value, Number) else _json_field_value(value, bytes_mode or "utf8")
 
 
 def _is_json(value: Any) -> bool:
@@ -201,7 +200,7 @@ class Tool(Type):
             try:
                 instance = _json_schema_instance(v)
                 type_str = self.args[k].get("type")
-                if type_str is not None and type_str != "Any":
+                if type_str != "Any":
                     validate(instance=instance, schema=self.args[k])
             except ValidationError as e:
                 raise ValueError(f"Arg {k} is invalid: {e.message}")
@@ -416,6 +415,7 @@ class ToolCalls(Type):
                 Exception: Any exception raised by the tool function.
             """
             func = None
+            selected_tool = None
 
             if functions is None:
                 # Automatic lookup in caller's globals and locals
@@ -433,6 +433,7 @@ class ToolCalls(Type):
                 for tool in functions:
                     if tool.name == self.name:
                         func = tool.func
+                        selected_tool = tool
                         break
 
             if func is None:
@@ -440,6 +441,8 @@ class ToolCalls(Type):
 
             try:
                 args = self.args or {}
+                if selected_tool is not None:
+                    args = selected_tool._validate_and_parse_args(**args)
                 return func(**args)
             except Exception as e:
                 raise RuntimeError(f"Error executing tool '{self.name}': {e}") from e

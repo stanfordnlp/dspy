@@ -163,6 +163,58 @@ def test_tool_from_function():
     assert tool.args["y"]["default"] == "hello"
 
 
+def test_tool_validates_schema_without_top_level_type():
+    def choose(value):
+        return value
+
+    tool = Tool(choose, args={"value": {"enum": ["ok"]}})
+    assert tool(value="ok") == "ok"
+    with pytest.raises(ValueError, match="Arg value is invalid"):
+        tool(value="bad")
+
+
+def test_tool_nullable_native_date_sync_and_async():
+    from datetime import date
+
+    def read_day(value: date | None):
+        return value
+
+    tool = Tool(read_day)
+    day = date(2026, 1, 1)
+    assert tool(value=day) is day
+    assert asyncio.run(tool.acall(value=day)) is day
+    with pytest.raises(ValueError):
+        tool(value="not a date")
+
+
+def test_tool_nullable_native_scalar_and_model_values():
+    from datetime import datetime
+    from enum import Enum
+    from pathlib import Path
+    from uuid import UUID
+
+    class Choice(Enum):
+        FIRST = "first"
+
+    class Item(BaseModel):
+        day: datetime
+
+    values = [
+        (datetime, datetime(2026, 1, 1)),
+        (UUID, UUID("12345678-1234-5678-1234-567812345678")),
+        (Decimal, Decimal("1.5")),
+        (Path, Path("/tmp/example")),
+        (Choice, Choice.FIRST),
+        (Item, Item(day=datetime(2026, 1, 1))),
+    ]
+    for annotation, value in values:
+        def read(value):
+            return value
+
+        read.__annotations__ = {"value": annotation | None}
+        assert Tool(read)(value=value) is value
+
+
 def test_tool_accepts_custom_type_instances_for_custom_type_args():
     def caption(image: dspy.Image, prefix: str) -> str:
         return f"{prefix}: {image.url}"
@@ -1074,6 +1126,29 @@ def test_tool_call_execute():
     with pytest.raises(ValueError) as exc_info:
         tool_call4.execute(functions=tools)
     assert "not found" in str(exc_info.value)
+
+
+def test_tool_call_execute_with_tool_list_validates_arguments():
+    def choose(value):
+        return value
+
+    tool = Tool(choose, args={"value": {"enum": ["ok"]}})
+    assert ToolCalls.ToolCall(name="choose", args={"value": "ok"}).execute(functions=[tool]) == "ok"
+    with pytest.raises(RuntimeError, match="Arg value is invalid"):
+        ToolCalls.ToolCall(name="choose", args={"value": "bad"}).execute(functions=[tool])
+
+
+def test_tool_call_execute_with_async_tool_list():
+    async def add_one(value: int) -> int:
+        return value + 1
+
+    call = ToolCalls.ToolCall(name="add_one", args={"value": 2})
+    tool = Tool(add_one)
+    async def run():
+        assert await call.execute(functions=[tool]) == 3
+        assert await call.execute(functions={"add_one": add_one}) == 3
+
+    asyncio.run(run())
 
 
 def test_tool_call_execute_with_local_functions():
