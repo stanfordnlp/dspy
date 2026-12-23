@@ -144,7 +144,7 @@ class ParallelExecutor:
                 return index, job_cancelled
             # Record actual start time
             with start_time_lock:
-                start_time_map[submission_id] = time.time()
+                start_time_map[submission_id] = time.monotonic()
 
             # Apply parent's thread-local overrides
             original = thread_local_overrides.get()
@@ -232,7 +232,7 @@ class ParallelExecutor:
 
                     # Check stragglers if few remain
                     if 0 < self.timeout and len(not_done) <= self.straggler_limit:
-                        now = time.time()
+                        now = time.monotonic()
                         for f in list(not_done):
                             if f not in resubmitted:
                                 sid, idx, item = futures_map[f]
