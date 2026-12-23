@@ -480,6 +480,16 @@ def test_invalid_function_call():
         tool(x="not an integer", y="hello")
 
 
+def test_tool_honors_updated_scalar_constraints():
+    tool = Tool(dummy_function)
+    tool(x=2)
+    with pytest.raises(ValueError, match="Arg x is invalid"):
+        tool(x=True)
+    tool.args["x"]["minimum"] = 3
+    with pytest.raises(ValueError, match="Arg x is invalid"):
+        tool(x=2)
+
+
 def test_parameter_desc():
     tool = Tool(dummy_function, arg_desc={"x": "The x parameter"})
     assert tool.args["x"]["description"] == "The x parameter"

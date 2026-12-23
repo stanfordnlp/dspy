@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import pydantic
@@ -10,6 +11,17 @@ if TYPE_CHECKING:
     from dspy.adapters.types.tool import ToolCalls
     from dspy.lm15 import Message
     from dspy.signatures.signature import Signature
+
+
+def _results_signature():
+    from dspy.adapters.types.tool import ToolCallResults
+    from dspy.signatures.field import InputField
+    from dspy.signatures.signature import Signature
+
+    return Signature({"tool_call_results": (ToolCallResults, InputField())})
+
+
+_cached_results_signature = lru_cache(maxsize=1)(_results_signature)
 
 
 class History(pydantic.BaseModel):
@@ -100,15 +112,13 @@ class History(pydantic.BaseModel):
         """
         from dspy._vendor.lm15.serde import continuation_from_dict
         from dspy._vendor.lm15.types import tool_result
-        from dspy.adapters.base import _tool_result_content, user_message
+        from dspy.adapters.base import _template_key, _tool_result_content, user_message
         from dspy.adapters.types.tool import ToolCallResults, ToolCalls
         from dspy.adapters.utils import serialize_for_json
         from dspy.lm15 import Message, TextPart, ToolCallPart
         from dspy.primitives.repl_types import format_repl_event, is_repl_event
-        from dspy.signatures.field import InputField
-        from dspy.signatures.signature import Signature
 
-        results_signature = Signature({"tool_call_results": (ToolCallResults, InputField())})
+        results_signature = None
         messages = []
         for message in self.messages:
             # Recognize structured REPL events before tool-shaped application data inside their inputs.
@@ -178,6 +188,11 @@ class History(pydantic.BaseModel):
             if assistant_content:
                 messages.append(Message.assistant(assistant_content))
             if tool_call_results is not None:
+                if results_signature is None:
+                    # Only built-in renderers can share a private signature across histories.
+                    results_signature = (
+                        _cached_results_signature() if _template_key(adapter, signature) is not None else _results_signature()
+                    )
                 content = adapter.format_user_message_content(
                     results_signature, {"tool_call_results": tool_call_results}
                 )

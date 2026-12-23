@@ -14,7 +14,7 @@ from typing_extensions import is_typeddict
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
     format_tool_calls,
     parse_value,
@@ -129,6 +129,8 @@ class XMLAdapter(ChatAdapter):
         )
         nodes = []
         for field in signature.output_fields.values():
+            if field.annotation in (str, int, float, bool):
+                continue  # Scalar leaves cannot introduce nulls or dictionary keys.
             schema = TypeAdapter(field.annotation).json_schema()
             if self._uses_nested_xml(field.annotation):
                 nodes.append(schema)
@@ -209,7 +211,7 @@ class XMLAdapter(ChatAdapter):
                 lm_response=completion,
                 message=f"{context}: {e}",
             ) from e
-        fields = apply_output_field_defaults(signature, fields)
+        fields = _complete_fields(outputs, fields)
         if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="XMLAdapter", signature=signature, lm_response=completion, parsed_result=fields
