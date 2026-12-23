@@ -130,3 +130,25 @@ def test_parse_value_json_repair():
 def test_get_annotation_name_pep604_union_matches_typing_union(pep604_annotation, typing_annotation, expected):
     assert get_annotation_name(typing_annotation) == expected
     assert get_annotation_name(pep604_annotation) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "plain",
+        "it's",
+        'say "hi"',
+        "it's \"ok\"",
+        "a\\",
+        "line1\nline2",
+        "a\\'b\"c",
+    ],
+)
+def test_get_annotation_name_literal_round_trips_special_characters(value):
+    import ast
+    from typing import Literal
+
+    annotation_name = get_annotation_name(Literal[value])
+    assert annotation_name.startswith("Literal[") and annotation_name.endswith("]")
+    quoted = annotation_name[len("Literal[") : -1]
+    assert ast.literal_eval(quoted) == value

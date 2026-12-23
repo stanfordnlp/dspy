@@ -355,19 +355,4 @@ def _quoted_string_for_literal_type_annotation(s: str) -> str:
     """
     Return the specified string quoted for inclusion in a literal type annotation.
     """
-    has_single = "'" in s
-    has_double = '"' in s
-
-    if has_single and not has_double:
-        # Only single quotes => enclose in double quotes
-        return f'"{s}"'
-    elif has_double and not has_single:
-        # Only double quotes => enclose in single quotes
-        return f"'{s}'"
-    elif has_single and has_double:
-        # Both => enclose in single quotes; escape each single quote with \'
-        escaped = s.replace("'", "\\'")
-        return f"'{escaped}'"
-    else:
-        # Neither => enclose in single quotes
-        return f"'{s}'"
+    return repr(s)
