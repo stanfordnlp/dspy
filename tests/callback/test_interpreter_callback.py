@@ -124,7 +124,7 @@ def test_invoke_tool_reports_raw_result_and_propagates_exception():
 
     starts = events_for(callback, "tool_start")
     ends = events_for(callback, "tool_end")
-    assert starts[0]["inputs"] == {"tool_name": "succeed", "kwargs": {}}
+    assert starts[0]["inputs"] == {"tool_name": "succeed", "kwargs": {}, "args": None}
     assert ends[0]["call_id"] == starts[0]["call_id"]
     assert ends[0]["outputs"] is raw_result
     assert ends[0]["exception"] is None
@@ -179,6 +179,30 @@ def test_shutdown_callbacks_fire_for_each_idempotent_call():
     assert len(starts) == len(ends) == 2
     assert [event["call_id"] for event in starts] == [event["call_id"] for event in ends]
     assert all(event["outputs"] is None and event["exception"] is None for event in ends)
+
+
+@pytest.mark.deno
+def test_sandbox_tool_call_callbacks_receive_kwargs_for_positional_or_keyword_tools():
+    callback = RecordingCallback()
+
+    def search(query: str, limit: int = 10) -> str:
+        return f"{query}:{limit}"
+
+    with dspy.PythonInterpreter(tools={"search": search}, callbacks=[callback]) as interpreter:
+        assert interpreter.execute('search("hi")') == "hi:10"
+        assert interpreter.execute('search(query="hi", limit=3)') == "hi:3"
+
+    starts = events_for(callback, "tool_start")
+    assert starts[0]["inputs"] == {
+        "tool_name": "search",
+        "kwargs": {"query": "hi", "limit": 10},
+        "args": [],
+    }
+    assert starts[1]["inputs"] == {
+        "tool_name": "search",
+        "kwargs": {"query": "hi", "limit": 3},
+        "args": [],
+    }
 
 
 @pytest.mark.deno

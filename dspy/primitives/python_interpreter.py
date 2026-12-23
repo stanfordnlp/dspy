@@ -538,10 +538,21 @@ class PythonInterpreter:
 
     def _extract_parameters(self, fn: Callable) -> list[dict]:
         """Extract parameter info from a callable for sandbox registration."""
+        # POSITIONAL_OR_KEYWORD is the default and is omitted so existing callers
+        # keep the same parameter dicts. The other kinds must be recorded so the
+        # sandbox can emit `/`, `*args`, `*`, and `**kwargs`.
+        kind_names = {
+            inspect.Parameter.POSITIONAL_ONLY: "positional_only",
+            inspect.Parameter.VAR_POSITIONAL: "var_positional",
+            inspect.Parameter.KEYWORD_ONLY: "keyword_only",
+            inspect.Parameter.VAR_KEYWORD: "var_keyword",
+        }
         sig = inspect.signature(fn)
         params = []
         for name, param in sig.parameters.items():
             p = {"name": name}
+            if param.kind in kind_names:
+                p["kind"] = kind_names[param.kind]
             # Only include type for simple types that work in function signatures
             # Complex types like Union, Optional, etc. are not included
             if param.annotation != inspect.Parameter.empty:
@@ -586,11 +597,12 @@ class PythonInterpreter:
         params = request.get("params", {})
         tool_name = params.get("name")
         kwargs = params.get("kwargs", {})
+        args = params.get("args") or []
 
         try:
             self._handling_tool_call = True
             try:
-                result = self.invoke_tool(tool_name, kwargs)
+                result = self.invoke_tool(tool_name, kwargs, args)
             finally:
                 self._handling_tool_call = False
             result = _make_jsonable(result)
@@ -609,10 +621,10 @@ class PythonInterpreter:
         self._write_message(response, "while returning a tool result")
 
     @with_callbacks
-    def invoke_tool(self, tool_name: str, kwargs: dict[str, Any]) -> Any:
+    def invoke_tool(self, tool_name: str, kwargs: dict[str, Any], args: list[Any] | None = None) -> Any:
         if tool_name not in self.tools:
             raise CodeInterpreterError(f"Unknown tool: {tool_name}")
-        result = self.tools[tool_name](**kwargs)
+        result = self.tools[tool_name](*(args or []), **kwargs)
         return _await_in_sync(result) if asyncio.iscoroutine(result) else result
 
     def _ensure_deno_process(self) -> None:
