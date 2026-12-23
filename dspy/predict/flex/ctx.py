@@ -10,12 +10,13 @@ from typing import Any, get_args, get_origin
 
 from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.clients.base_lm import BaseLM
+from dspy.primitives.libraries import module_of
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
 
 
 @dataclass
 class FlexContext:
-    """Signature + tools that the baseline and code-optimization prompts render from."""
+    """Signature and tools that the baseline and code-optimization prompts render from."""
 
     signature_cls: type
     tools: list[Any] = field(default_factory=list)
@@ -115,7 +116,12 @@ class FlexContext:
             _collect_custom_types(finfo.annotation, out)
         return out
 
-    def render_context_blurb(self, sandboxed: bool = False) -> str:
+    def render_context_blurb(
+        self, sandboxed: bool = False, libraries: list[str] | tuple[str, ...] = (), library_reference: str | None = None
+    ) -> str:
+        """The tools, libraries and execution notes the code optimizer is told about. ``libraries`` are the specs of the
+        module's libraries, and ``library_reference`` their API as its interpreter has them (``Flex`` reads it there);
+        without it they are listed by how they are imported."""
         parts: list[str] = []
         if self.tools:
             tool_lines: list[str] = []
@@ -134,13 +140,25 @@ class FlexContext:
                 "the text it returns. To let a `dspy.RLM` or `dspy.ReAct` decide when to call it, pass it in `tools=[...]`; "
                 "it can't be an RLM's `sub_lm`."
             )
+        if libraries:
+            listed = "\n".join(
+                f"  - from {module_of(spec)} import {spec.partition(':')[2].split('.')[0]}" if ":" in spec
+                else f"  - import {spec}"
+                for spec in libraries
+            )
+            parts.append(
+                "Libraries the module may import, with an import at the top of the module. Use them for what they "
+                "do, and DSPy's modules for what needs a language model. Use only what each reference documents. "
+                "Import nothing besides these and the standard library:\n\n" + (library_reference or listed)
+            )
         if sandboxed:
             parts.append(
                 "This module runs in a sandbox: the tools listed above run on the host, and functions you "
                 "define inside the module run in the sandbox. Either kind can be called directly in forward "
                 "or passed to dspy.ReAct/dspy.RLM."
             )
-            if custom := [name for name, t in self.custom_types().items() if _is_user_type(t)]:
+            modules = [module_of(spec) for spec in libraries]
+            if custom := [name for name, t in self.custom_types().items() if _is_user_type(t, modules)]:
                 parts.append(
                     f"In the sandbox, values of {', '.join(sorted(custom))} are plain data, the JSON the type writes, "
                     "like a dict of a model's fields: read them that way, and where the signature names the type, return "
@@ -158,11 +176,12 @@ def _type_name(t: Any) -> str:
     return str(t).replace("typing.", "")
 
 
-def _is_user_type(t: type) -> bool:
-    """A type of the user's, whose values are plain data in the sandbox (see ``facade.HostValues``)."""
+def _is_user_type(t: type, libraries: list[str] | tuple[str, ...] = ()) -> bool:
+    """A type of the user's, whose values are plain data in the sandbox (see ``facade.HostValues``). One of the
+    ``libraries`` the sandbox imports is not: its values are objects of it there."""
     from dspy.primitives.facade import _import_path
 
-    return _import_path(t) is None
+    return _import_path(t, libraries) is None
 
 
 def _decision_base(annotation: Any) -> type | None:

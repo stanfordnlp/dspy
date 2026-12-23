@@ -457,6 +457,17 @@ def _leads_to(modules: tuple[str, ...], module: str) -> bool:
     return bool(more_files or more_packages) and more_files.keys() <= files.keys() and more_packages <= packages
 
 
+def with_types(libraries: Libraries, types: Iterable[type]) -> Libraries:
+    """``libraries`` with the module of each of ``types`` that is from one of their packages, where they do not lead to
+    it themselves: importing a package does not import every module in it."""
+    tops = {module.split(".")[0] for module in libraries.modules}
+    modules = [t.__module__ for t in types if t.__module__.split(".")[0] in tops]
+    if not modules:
+        return libraries
+    reached = reach(libraries.modules)[0].keys()
+    return libraries | Libraries([module for module in modules if reach([module])[0].keys() - reached])
+
+
 def requirements(tops: Iterable[str]) -> dict[str, str]:
     """The installed distributions that provide the top-level modules ``tops`` and those their metadata requires, at
     any depth, by normalized name, with the version each has here. dspy's own are left out: an interpreter has the

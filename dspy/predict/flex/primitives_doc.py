@@ -33,9 +33,10 @@ class SolveModule(dspy.Module):
         return dspy.Prediction(total_cents=int(e.qty) * int(e.unit_price_cents))
 ```
 
-`dspy` is already in scope — do NOT add `import` statements at module scope (import
-stdlib modules like `re` *inside* `forward` if you need them). Python and standard-library
-availability is defined by this Flex's configured interpreter; candidates are evaluated in that
+`dspy` is already in scope — do NOT add `import` statements at module scope,
+except for the libraries the available context lists (import stdlib modules like `re` *inside*
+`forward` if you need them). Python and standard-library availability is defined by this
+Flex's configured interpreter; candidates are evaluated in that
 interpreter and should not assume host-Python access.
 
 Available DSPy primitives:
