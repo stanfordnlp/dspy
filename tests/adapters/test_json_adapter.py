@@ -1671,6 +1671,42 @@ def test_json_adapter_toolcalls_no_native_function_calling():
         assert call_kwargs["response_format"] == {"type": "json_object"}
 
 
+def test_json_adapter_toolcalls_uses_json_mode_when_lm_lacks_function_calling():
+    class ToolSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        tools: list[dspy.Tool] = dspy.InputField()
+        answer: str = dspy.OutputField()
+        calls: dspy.ToolCalls = dspy.OutputField()
+
+    def search(query: str) -> str:
+        return query
+
+    lm = recording_lm()
+    lm.engine.supports_function_calling = False
+    _, lm_kwargs = format_messages_and_lm_kwargs(
+        dspy.JSONAdapter(use_native_function_calling=True),
+        ToolSignature,
+        [],
+        {"question": "Find cats.", "tools": [dspy.Tool(search)]},
+        lm=lm,
+    )
+    assert "tools" not in lm_kwargs
+    assert lm_kwargs["response_format"] == {"type": "json_object"}
+
+    native_lm = recording_lm()
+    native_lm.engine.supports_function_calling = True
+    _, native_lm_kwargs = format_messages_and_lm_kwargs(
+        dspy.JSONAdapter(use_native_function_calling=True),
+        ToolSignature,
+        [],
+        {"question": "Find cats.", "tools": [dspy.Tool(search)]},
+        lm=native_lm,
+    )
+    assert "tools" in native_lm_kwargs
+    assert native_lm_kwargs["response_format"]["type"] == "json_schema"
+    assert set(native_lm_kwargs["response_format"]["json_schema"]["schema"]["properties"]) == {"answer"}
+
+
 @mock.patch.object(dspy.LM, "supports_reasoning", new_callable=mock.PropertyMock, return_value=True)
 def test_json_adapter_native_reasoning(_supports_reasoning):
     class MySignature(dspy.Signature):
