@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import copy
 import logging
 import signal
@@ -136,10 +137,18 @@ class ParallelExecutor:
         start_time_lock = threading.Lock()
         resubmitted: set[Future[_WorkerResult[R]]] = set()
 
-        # This is the worker function each thread will run.
+        # This is the worker function each thread will run: in a copy of the caller's context, so that context
+        # variables set there (such as a tracing span) reach the job too.
         def worker(
-            parent_overrides: dict[str, Any], submission_id: int, index: int, item: T
+            parent_context: contextvars.Context,
+            parent_overrides: dict[str, Any],
+            submission_id: int,
+            index: int,
+            item: T,
         ) -> _WorkerResult[R]:
+            return parent_context.copy().run(job, parent_overrides, submission_id, index, item)
+
+        def job(parent_overrides: dict[str, Any], submission_id: int, index: int, item: T) -> _WorkerResult[R]:
             if self.cancel_jobs.is_set():
                 return index, job_cancelled
             # Record actual start time
@@ -188,13 +197,14 @@ class ParallelExecutor:
         try:
             with interrupt_manager():
                 parent_overrides = thread_local_overrides.get().copy()
+                parent_context = contextvars.copy_context()
 
                 futures_map: dict[Future[_WorkerResult[R]], tuple[int, int, T]] = {}
                 futures_set: set[Future[_WorkerResult[R]]] = set()
                 submission_counter = 0
 
                 for idx, item in enumerate(data):
-                    f = executor.submit(worker, parent_overrides, submission_counter, idx, item)
+                    f = executor.submit(worker, parent_context, parent_overrides, submission_counter, idx, item)
                     futures_map[f] = (submission_counter, idx, item)
                     futures_set.add(f)
                     submission_counter += 1
@@ -243,6 +253,7 @@ class ParallelExecutor:
                                     try:
                                         nf = executor.submit(
                                             worker,
+                                            parent_context,
                                             parent_overrides,
                                             submission_counter,
                                             idx,

@@ -252,3 +252,15 @@ def test_none_returning_tasks_are_counted_as_complete(num_threads):
 
     assert results == [None] * len(data)
     assert update_progress.call_args == mock.call(mock.ANY, len(data), len(data))
+
+
+def test_jobs_see_the_context_variables_set_by_the_caller():
+    import contextvars
+
+    marker = contextvars.ContextVar("marker", default=None)
+    token = marker.set("set by the caller")
+    try:
+        seen = ParallelExecutor(num_threads=3).execute(lambda _: marker.get(), range(6))
+    finally:
+        marker.reset(token)
+    assert seen == ["set by the caller"] * 6
