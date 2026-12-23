@@ -152,6 +152,13 @@ def module_of(spec: str) -> str:
     return spec.partition(":")[0]
 
 
+def import_line(spec: str) -> str:
+    """How code imports the library ``spec`` names, as one line: ``import shopkit``, or ``from shopkit.cart import
+    Cart`` for a class or function of a module."""
+    module, _, attribute = spec.partition(":")
+    return f"from {module} import {attribute.split('.')[0]}" if attribute else f"import {module}"
+
+
 def _wheel_file(path: str | os.PathLike) -> Path:
     found = Path(path).expanduser().resolve()
     parts = found.name.removesuffix(".whl").split("-")

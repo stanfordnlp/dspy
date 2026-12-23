@@ -47,6 +47,7 @@ from dspy.primitives.code_interpreter import (
     resolve_interpreter_factory,
 )
 from dspy.primitives.facade import SandboxLM, SandboxSession, _refuse_host_files, is_reserved_sandbox_name
+from dspy.primitives.libraries import Libraries, import_line
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
 from dspy.primitives.python_interpreter import PythonInterpreter
@@ -336,6 +337,8 @@ class RLM(Module):
         ```
     """
 
+    libraries = Libraries()  # for an RLM pickled before it had any
+
     def __init__(
         self,
         signature: type[Signature] | str,
@@ -348,6 +351,7 @@ class RLM(Module):
         interpreter_factory: Callable[[], CodeInterpreter] = PythonInterpreter,
         *,
         history_processor: Callable[[dspy.History], dspy.History | None] | None = None,
+        libraries: Libraries | list[Any] = (),
     ):
         """
         Args:
@@ -374,6 +378,9 @@ class RLM(Module):
                 active factory's instructions to each action call, so ``dspy.context`` can switch runtimes
                 without changing the shared predictor signature. Defaults to ``dspy.PythonInterpreter``;
                 ``dspy.configure(interpreter_factory=...)`` replaces the default.
+            libraries: What REPL code may import besides dspy and the standard library: a list of modules,
+                classes, functions, their names, or ``.whl`` files (see ``dspy.Libraries``). If the
+                interpreter can't provide one, the call raises an error.
         """
         super().__init__()
         _validate_interpreter_factory(interpreter_factory)
@@ -399,6 +406,12 @@ class RLM(Module):
         self._interpreter_factory = interpreter_factory
         self._user_tools = self._normalize_tools(tools)
         self._validate_namespace(self._user_tools)
+        self.libraries = Libraries(libraries)
+        imported = {import_line(spec).split()[-1].split(".")[0] for spec in self.libraries.specs}
+        if clash := sorted(imported & {*self.signature.input_fields, *self._user_tools}):
+            raise ValueError(
+                f"{', '.join(clash)}: an input field or tool has the name of a library, whose import replaces it."
+            )
 
         # Build the action and extract signatures
         action_sig, extract_sig = self._build_signatures()
@@ -654,9 +667,11 @@ class RLM(Module):
 
         return action_sig, extract_sig
 
-    @staticmethod
-    def _format_interpreter_rules(execution_instructions: str, sub_agent_rules: str) -> str:
+    def _format_interpreter_rules(self, execution_instructions: str, sub_agent_rules: str) -> str:
         rules = f"\nExecution environment:\n{execution_instructions}\n" if execution_instructions else ""
+        if self.libraries.specs:
+            imports = "\n".join(import_line(spec) for spec in self.libraries.specs)
+            rules += f"\nLibraries the code may import:\n{imports}\n"
         return rules + sub_agent_rules
 
     @staticmethod
@@ -795,11 +810,17 @@ class RLM(Module):
         dspy is imported right away, so values the interpreter's JSON can't carry cross in the session's wire form.
         """
         session = SandboxSession(
-            self._user_tools, lm=self.sub_lm, reserve=budget.reserve, interpreter_factory=interpreter_factory
+            self._user_tools,
+            lm=self.sub_lm,
+            reserve=budget.reserve,
+            interpreter_factory=interpreter_factory,
+            libraries=self.libraries,
         )
         try:
             session.install(repl, import_dspy=typed)
         except (CodeExecutionError, SyntaxError, SandboxBundleError) as e:
+            if self.libraries and isinstance(e, SandboxBundleError):
+                raise  # the sandbox cannot have the libraries the task needs
             # The runtime cannot host dspy (e.g. a restricted compiler, or no bundle offline): no sub-agents this call.
             repl.tools.pop(LM_TOOL, None)
             repl.tools.pop(INTERPRETER_TOOL, None)
