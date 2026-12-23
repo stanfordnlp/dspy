@@ -6,10 +6,10 @@ that executes no sandboxed code byte-compiles each archive once, so sandboxes st
 - ``stdlib.zip``: Pyodide's standard library, which every ``PythonInterpreter`` starts from. It depends only on the
   Pyodide release.
 - ``dspy-<digest>.zip``, for sandboxes whose code imports dspy (``PythonInterpreter.provide_dspy``), which have no
-  network to install packages with. It holds dspy and every package its installed metadata says it needs: those
-  Pyodide ships as Pyodide builds them (checked against Pyodide's lock file), the others from this environment if
-  they are pure Python, and the packages of Pyodide's ``PythonInterpreter(sandbox_packages=...)`` asks for, by
-  default Pillow, for ``dspy.Image.to_pil``. There is one per set of sources and packages.
+  network to install packages with. It holds dspy and every package its installed metadata says it needs, each as
+  this environment has it where it can (``_origin``), otherwise as Pyodide builds it (checked against Pyodide's lock
+  file), and the packages of Pyodide's ``PythonInterpreter(sandbox_packages=...)`` asks for, by default Pillow, for
+  ``dspy.Image.to_pil``. There is one per set of sources and packages.
 - ``dspy-<digest>-<stamp>.snap``: the memory of a sandbox that has installed that bundle and imported dspy, which a
   new one restores instead of doing both. There is one per bundle and standard library archive.
 
@@ -255,7 +255,13 @@ def _contents(root: Path, deno_dir: str | None, packages: tuple[str, ...]) -> tu
         _plan.cache_clear()
         lock, needed, files = _plan(deno_dir, packages)
         _planned_at[deno_dir] = _folder_times(files)
-    return [_fetch_wheel(root, lock[name], deno_dir) for name in needed], files
+    # A package the bundle has from this environment, with its metadata, is installed: not from a wheel as well.
+    copied = {
+        _normalize(name.split("/")[0].removesuffix(".dist-info").rpartition("-")[0])
+        for _, name in files
+        if ".dist-info/" in name
+    }
+    return [_fetch_wheel(root, lock[name], deno_dir) for name in needed if name not in copied], files
 
 
 # The modification times of the folders each plan's files are in, when it was made.
@@ -280,30 +286,95 @@ def _plan(deno_dir: str | None, packages: tuple[str, ...] = ()) -> tuple[dict, l
     files' folders change (see ``_contents``). The files' sizes and times are read on every call, so an edited file
     still makes a new bundle."""
     lock = _pyodide_lock(deno_dir)
-    shipped, files = [], []
+    origins: dict[str, tuple[str | None, bool]] = {}
+    shipped, files = list(packages), []
     for dist in _distributions():
-        name = _normalize(dist.metadata["Name"])
-        if name in lock:
-            shipped.append(name)
-        else:
-            files += _files(dist)
-    shipped += packages
+        origin, _ = _origin(dist.metadata["Name"], lock, origins)
+        if origin == "pyodide":
+            shipped.append(dist.metadata["Name"])
+        elif origin == "env":
+            files += _files(dist) + _metadata_files(dist)
+            shipped += _stdlib_parts(lock, dist.metadata["Name"])
+    return lock, _with_depends(lock, shipped), files
+
+
+def _stdlib_parts(lock: dict, name: str) -> list[str]:
+    """The parts of the standard library Pyodide ships apart, like sqlite3 and ssl, that its build of ``name``
+    depends on, which a copy of this environment's needs as well."""
+    depends = lock.get(_normalize(name), {}).get("depends", [])
+    return [part for part in depends if lock.get(_normalize(part), {}).get("package_type") == "cpython_module"]
+
+
+def _origin(name: str, lock: dict, origins: dict[str, tuple[str | None, bool]]) -> tuple[str | None, bool]:
+    """Where a sandbox gets this environment's distribution ``name`` from, and whether it has this environment's
+    version there. It is a copy of this environment's files (``"env"``) if it is pure Python, has the metadata that
+    tells the sandbox it is installed, is not too old for the packages of Pyodide that need it (``_outdated``), and
+    everything it requires, at any depth, has the same version in the sandbox, so that it runs as it does here.
+    Otherwise it is Pyodide's build (``"pyodide"``) if Pyodide ships one,
+    else the copy anyway, or nothing (``None``) for compiled code Pyodide does not ship. ``origins`` keeps what is
+    decided, by normalized name."""
+    name = _normalize(name)
+    if name not in origins:
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:  # not installed here: nothing to differ from
+            return None, True
+        origins[name] = ("env", True)  # while what it requires is decided, for a cycle back to it
+        pure = bool(_files(dist))
+        listed = bool(_metadata_files(dist))
+        current = pure and listed and not _outdated(lock, dist)
+        if not (current and all(_origin(required, lock, origins)[1] for required in _requires(dist))):
+            if name in lock:
+                origins[name] = ("pyodide", lock[name].get("version") == dist.version)
+            else:
+                origins[name] = ("env", True) if pure else (None, False)
+    return origins[name]
+
+
+def _outdated(lock: dict, dist: metadata.Distribution) -> bool:
+    """Whether Pyodide has a newer version of ``dist`` that other packages of it depend on, and so may need."""
+    def release(version: str) -> list[int]:
+        return [int(number) for number in re.findall(r"\d+", version)[:4]]
+
+    name = _normalize(dist.metadata["Name"])
+    needed = any(name in map(_normalize, info.get("depends", ())) for info in lock.values())
+    return needed and release(dist.version) < release(lock.get(name, {}).get("version") or "0")
+
+
+def _with_depends(lock: dict, names: list[str]) -> list[str]:
+    """Pyodide's packages ``names`` and what they depend on by Pyodide's lock file."""
     needed: list[str] = []
-    while shipped:  # with what they need, by Pyodide's lock file
-        name = _normalize(shipped.pop())
+    names = list(names)
+    while names:
+        name = _normalize(names.pop())
         if name not in needed:
             needed.append(name)
-            shipped += lock[name]["depends"]
-    return lock, sorted(needed), files
+            names += lock[name]["depends"]
+    return sorted(needed)
+
+
+def _metadata_files(dist: metadata.Distribution) -> list[tuple[Path, str]]:
+    """What ``importlib.metadata`` reads a distribution's name, version, modules and entry points from."""
+    return [
+        (Path(dist.locate_file(file)), file.as_posix())
+        for file in dist.files or ()
+        if len(file.parts) == 2 and file.parts[0].endswith(".dist-info")
+        and file.name in ("METADATA", "RECORD", "entry_points.txt", "top_level.txt")
+        and Path(dist.locate_file(file)).is_file()
+    ]
 
 
 def _distributions() -> list[metadata.Distribution]:
     """dspy's distribution and every one it requires, at any depth, from this environment's metadata."""
     from dspy.utils.lazy_import import _detect_dspy_dist
 
-    found: dict[str, metadata.Distribution] = {}
     # The distribution that installed the dspy package, whatever its name (a fork, or a renamed release build).
-    todo = list(metadata.packages_distributions().get("dspy") or [_detect_dspy_dist()])
+    return list(_closure(list(metadata.packages_distributions().get("dspy") or [_detect_dspy_dist()])).values())
+
+
+def _closure(todo: list[str]) -> dict[str, metadata.Distribution]:
+    """The distributions named and every one they require, at any depth, by normalized name."""
+    found: dict[str, metadata.Distribution] = {}
     while todo:
         name = _normalize(todo.pop())
         if name in found:
@@ -313,9 +384,14 @@ def _distributions() -> list[metadata.Distribution]:
         except metadata.PackageNotFoundError:  # one this platform does not need
             continue
         found[name] = dist
-        todo += [re.match(r"[\w.-]+", requirement).group(0) for requirement in dist.requires or ()
-                 if "extra ==" not in requirement]
-    return list(found.values())
+        todo += _requires(dist)
+    return found
+
+
+def _requires(dist: metadata.Distribution) -> list[str]:
+    """The distributions ``dist`` requires, but for its extras', by normalized name."""
+    return [_normalize(re.match(r"[\w.-]+", requirement).group(0)) for requirement in dist.requires or ()
+            if "extra ==" not in requirement]
 
 
 def _top_level(dist: metadata.Distribution) -> set[str]:

@@ -358,7 +358,8 @@ class PythonInterpreter:
         self._session_ended = False
 
     def provide_dspy(self) -> None:
-        """Make ``import dspy`` work in the sandbox, with the host's dspy and Pyodide builds of its dependencies.
+        """Make ``import dspy`` work in the sandbox, with the host's dspy and its dependencies, as this environment
+        has them where Pyodide can run them, otherwise as Pyodide builds them.
 
         The first call for a dspy source tree fetches the dependencies, byte-compiles the bundle, and records the
         memory of a sandbox that has imported it (see ``dspy.primitives.sandbox_bundle``). The sandbox restores that

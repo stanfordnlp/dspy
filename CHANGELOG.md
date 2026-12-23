@@ -42,6 +42,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 - `dspy.Flex` now rejects duplicate tool names, and tool names that its baseline can't use (keywords, input fields, `print`, `SUBMIT`, ...), when it is constructed. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
 - A `dspy.LMError` raised by a tool given to `dspy.Flex` or `dspy.RLM` now reaches sandboxed code as the same dspy error instead of a `RuntimeError`, so `except RuntimeError` no longer catches it. A tool called directly in a `dspy.LocalInterpreter` REPL still raises `RuntimeError`. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
+- The `dspy.PythonInterpreter` sandbox now uses your installed version of dspy's pure-Python dependencies where it can, instead of Pyodide's.
 
 ### Saved State & Caches
 
