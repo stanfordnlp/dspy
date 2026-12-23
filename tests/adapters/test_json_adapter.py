@@ -1671,6 +1671,74 @@ def test_json_adapter_toolcalls_no_native_function_calling():
         assert call_kwargs["response_format"] == {"type": "json_object"}
 
 
+def test_json_adapter_text_tool_calls_keep_json_field_without_native_support():
+    class ToolSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        tools: list[dspy.Tool] = dspy.InputField()
+        next_thought: str = dspy.OutputField()
+        tool_calls: dspy.ToolCalls = dspy.OutputField()
+
+    lm = recording_lm(['{"next_thought": "Search.", "tool_calls": {"tool_calls": [{"name": "lookup", "args": {"query": "cats"}}]}}'])
+    lm.engine.supports_function_calling = False
+    result = dspy.JSONAdapter()(lm, {}, ToolSignature, [], {
+        "question": "cats", "tools": [dspy.Tool(lambda query: query, name="lookup")],
+    })
+
+    assert result[0]["tool_calls"].tool_calls[0].name == "lookup"
+    options = request_kwargs(lm.engine.requests[0], "chat")
+    assert "tools" not in options
+    assert options["response_format"] == {"type": "json_object"}
+
+
+def test_json_adapter_native_tool_calls_omit_response_format():
+    class ToolSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        tools: list[dspy.Tool] = dspy.InputField()
+        next_thought: str = dspy.OutputField()
+        tool_calls: dspy.ToolCalls = dspy.OutputField()
+
+    lm = recording_lm(model="custom/model", response_format={"type": "json_object"})
+    _, options = format_messages_and_lm_kwargs(
+        dspy.JSONAdapter(), ToolSignature, [],
+        {"question": "cats", "tools": [dspy.Tool(lambda query: query, name="lookup")]}, lm=lm,
+    )
+
+    assert options["tools"][0]["function"]["name"] == "lookup"
+    assert "response_format" not in options
+
+
+def test_json_adapter_keeps_schema_for_ordinary_output_with_caller_tools():
+    class AnswerSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        answer: str = dspy.OutputField()
+
+    _, options = format_messages_and_lm_kwargs(
+        dspy.JSONAdapter(), AnswerSignature, [], {"question": "cats"},
+        lm_kwargs={"tools": [{"type": "function", "function": {
+            "name": "lookup", "parameters": {"type": "object", "properties": {}},
+        }}]},
+        lm=recording_lm(),
+    )
+    assert "tools" in options
+    assert options["response_format"]["json_schema"]["schema"]["properties"].keys() == {"answer"}
+
+
+def test_json_adapter_omits_default_format_with_tools_even_when_format_is_not_advertised():
+    class ToolSignature(dspy.Signature):
+        tools: list[dspy.Tool] = dspy.InputField()
+        answer: str = dspy.OutputField()
+        tool_calls: dspy.ToolCalls = dspy.OutputField()
+
+    lm = recording_lm(response_format={"type": "json_object"})
+    lm.engine.supported_params = {"tools"}
+    _, options = format_messages_and_lm_kwargs(
+        dspy.JSONAdapter(), ToolSignature, [],
+        {"tools": [dspy.Tool(lambda query: query, name="lookup")]}, lm=lm,
+    )
+    assert "tools" in options
+    assert "response_format" not in options
+
+
 @mock.patch.object(dspy.LM, "supports_reasoning", new_callable=mock.PropertyMock, return_value=True)
 def test_json_adapter_native_reasoning(_supports_reasoning):
     class MySignature(dspy.Signature):
