@@ -23,6 +23,7 @@ async def test_streamify_yields_expected_response_chunks(openai_test_server):
     api_base, _ = openai_test_server
     lm = dspy.LM(
         model="openai/dspy-test-model",
+        model_type="chat",
         api_base=api_base,
         api_key="fakekey",
         cache=True,
@@ -55,6 +56,7 @@ async def test_streaming_response_yields_expected_response_chunks(openai_test_se
     api_base, _ = openai_test_server
     lm = dspy.LM(
         model="openai/dspy-test-model",
+        model_type="chat",
         api_base=api_base,
         api_key="fakekey",
         cache=False,
@@ -74,6 +76,26 @@ async def test_streaming_response_yields_expected_response_chunks(openai_test_se
         assert all(chunk.startswith("data: ") for chunk in output_chunks)
         assert 'data: {"prediction":{"output_text":"Hello!"}}\n\n' in output_chunks
         assert output_chunks[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.anyio
+async def test_streaming_response_serializes_dates_dataclasses_and_non_ascii_text():
+    import dataclasses
+    import datetime
+
+    @dataclasses.dataclass
+    class Account:
+        name: str
+        _api_key: str
+
+    async def stream():
+        yield dspy.Prediction(when=datetime.date(2024, 1, 2), text="Café ✓", account=Account("ana", "sk-secret"))
+
+    output_chunks = [chunk async for chunk in streaming_response(stream())]
+    assert output_chunks == [
+        'data: {"prediction":{"when":"2024-01-02","text":"Café ✓","account":{"name":"ana"}}}\n\n',
+        "data: [DONE]\n\n",
+    ]
 
 
 @pytest.mark.anyio

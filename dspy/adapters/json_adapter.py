@@ -11,8 +11,9 @@ from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
+    format_tool_calls,
     get_annotation_name,
     parse_value,
     serialize_for_json,
@@ -58,7 +59,7 @@ class JSONAdapter(ChatAdapter):
         if "response_format" not in lm.supported_params:
             return
         has_tool_calls = any(field.annotation == ToolCalls for field in signature.output_fields.values())
-        if _has_open_ended_mapping(signature) or (not self.use_native_function_calling and has_tool_calls) or not lm.supports_response_schema:
+        if _has_open_ended_mapping(signature) or has_tool_calls or not lm.supports_response_schema:
             lm_kwargs["response_format"] = {"type": "json_object"}
             return
         try:
@@ -75,8 +76,12 @@ class JSONAdapter(ChatAdapter):
         signature: type[Signature],
         inputs: dict[str, Any],
     ) -> type[Signature]:
+        tool_call_field = self._get_tool_call_output_field_name(signature)
         signature = super()._call_preprocess(lm, lm_kwargs, signature, inputs)
-        self._prepare_response_format(lm, lm_kwargs, signature)
+        if tool_call_field and tool_call_field not in signature.output_fields:
+            lm_kwargs["response_format"] = None
+        else:
+            self._prepare_response_format(lm, lm_kwargs, signature)
         return signature
 
     def format_field_structure(self, signature: type[Signature]) -> str:
@@ -143,21 +148,19 @@ class JSONAdapter(ChatAdapter):
                 message="LM response cannot be serialized to a JSON object.",
             )
 
-        fields = {k: v for k, v in fields.items() if k in signature.output_fields}
-
-        # Attempt to cast each value to type signature.output_fields[k].annotation.
+        outputs = signature.output_fields
+        fields = {k: v for k, v in fields.items() if k in outputs}
         for k, v in fields.items():
-            if k in signature.output_fields:
-                try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as exc:
-                    raise AdapterParseError(
-                        adapter_name=type(self).__name__, signature=signature, lm_response=completion,
-                        message=f"Failed to parse field {k}: {exc}", parsed_result=fields,
-                    ) from exc
+            try:
+                fields[k] = parse_value(v, outputs[k].annotation)
+            except ValueError as exc:
+                raise AdapterParseError(
+                    adapter_name=type(self).__name__, signature=signature, lm_response=completion,
+                    message=f"Failed to parse field {k}: {exc}", parsed_result=fields,
+                ) from exc
 
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="JSONAdapter",
                 signature=signature,
@@ -186,7 +189,7 @@ class JSONAdapter(ChatAdapter):
             return "\n\n".join(output).strip()
         else:
             d = fields_with_values.items()
-            d = {k.name: v for k, v in d}
+            d = {k.name: format_tool_calls(k.info, v) for k, v in d}
             return json.dumps(serialize_for_json(d), indent=2, ensure_ascii=False)
 
     def format_finetune_data(

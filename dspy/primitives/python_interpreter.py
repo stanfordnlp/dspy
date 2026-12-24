@@ -676,9 +676,9 @@ class PythonInterpreter:
 
     def _read_response_line(self, context: str) -> str:
         """Read one stdout line from Deno or raise a process-level error."""
-        response_line = self.deno_process.stdout.readline().strip()
+        response_line = self.deno_process.stdout.readline()
         if response_line:
-            return response_line
+            return response_line.strip() or response_line
 
         diagnostic = f" (last sandbox diagnostic: {self._last_diagnostic})" if self._last_diagnostic else ""
         exit_code = self.deno_process.poll()

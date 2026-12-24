@@ -36,3 +36,33 @@ body:
     validations:
       required: true
 
+
+  - type: dropdown
+    id: origin
+    attributes:
+      label: "How did you find this bug?"
+      description: "See [AI-Generated Contributions](https://github.com/stanfordnlp/dspy/blob/main/CONTRIBUTING.md#ai-generated-contributions)."
+      options:
+        - I hit it while using DSPy for a real task
+        - A sweep for issues (e.g. AI or automated code review, static analysis)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: "What were you trying to do?"
+      description: "Describe the real use case that led you here, or how the sweep was run (tools, prompts). Don't share private or sensitive details."
+      placeholder: "Example: Building a RAG pipeline over support tickets; the bug appeared when I switched to async streaming."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: ai-policy
+    attributes:
+      label: "AI contribution policy"
+      description: "Issues from fully autonomous AI agents will be closed without review."
+      options:
+        - label: I reproduced this bug myself and wrote this report in my own words.
+          required: true

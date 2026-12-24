@@ -2,12 +2,13 @@ import asyncio
 import inspect
 import json
 from decimal import Decimal
+from numbers import Number
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, get_origin, get_type_hints
+from urllib.parse import quote
 
 import json_repair
 import pydantic
 import pydantic_core
-from jsonschema import ValidationError, validate
 from pydantic import BaseModel, TypeAdapter, create_model
 
 from dspy.adapters.types.base_type import Type
@@ -26,12 +27,12 @@ class _MCPToolClient(Protocol):
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any: ...
 
 
-def _json_schema_instance(value: Any) -> Any:
+def _json_schema_instance(value: Any, bytes_mode: Literal["utf8", "base64", "hex"] | None = None) -> Any:
     """``value`` as the JSON its schema describes, for JSON-schema validation. A model is checked as its fields, keyed
     by the names its validation schema uses (its dump would key them by serialization alias, and a custom type's dump
     is a prompt)."""
     if isinstance(value, pydantic.RootModel):
-        return _json_schema_instance(value.root)
+        return _json_schema_instance(value.root, type(value).model_config.get("ser_json_bytes", "utf8"))
     if isinstance(value, BaseModel):
         # Only the fields its JSON schema shows; e.g. Score's provider-evidence fields are hidden from it.
         shown = type(value).model_json_schema().get("properties")
@@ -54,9 +55,12 @@ def _json_schema_instance(value: Any) -> Any:
         extra = {key: _json_field_value(_json_schema_instance(item), bytes_mode) for key, item in (value.model_extra or {}).items()}
         return fields | extra
     if isinstance(value, dict):
-        return {k: _json_schema_instance(v) for k, v in value.items()}
+        return {k: _json_schema_instance(v, bytes_mode) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_json_schema_instance(v) for v in value]
+        return [_json_schema_instance(v, bytes_mode) for v in value]
+    # Root values need JSON conversion too, but numbers already support numeric schema constraints.
+    if bytes_mode is not None and not isinstance(value, Number):
+        return _json_field_value(value, bytes_mode)
     return value
 
 
@@ -185,24 +189,39 @@ class Tool(Type):
         self.has_kwargs = any(param.kind == param.VAR_KEYWORD for param in sig.parameters.values())
 
     def _validate_and_parse_args(self, **kwargs):
-        # Validate the args value comply to the json schema.
+        # Validate all schemas before running any user-defined Pydantic validators.
+        to_parse = []
         for k, v in kwargs.items():
             if k not in self.args:
                 if self.has_kwargs:
+                    to_parse.append(k)
                     continue
-                else:
-                    raise ValueError(f"Arg {k} is not in the tool's args.")
-            try:
-                instance = _json_schema_instance(v)
-                type_str = self.args[k].get("type")
-                if type_str is not None and type_str != "Any":
-                    validate(instance=instance, schema=self.args[k])
-            except ValidationError as e:
-                raise ValueError(f"Arg {k} is invalid: {e.message}")
+                raise ValueError(f"Arg {k} is not in the tool's args.")
+            schema = self.args[k]
+            type_str = schema.get("type")
+            # An exact scalar satisfies its Python annotation and an unconstrained schema.
+            # Check the live schema: callers can add constraints after constructing the tool.
+            if (
+                type(v) in (str, int, float, bool)
+                and self.arg_types.get(k) is type(v)
+                and isinstance(type_str, str)
+                and _TYPE_MAPPING.get(type_str) is type(v)
+                and schema.keys() <= {"type", "default", "description"}
+                and isinstance(schema.get("description", ""), str)
+            ):
+                continue
+            if type_str is not None and type_str != "Any":
+                from jsonschema import ValidationError, validate
+
+                try:
+                    validate(instance=_json_schema_instance(v), schema=schema)
+                except ValidationError as e:
+                    raise ValueError(f"Arg {k} is invalid: {e.message}")
+            to_parse.append(k)
 
         # Parse the args to the correct type.
-        parsed_kwargs = {}
-        for k, v in kwargs.items():
+        for k in to_parse:
+            v = kwargs[k]
             if k in self.arg_types and self.arg_types[k] != Any:
                 # Create a pydantic model wrapper with a dummy field `value` to parse the arg to the correct type.
                 # This is specifically useful for handling nested Pydantic models like `list[list[MyPydanticModel]]`
@@ -212,22 +231,46 @@ class Tool(Type):
                     parsed = pydantic_wrapper.model_validate_json(json.dumps({"value": v}))
                 else:
                     parsed = pydantic_wrapper.model_validate({"value": v})
-                parsed_kwargs[k] = parsed.value
-            else:
-                parsed_kwargs[k] = v
-        return parsed_kwargs
+                kwargs[k] = parsed.value
+        return kwargs
 
     def format(self):
         return str(self)
 
     def as_function_tool(self) -> FunctionTool:
         """The lm15 tool declaration sent to models that call tools natively."""
+        def rebase_refs(schema: Any, prefix: str) -> Any:
+            if not isinstance(schema, dict) or "$id" in schema:
+                return schema
+            result = dict(schema)
+            ref = result.get("$ref", "")
+            if ref == "#" or ref.startswith("#/"):
+                result["$ref"] = prefix + ref[1:]
+            # Visit schemas, not literal data in defaults, const, enum, examples, or extensions.
+            for key in ("$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies"):
+                if key in result:
+                    result[key] = {name: rebase_refs(item, prefix) for name, item in result[key].items()}
+            for key in (
+                "items", "additionalItems", "additionalProperties", "contains", "propertyNames",
+                "unevaluatedItems", "unevaluatedProperties", "not", "if", "then", "else",
+                "allOf", "anyOf", "oneOf", "prefixItems",
+            ):
+                if key in result:
+                    item = result[key]
+                    result[key] = [rebase_refs(v, prefix) for v in item] if isinstance(item, list) else rebase_refs(item, prefix)
+            return result
+
+        # Each argument is a standalone schema. Its local references must follow it under properties.
+        properties = {
+            name: rebase_refs(schema, "#/properties/" + quote(name.replace("~", "~0").replace("/", "~1"), safe=""))
+            for name, schema in self.args.items()
+        }
         return FunctionTool(
             name=self.name,
             description=self.desc,
             parameters={
                 "type": "object",
-                "properties": self.args,
+                "properties": properties,
                 "required": [k for k in self.args if "default" not in self.args[k]],
             },
         )
@@ -349,6 +392,7 @@ class ToolCalls(Type):
         id: str | None = None
         name: str
         args: dict[str, Any] = pydantic.Field(json_schema_extra={"additionalProperties": True})
+        continuation: list[dict[str, Any]] = pydantic.Field(default_factory=list)
 
         @classmethod
         def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
@@ -357,6 +401,7 @@ class ToolCalls(Type):
             properties = schema.get("properties")
             if isinstance(properties, dict):
                 properties.pop("id", None)
+                properties.pop("continuation", None)
             required = schema.get("required")
             if isinstance(required, list):
                 schema["required"] = [field for field in required if field != "id"]
@@ -463,7 +508,13 @@ class ToolCalls(Type):
 
     @pydantic.model_serializer()
     def serialize_model(self):
-        data = self.format()
+        calls = []
+        for call in self.tool_calls:
+            saved = {"id": call.id, "name": call.name, "args": call.args}
+            if call.continuation:
+                saved["continuation"] = call.continuation
+            calls.append(saved)
+        data = {"tool_calls": calls}
         if self.tool_call_results is not None:
             data["tool_call_results"] = TypeAdapter(type(self.tool_call_results)).dump_python(
                 self.tool_call_results,
@@ -595,6 +646,7 @@ def _normalize_tool_call_dict(data: dict[str, Any]) -> dict[str, Any]:
         "id": data.get("id") or data.get("call_id"),
         "name": name,
         "args": arguments,
+        "continuation": data.get("continuation", []),
     }
 
 

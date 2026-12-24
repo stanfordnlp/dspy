@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 #replace_package_name_marker
 name="dspy"
 #replace_package_version_marker
-version="3.4.1"
+version="3.5.1"
 description = "The framework for programming—rather than prompting—language models."
 readme = "README.md"
 authors = [{ name = "Omar Khattab", email = "okhattab@stanford.edu" }]
@@ -22,7 +22,6 @@ classifiers = [
 ]
 dependencies = [
     "regex>=2023.10.3",
-    "orjson>=3.9.0",
     "tqdm>=4.66.1",
     "requests>=2.31.0",
     "certifi>=2026.10.19",  # distrust the compromised emSign CA
@@ -43,12 +42,14 @@ openai = ["openai>=1.66.2"]
 anthropic = ["anthropic>=0.18.0,<1.0.0"]
 weaviate = ["weaviate-client>=4.5.4,<4.22.0"]
 mcp = ["mcp; python_version >= '3.10'"]
-deno = ["deno>=2.4.5,<3.0.0"]
+deno = ["deno>=2.9.9,<3.0.0"]
 langchain = ["langchain_core>=0.3.0"]
 optuna = ["optuna>=3.4.0"]
 numpy = ["numpy>=1.26.0"]
 litellm = [
-    "litellm>=1.65.8",
+    # These releases eagerly import MCP 2-only gateway code for ordinary Responses and Chat tools.
+    # Exclude the affected releases instead of requiring MCP 2 or dropping older working LiteLLM versions.
+    "litellm>=1.65.8,!=1.106.0,!=1.106.1,!=1.106.2,!=1.106.3,!=1.106.4,!=1.106.5,!=1.106.6,!=1.106.7,!=1.108.0,!=1.108.1,!=1.108.2,!=1.108.3",
     "tenacity>=8.2.3",  # LiteLLM's retry helpers use this undeclared dependency.
 ]
 dev = [
@@ -56,6 +57,7 @@ dev = [
     "pytest-mock>=3.12.0",
     "pytest-asyncio>=0.26.0",
     "pytest-xdist>=3.5.0",
+    "pytest-codspeed>=5.1.0,<6",  # tests/benchmarks
     "ruff>=0.3.0",
     "ty==0.0.89",
     "pre-commit>=3.7.0",
@@ -134,6 +136,7 @@ exclude_lines = [
 # Expand this list as internal modules are migrated. Dynamic Signature-derived
 # inputs/outputs are not part of this initial type-checking contract.
 include = [
+    "dspy/signatures/utils.py",
     "dspy/utils/asyncify.py",
     "dspy/utils/callback.py",
     "dspy/utils/callback_context.py",

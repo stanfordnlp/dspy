@@ -35,7 +35,7 @@ from dspy.primitives.sandbox_guest import (
     signature_spec,
 )
 from dspy.utils.dummies import DummyLM
-from dspy.utils.exceptions import LMProviderError, LMRateLimitError
+from dspy.utils.exceptions import ContextWindowExceededError, LMProviderError, LMRateLimitError
 
 
 def _host_lm(session=None):
@@ -327,16 +327,17 @@ def test_string_prompts_cross_and_are_metered_per_completion():
     assert reserved == [2]
 
 
-def test_lm_errors_cross_as_their_type_with_a_tag_the_host_recognizes():
+@pytest.mark.parametrize("error_type", [LMRateLimitError, ContextWindowExceededError])
+def test_lm_errors_cross_as_their_type_with_a_tag_the_host_recognizes(error_type):
     from tests.test_utils.engines import failing_lm
 
     session = SandboxSession({})
-    with dspy.context(lm=failing_lm(LMRateLimitError("429", model="dummy"))):
+    with dspy.context(lm=failing_lm(error_type(message="LM rejected request", model="dummy"))):
         host = _host_lm(session)
-        with pytest.raises(LMRateLimitError, match=r"\[dspy bridge lm-error #\d+\]") as err:
+        with pytest.raises(error_type, match=r"\[dspy bridge lm-error #\d+\]") as err:
             dspy.Predict("question -> answer")(question="hi", lm=host)
     original, tag = session.lm_error
-    assert isinstance(original, LMRateLimitError) and tag in str(err.value)
+    assert isinstance(original, error_type) and tag in str(err.value)
 
 
 def test_lm_errors_reach_the_sandbox_without_the_host_lm_credentials():
@@ -438,6 +439,33 @@ def test_types_the_sandbox_names_are_read_without_running_a_module_getattr(monke
             facade._loaded_class(path)
     assert called == []
     assert facade._loaded_class("dspy.adapters.types.tool.ToolCalls.ToolCall") is dspy.ToolCalls.ToolCall
+
+
+def test_dspy_types_cross_as_themselves_when_dspy_is_installed_under_another_name(monkeypatch, tmp_path):
+    # A fork, or a renamed build like the release workflow's TestPyPI package, still installs the dspy package.
+    import importlib.metadata
+
+    from dspy.primitives import sandbox_bundle
+
+    info = tmp_path / "dspy_fork-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: dspy-fork\nVersion: 1.0\nRequires-Dist: pydantic\n")
+    (info / "top_level.txt").write_text("dspy\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    distribution = importlib.metadata.distribution
+
+    def without_dspy(name):
+        if name in ("dspy", "dspy-ai"):
+            raise importlib.metadata.PackageNotFoundError(name)
+        return distribution(name)
+
+    monkeypatch.setattr(importlib.metadata, "distribution", without_dspy)
+    sandbox_bundle.sandbox_modules.cache_clear()
+    try:
+        encoded = HostValues().encode(dspy.Image("https://example.com/a.png"))
+    finally:
+        sandbox_bundle.sandbox_modules.cache_clear()
+    assert encoded.get("import") == "dspy.adapters.types.image.Image"
 
 
 def test_a_nested_interpreter_refuses_a_resume_with_no_call_waiting():

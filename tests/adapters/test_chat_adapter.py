@@ -2581,6 +2581,27 @@ def test_citations_output_field_keeps_json_schema_in_prompt():
 
 
 @pytest.mark.parametrize("adapter", [dspy.ChatAdapter(), dspy.JSONAdapter(), dspy.XMLAdapter()])
+def test_format_reads_current_inputs_examples_and_signature_metadata(adapter):
+    signature = dspy.Signature("city -> country", "First task")
+    demos = [dspy.Example(city="Vienna", country="Austria")]
+    first = adapter.format(signature, demos, {"city": "Paris"})
+    demos[0].country = "AT"
+    second = adapter.format(signature, demos, {"city": "Brussels"})
+    assert first.system == second.system
+    assert "Austria" in first.messages[1].text and "AT" in second.messages[1].text
+    assert "Paris" in first.messages[2].text and "Paris" not in second.messages[2].text
+    assert "Brussels" in second.messages[2].text
+
+    signature.instructions = "Second task"
+    assert "Second task" in adapter.format(signature, [], {"city": "Madrid"}).system
+    signature.output_fields["country"].json_schema_extra["desc"] = "ISO code"
+    third = adapter.format(signature, [], {"city": "Madrid"})
+    assert len(third.messages) == 1
+    assert "ISO code" in third.system and "Second task" in third.system
+    assert "First task" not in third.system
+
+
+@pytest.mark.parametrize("adapter", [dspy.ChatAdapter(), dspy.JSONAdapter(), dspy.XMLAdapter()])
 def test_history_replay_preserves_previous_request_prefix(adapter):
     class Conversation(dspy.Signature):
         question: str = dspy.InputField()
@@ -2871,6 +2892,40 @@ def test_chat_adapter_native_reasoning(_supports_reasoning):
             {"question": "What is the capital of France?"},
         )
         assert result[0]["reasoning"] == dspy.Reasoning(content="Step-by-step thinking about the capital of France")
+
+
+def test_chat_adapter_parses_headers_without_space_before_closing_brackets():
+    """A model that closes a header as ``## ]]`` without its space (``[[ ## completed ##]]``) still has its fields
+    parsed: the marker is not read as part of the last field's value."""
+
+    class MySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        deck: dict = dspy.OutputField()
+
+    completion = '[[ ## deck ##]]\n{"theme": "ocean", "slides": [{"image": None}]}\n\n[[ ## completed ##]] '
+    parsed = dspy.ChatAdapter().parse(MySignature, completion)
+    assert parsed == {"deck": {"theme": "ocean", "slides": [{"image": None}]}}
+
+
+def test_chat_adapter_parses_completion_marker_on_the_same_line_as_a_value():
+    """The completion marker written at the end of the last field's line (``...}[[ ## completed ## ]]``) is not read as
+    part of that field's value. Header-like text that names no output field, or that sits mid-line, stays in the value."""
+
+    class MySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        deck: dict = dspy.OutputField()
+        note: str = dspy.OutputField()
+
+    completion = (
+        "[[ ## note ## ]]\nsee [[ ## other ## ]]\nend with [[ ## completed ## ]] when done\n"
+        "[[ ## other ## ]]\nignored\n[[ ## note ## ]]\nignored duplicate\n"
+        '[[ ## deck ## ]]\n{"slides": [{"title": "A"}]}[[ ## completed ## ]]'
+    )
+    parsed = dspy.ChatAdapter().parse(MySignature, completion)
+    assert parsed == {
+        "deck": {"slides": [{"title": "A"}]},
+        "note": "see [[ ## other ## ]]\nend with [[ ## completed ## ]] when done",
+    }
 
 
 def test_chat_adapter_parses_float_with_underscores():

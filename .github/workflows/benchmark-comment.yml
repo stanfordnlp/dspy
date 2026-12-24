@@ -1,0 +1,56 @@
+# Posts the Benchmarks workflow's comparison on its pull request, updating one comment in place.
+# This runs separately because a pull request from a fork gets a read-only token that can't comment.
+# It runs no code from the pull request: it only reads the comment text the Benchmarks run saved.
+name: Benchmark comment
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] runs no pull request code; only posts the saved comment text
+    workflows: [Benchmarks]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  comment:
+    name: Post the benchmark comparison
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # download the artifact from the Benchmarks run
+      pull-requests: write # post and update the comment
+    steps:
+      - name: Download the comment
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: benchmark-comment
+          path: comment
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Post or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr=$(cat comment/pr_number)
+          if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+            echo "::error::The saved pull request number is not a number."
+            exit 1
+          fi
+          # Trust the saved number only if that pull request's head is the commit that was measured.
+          if [ "$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)" != "$HEAD_SHA" ]; then
+            echo "Pull request #$pr has moved past $HEAD_SHA; a newer run will comment."
+            exit 0
+          fi
+          id=$(gh api --paginate "repos/$REPO/issues/$pr/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- dspy-benchmarks -->"))) | .id' \
+            | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@comment/comment.md > /dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$pr/comments" -F body=@comment/comment.md > /dev/null
+          fi
