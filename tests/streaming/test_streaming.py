@@ -18,6 +18,19 @@ from tests.test_utils.engines import patch_streaming
 Delta = StreamingChoices = ModelResponseStream = dict
 
 
+def test_streamify_uses_callbacks_from_each_call():
+    program = dspy.streamify(dspy.Predict("question -> answer"), async_streaming=False)
+    lm = dspy.utils.DummyLM([{"answer": "red"}, {"answer": "blue"}])
+    first, second = mock.Mock(), mock.Mock()
+    for callback in (first, second):
+        with dspy.context(lm=lm, callbacks=[callback]):
+            list(program(question="Name a color"))
+            assert dspy.settings.callbacks == [callback]
+
+    first.on_lm_start.assert_called_once()
+    second.on_lm_start.assert_called_once()
+
+
 @pytest.mark.anyio
 async def test_streamify_yields_expected_response_chunks(openai_test_server):
     api_base, _ = openai_test_server
