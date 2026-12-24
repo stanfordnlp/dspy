@@ -4,6 +4,7 @@ import pytest
 
 import dspy
 from dspy.clients.cache import Cache
+from tests.benchmarks.utils import PlaceholderAdapter, cycling_lm
 
 
 def request(turns, chars):
@@ -56,3 +57,17 @@ def test_save_and_load_whole_program(benchmark, tmp_path):
         return dspy.load(tmp_path / "program", allow_pickle=True)
 
     assert len(benchmark(round_trip).predict.demos) == 16
+
+
+def test_deepcopy_program_whose_lm_has_history(benchmark):
+    # Optimizers, BestOfN and Refine deep-copy the program per candidate or attempt. The copy must not
+    # also copy every past call in the history of an LM set on a predictor.
+    program = program_with_demos(4)
+    lm = cycling_lm([{"reasoning": "Because.", "answer": "Paris"}])
+    program.set_lm(lm)
+    with dspy.context(adapter=PlaceholderAdapter(), trace=None):
+        for i in range(200):
+            program(question=f"Question {i}?")
+    assert len(lm.history) == 200
+    copied = benchmark(program.deepcopy)
+    assert copied.predict.lm is not lm and len(copied.predict.demos) == 4

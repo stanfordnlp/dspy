@@ -314,6 +314,18 @@ class BaseLM:
                 state[name] = _load_engine(state[name], name, allow_custom_lm_class=allow_custom_lm_class)
         return cls(**state)
 
+    def __getstate__(self):
+        # `history` is this instance's call log (up to `max_history_size` entries), not configuration.
+        # Deep copies and pickles start with an empty one, as copy() does, so optimizers that deep-copy
+        # a program per candidate do not copy every past call.
+        state = dict(self.__dict__)
+        state.pop("history", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("history", [])
+
     def copy(self, **kwargs):
         """Return a copy of the language model with updated parameters.
 

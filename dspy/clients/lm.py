@@ -394,7 +394,7 @@ class LM(BaseLM):
         return super().copy(**kwargs)
 
     def __getstate__(self):
-        state = dict(self.__dict__)
+        state = super().__getstate__()
         state.pop("_engine_lock", None)
         state.pop("_engine_store", None)
         state.pop("_offline_route", None)
@@ -402,7 +402,7 @@ class LM(BaseLM):
         return state
 
     def __setstate__(self, state):
-        self.__dict__.update(state)
+        super().__setstate__(state)
         self._engine_spec = getattr(self, "_engine_spec", "auto")
         self._async_engine_spec = getattr(self, "_async_engine_spec", None)
         _check_engines(self._engine_spec, self._async_engine_spec)
