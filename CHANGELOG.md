@@ -21,7 +21,6 @@ Active deprecations with planned removal versions:
 ### DSPy 3.6
 
 - `dspy.ReActV2` (deprecated in 3.5): migrate directly to `dspy.ReAct`.
-- `dspy.TwoStepAdapter` (deprecated in 3.5): replace with `dspy.JSONAdapter()` for models supporting structured outputs or `dspy.XMLAdapter()` otherwise, and re-evaluate prompts that relied on a separate extraction LM.
 
 ### DSPy 4.0
 
@@ -37,6 +36,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Deprecations
 ### Dependencies
 -->
+
+### Breaking Changes
+
+- Removed `dspy.TwoStepAdapter` (deprecated in 3.5). Replace `dspy.TwoStepAdapter(extraction_lm)` with `dspy.JSONAdapter()` for models supporting structured outputs or `dspy.XMLAdapter()` otherwise. Re-evaluate prompts that relied on a separate extraction LM.
 
 ### Deprecations
 

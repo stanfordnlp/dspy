@@ -31,7 +31,6 @@ API_MAPPING = {
         dspy.Adapter,
         dspy.ChatAdapter,
         dspy.JSONAdapter,
-        dspy.TwoStepAdapter,
     ],
     "modules": [
         dspy.Module,

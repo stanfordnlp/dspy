@@ -44,7 +44,7 @@ def test_invalid_geometry_is_not_silently_repaired(change):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("adapter_class", [dspy.ChatAdapter, dspy.JSONAdapter, dspy.XMLAdapter, dspy.TwoStepAdapter])
+@pytest.mark.parametrize("adapter_class", [dspy.ChatAdapter, dspy.JSONAdapter, dspy.XMLAdapter])
 async def test_boxes_are_structured_outputs_inputs_and_saved_demos(adapter_class, asynchronous, tmp_path):
     class Regions(BaseModel):
         boxes: list[dspy.BoundingBox]
@@ -62,15 +62,8 @@ async def test_boxes_are_structured_outputs_inputs_and_saved_demos(adapter_class
     assert predict.demos[0]["previous"] == EDGES
     assert predict.demos[0]["region"] == {"boxes": [EDGES]}
     answer = {"region": {"boxes": [EDGES]}, "missing": None}
-    if adapter_class is dspy.TwoStepAdapter:
-        # TwoStepAdapter's extraction stage uses ChatAdapter.
-        extraction_lm = recording_lm([dspy.ChatAdapter().format_assistant_message_content(signature, answer)])
-        adapter = adapter_class(extraction_model=extraction_lm)
-        lm = recording_lm(["The region contains one box: top 0.13, bottom 0.81, left 0.27, right 0.64. "
-                           "The missing box is null."])
-    else:
-        adapter = adapter_class()
-        lm = recording_lm([adapter.format_assistant_message_content(signature, answer)])
+    adapter = adapter_class()
+    lm = recording_lm([adapter.format_assistant_message_content(signature, answer)])
     with dspy.context(adapter=adapter):
         result = await predict.acall(previous=box, lm=lm) if asynchronous else predict(previous=box, lm=lm)
     assert result.region.boxes == [box]

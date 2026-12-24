@@ -840,15 +840,6 @@ def test_json_fields_exclusions_and_settings_cross_as_the_type_writes_them(facto
     assert (out.same.order.items, out.same.order.note, out.same.count, out.same.order.secret) == ([1, 2], b"ab", 3, "")
 
 
-def test_a_two_step_adapter_serves_the_sandbox_from_the_host() -> None:
-    main = DummyLM([{"result": "four, I think"}], adapter=dspy.ChatAdapter())
-    extraction = DummyLM([{"result": "4"}], adapter=dspy.ChatAdapter())
-    flex = Flex(Doubler, interpreter_factory=dspy.LocalInterpreter)
-    with dspy.context(lm=main, adapter=dspy.TwoStepAdapter(extraction)):
-        assert flex(value=2).result == 4
-    assert len(main.history) == len(extraction.history) == 1
-
-
 @pytest.mark.parametrize("factory", BACKENDS)
 def test_each_best_of_n_attempt_reaches_the_host_with_its_own_rollout(factory) -> None:
     seen = []
