@@ -727,11 +727,12 @@ class PythonInterpreter:
         logger.log(level, "Skipping out-of-band sandbox message %s: %s", context, self._last_diagnostic)
         return True
 
-    def _send_request(self, method: str, params: dict, context: str) -> dict:
+    def _send_request(self, method: str, params: dict, context: str, allow_app_error: bool = False) -> dict | None:
         """Send a JSON-RPC request and return the parsed response.
 
         Non-JSON lines (e.g. Pyodide package loading messages) are skipped,
-        up to ``_MAX_SKIP_LINES`` to prevent unbounded blocking.
+        up to ``_MAX_SKIP_LINES`` to prevent unbounded blocking. With ``allow_app_error``, an application error
+        (one that leaves the sandbox usable) returns None instead of ending the session.
         """
         request_id = self._next_request_id()
         msg = _jsonrpc_request(method, params, request_id)
@@ -753,6 +754,8 @@ class PythonInterpreter:
                 error = response["error"]
                 if not isinstance(error, dict):
                     self._raise_terminal_error(f"Malformed error response {context}: {response}")
+                if allow_app_error and error.get("code") in JSONRPC_APP_ERRORS.values():
+                    return None
                 self._raise_terminal_error(f"Error {context}: {error.get('message', 'Unknown error')}")
             if "result" not in response:
                 self._raise_terminal_error(f"Unexpected response {context}: {response}")
@@ -789,8 +792,9 @@ class PythonInterpreter:
                 raise CodeInterpreterError(f"Unsupported value type: {type(value).__name__}") from None
             return self._to_json_compatible(coerced)
 
-    def _inject_variables(self, code: str, variables: dict[str, Any]) -> str:
-        """Insert Python assignments for each variable at the top of the code."""
+    def _inject_variables(self, code: str, variables: dict[str, Any], unsent: frozenset[str] = frozenset()) -> str:
+        """Insert Python assignments for each variable at the top of the code. Variables in ``unsent``, which the
+        sandbox could not load, are assigned as they were before large variables were sent once."""
         for key in variables:
             if not key.isidentifier() or keyword.iskeyword(key) or key == "json":
                 raise CodeInterpreterError(f"Invalid variable name: '{key}'")
@@ -799,15 +803,22 @@ class PythonInterpreter:
         assignments = []
         for k, v in variables.items():
             serialized = self._serialize_value(v)
-            if len(serialized) <= _SENT_VAR_THRESHOLD:
+            huge = len(serialized) > LARGE_VAR_THRESHOLD
+            if len(serialized) <= _SENT_VAR_THRESHOLD or (k in unsent and not huge):
                 assignments.append(f"{k} = {serialized}")
                 continue
+            if huge and "import json" not in assignments:
+                assignments.insert(0, "import json")  # these always left json imported
+            if k in unsent:
+                assignments.append(f"{k} = json.loads(open('/tmp/dspy_vars/{k}.json').read())")
+                continue
             if self._sent_vars.get(k) != serialized:
-                if len(serialized) > LARGE_VAR_THRESHOLD:
+                if huge:
                     large_vars[k] = (json.dumps(self._to_json_compatible(v)), "__import__('json').loads", serialized)
                 else:
                     large_vars[k] = (serialized, "__import__('builtins').eval", serialized)
-            # A copy for each execution, so one that changed the value leaves the next its value as passed.
+            # A list or dict is copied for each execution, so one that changed it leaves the next its value as passed.
+            # The copy shares the immutable strings and numbers inside it with the sandbox's value.
             copy = "__import__('copy').deepcopy" if serialized[0] in "[{" else ""
             assignments.append(f"{k} = {copy}({_SENT_VARS}[{k!r}])")
 
@@ -860,16 +871,23 @@ class PythonInterpreter:
                 raise CodeInterpreterError(f"Unsupported value type: {type(value).__name__}") from None
             return self._serialize_value(coerced)
 
-    def _inject_large_var(self, name: str, value: str, loader: str) -> None:
-        """Load a large variable into the sandbox's ``_SENT_VARS`` through its file system, parsed by ``loader``."""
-        self._send_request("inject_var", {"name": name, "value": value}, f"injecting variable '{name}'")
+    def _inject_large_var(self, name: str, value: str, loader: str) -> bool:
+        """Load a large variable into the sandbox's ``_SENT_VARS`` through its file system, parsed by ``loader``.
+        Returns whether it loaded; a failure leaves the session as it was."""
+        if self._send_request("inject_var", {"name": name, "value": value}, f"injecting variable '{name}'", True) is None:
+            return False
         path = f"/tmp/dspy_vars/{name}.json"
-        read = f"__import__('builtins').open({path!r}).read()"
         code = (
-            f"vars(__import__('sys')).setdefault('__dspy_vars', {{}})[{name!r}] = {loader}({read})\n"
-            f"__import__('os').remove({path!r})"
+            "try:\n"
+            f"    vars(__import__('sys')).setdefault('__dspy_vars', {{}})[{name!r}] = "
+            f"{loader}(__import__('builtins').open({path!r}).read())\n"
+            "except Exception:\n"
+            "    print('failed')\n"
         )
-        self._send_request("execute", {"code": code}, f"loading variable '{name}'")
+        if loader == "__import__('builtins').eval":  # the file of a variable over LARGE_VAR_THRESHOLD always stayed
+            code += f"with __import__('contextlib').suppress(OSError):\n    __import__('os').remove({path!r})\n"
+        response = self._send_request("execute", {"code": code}, f"loading variable '{name}'", True)
+        return response is not None and response["result"].get("output") == ""
 
     @with_callbacks
     def execute(
@@ -882,14 +900,19 @@ class PythonInterpreter:
         self._check_session_active()
         self._check_thread_ownership()
         variables = variables or {}
-        code = self._inject_variables(code, variables)
+        source, code = code, self._inject_variables(code, variables)
         self._ensure_deno_process()
         self._mount_files()
         self._register_tools()
 
+        unsent = set()
         for name, (value, loader, serialized) in self._pending_large_vars.items():
-            self._inject_large_var(name, value, loader)
-            self._sent_vars[name] = serialized
+            if self._inject_large_var(name, value, loader):
+                self._sent_vars[name] = serialized
+            else:
+                unsent.add(name)
+        if unsent:
+            code = self._inject_variables(source, variables, frozenset(unsent))
 
         # Send the code as JSON-RPC request
         execute_request_id = self._next_request_id()

@@ -1684,6 +1684,20 @@ def test_large_variable_is_fresh_on_every_execution(pooled_interpreter):
     assert pooled_interpreter.execute(code, variables={"data": data}) == [expected[0], 2, True]
 
 
+def test_a_large_variable_the_sandbox_cannot_load_is_written_into_the_code(pooled_interpreter):
+    data = ["x" * _SENT_VAR_THRESHOLD, 1]
+    pooled_interpreter.execute(
+        "import builtins\n_open = builtins.open\n"
+        "def _failing_open(*args, **kwargs):\n    raise MemoryError\n"
+        "builtins.open = _failing_open"
+    )
+    try:
+        assert pooled_interpreter.execute("data[1] + len(data)", variables={"data": data}) == 3
+    finally:
+        pooled_interpreter.execute("builtins.open = _open")
+    assert pooled_interpreter.execute("data[1] + len(data)", variables={"data": data}) == 3
+
+
 def test_nested_sets_and_tuples(pooled_interpreter):
     """Test that nested structures with sets and tuples are converted to JSON-compatible types."""
     complex_data = {"tags": {1, 2, 3}, "coords": (10, 20), "nested": [{"inner_set": {"a", "b"}}]}
