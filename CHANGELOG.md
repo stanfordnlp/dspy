@@ -38,6 +38,14 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- `dspy.utils.download()` now raises for failed HTTP GET responses and preserves the previous file if a replacement download fails.
+
+### Saved State & Caches
+
+- `dspy.utils.download()` caches encoded-response metadata in a sibling `.download.json` file. A previously cached encoded file without this metadata is downloaded once more; remote changes that do not change the reported size can still go undetected.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
