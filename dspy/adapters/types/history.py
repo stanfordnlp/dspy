@@ -112,12 +112,22 @@ class History(pydantic.BaseModel):
         """
         from dspy._vendor.lm15.serde import continuation_from_dict
         from dspy._vendor.lm15.types import tool_result
-        from dspy.adapters.base import _template_key, _tool_result_content, user_message
+        from dspy.adapters.base import (
+            _prompt_instructions,
+            _template_key,
+            _tool_result_content,
+            _without_fields,
+            user_message,
+        )
         from dspy.adapters.types.tool import ToolCallResults, ToolCalls
         from dspy.adapters.utils import serialize_for_json
         from dspy.lm15 import Message, TextPart, ToolCallPart
         from dspy.primitives.repl_types import format_repl_event, is_repl_event
 
+        # Signature-only work (output reminders, field deletions) is shared by every event, so do it once.
+        key = _template_key(adapter, signature)
+        reminder = None
+        content_signatures = {}
         results_signature = None
         messages = []
         for message in self.messages:
@@ -134,17 +144,34 @@ class History(pydantic.BaseModel):
             )
 
             # Retain the original reminder for cache-prefix reuse, but not on output-only events.
-            user_content = adapter.format_user_message_content(
-                signature, message, main_request=any(name in message for name in signature.input_fields)
-            )
+            main_request = any(name in message for name in signature.input_fields)
+            if main_request and key is not None:
+                # Built-in renderers append the reminder as the final part, exactly like `main_request=True`.
+                if reminder is None:
+                    reminder = _prompt_instructions(type(adapter), signature, key)[1]
+                user_content = adapter.format_user_message_content(signature, message, suffix=reminder)
+            else:
+                user_content = adapter.format_user_message_content(signature, message, main_request=main_request)
             if user_content:
                 messages.append(user_message(user_content))
 
             if adapter.use_native_function_calling and tool_calls is not None:
-                content_signature = signature
-                for name, field in signature.output_fields.items():
-                    if field.annotation == ToolCalls or message.get(name) is None:
-                        content_signature = content_signature.delete(name)
+                names = tuple(
+                    name
+                    for name, field in signature.output_fields.items()
+                    if field.annotation == ToolCalls or message.get(name) is None
+                )
+                content_signature = content_signatures.get(names)
+                if content_signature is None:
+                    if not names:
+                        content_signature = signature
+                    elif key is not None:
+                        content_signature = _without_fields(signature, names, key)
+                    else:
+                        content_signature = signature
+                        for name in names:
+                            content_signature = content_signature.delete(name)
+                    content_signatures[names] = content_signature
 
                 content = (
                     adapter.format_assistant_message_content(content_signature, message)
@@ -190,9 +217,7 @@ class History(pydantic.BaseModel):
             if tool_call_results is not None:
                 if results_signature is None:
                     # Only built-in renderers can share a private signature across histories.
-                    results_signature = (
-                        _cached_results_signature() if _template_key(adapter, signature) is not None else _results_signature()
-                    )
+                    results_signature = _cached_results_signature() if key is not None else _results_signature()
                 content = adapter.format_user_message_content(
                     results_signature, {"tool_call_results": tool_call_results}
                 )
