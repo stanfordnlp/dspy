@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- Deep copies and pickles of an LM (including `Module.deepcopy()` and `save_program=True`) no longer carry its `history`; the copy starts with an empty one, as `lm.copy()` already did. Optimizers, `BestOfN` and `Refine` deep-copy programs per candidate or attempt, so an LM with a long history made them much slower.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))

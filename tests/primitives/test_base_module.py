@@ -39,6 +39,28 @@ def test_deepcopy_with_uncopyable_modules():
     assert model.parameters()[0].__dict__ == model_copy.parameters()[0].__dict__
 
 
+@pytest.mark.parametrize(
+    "make_lm",
+    [
+        lambda: DummyLM([{"answer": "Paris"}] * 3),
+        lambda: dspy.LM("openai/gpt-4o-mini", api_key="sk-fake", temperature=0.3),
+    ],
+)
+def test_deepcopy_and_pickle_start_predictor_lm_with_empty_history(make_lm):
+    import cloudpickle
+
+    program = dspy.Predict("question -> answer")
+    lm = make_lm()
+    program.set_lm(lm)
+    lm.history.extend({"prompt": f"call {i}"} for i in range(3))
+
+    for copied in (program.deepcopy().lm, cloudpickle.loads(cloudpickle.dumps(program)).lm):
+        assert copied is not lm and type(copied) is type(lm)
+        assert copied.history == [] and copied.history is not lm.history
+        assert copied.kwargs == lm.kwargs and copied.kwargs is not lm.kwargs
+    assert len(lm.history) == 3
+
+
 def test_deepcopy_with_nested_modules():
     class CustomClass1(dspy.Module):
         def __init__(self):
