@@ -388,7 +388,7 @@ async def test_cancellation_accounts_completed_candidates_once(phase, streaming,
 
         def scoped(owner, *args, **kwargs):
             # Assert this LM's behavior, not activity from unrelated callers.
-            if owner is lm:
+            if owner is lm or (name == "_store" and owner["request"]["model"] == lm.model):
                 return observer(owner, *args, **kwargs)
             return original(owner, *args, **kwargs)
 

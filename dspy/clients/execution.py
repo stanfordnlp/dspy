@@ -15,6 +15,7 @@ from dspy._vendor.lm15.result import StreamAccumulator
 from dspy._vendor.lm15.serde import request_to_dict
 from dspy.clients._http import finite_seconds
 from dspy.clients.backend_selection import compatibility_model, resolve, select_backend
+from dspy.clients.cache import _DEFAULT_IGNORED_CACHE_KEYS as IGNORED_CACHE_KEYS
 from dspy.clients.call_context import stream_emitted
 from dspy.clients.call_result import CACHE_FORMAT, CallResult, combine, usage_dict
 from dspy.clients.engines.base import AsyncEngine, AsyncStreamingEngine, Engine, StreamingEngine, validate_request
@@ -30,7 +31,6 @@ from dspy.dsp.utils.settings import settings
 from dspy.lm15 import ProviderError, Request, Response, RouterConfig, StreamAssemblyError, UnsupportedFeatureError
 from dspy.utils.exceptions import LMConfigurationError, LMUnsupportedFeatureError, is_retryable_lm_error
 
-IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url"]
 _MESSAGES_REMOVED = (
     "lm(messages=[...]) was removed in DSPy 3.5. Build a dspy.lm15.Request with Message objects "
     "(system text goes in Request.system) and call lm(request); it returns an lm15 Response. "
@@ -46,13 +46,17 @@ class PreparedCall:
     cache: bool
     rollout_id: Any
     n: int
-    asynchronous: bool
 
-    def key(self, lm):
-        key = {"_fn_identifier": "dspy.clients.lm15.complete.async" if self.asynchronous else "dspy.clients.lm15.complete",
-               "request": request_to_dict(self.request),
-               "model_type": lm.model_type, "rollout_id": self.rollout_id,
-               **{key: value for key, value in {**lm.kwargs, **self.options}.items() if key in CLIENT_KEYS}}
+    def key(self, lm, *, asynchronous=False):
+        # Custom sync and async engines can produce different answers.
+        custom_async = asynchronous and not isinstance(lm.engine, str)
+        key = {
+            "_fn_identifier": "dspy.clients.lm15.complete.async" if custom_async else "dspy.clients.lm15.complete",
+            "request": request_to_dict(self.request),
+            "model_type": lm.model_type,
+            "rollout_id": self.rollout_id,
+            **{key: value for key, value in {**lm.kwargs, **self.options}.items() if key in CLIENT_KEYS},
+        }
         if lm.model_type == "auto" and isinstance(lm.engine, str):
             with error_boundary(lm.model):
                 route = select_backend(lm, self.options, request=self.request).resolution
@@ -91,7 +95,7 @@ def _check_encodable(value, where):
             _check_encodable(item, where)
 
 
-def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=False):
+def prepare(lm, prompt, options, *, cache=None, rollout_id=None):
     """Consume the private options dict created by BaseLM's public call."""
     if not isinstance(lm.engine, str):
         from dspy.clients.lm import _refuse_client_settings
@@ -116,7 +120,7 @@ def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=Fa
             raise ValueError("Request.model must match LM.model")
         validate_request(prompt)
         _check_encodable(request_to_dict(prompt), "request")
-        return PreparedCall(snapshot_request(prompt), None, options, bool(use_cache), rollout_id, 1, asynchronous)
+        return PreparedCall(snapshot_request(prompt), None, options, bool(use_cache), rollout_id, 1)
     if not isinstance(prompt, str):
         raise TypeError("An LM call takes a dspy.lm15.Request or a prompt string")
     count = options.pop("n", options.pop("num_generations", None))
@@ -128,7 +132,7 @@ def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=Fa
         lm._warn_zero_temp_rollout({**lm.kwargs, **options}.get("temperature"), rollout_id)
     _check_encodable(prompt, "prompt")
     request = snapshot_request(build_request(lm, prompt, options))
-    return PreparedCall(request, prompt, options, bool(use_cache), rollout_id, count, asynchronous)
+    return PreparedCall(request, prompt, options, bool(use_cache), rollout_id, count)
 
 
 _LITELLM_GENERIC_DOOR = {
@@ -252,22 +256,19 @@ def _select_engine(lm, call, asynchronous):
     return backend, resolution.provider
 
 
-def _cached(lm, call):
-    if not call.cache:
-        return None
+def _cached(key):
     import dspy
 
-    record = dspy.cache.get(call.key(lm), IGNORED_CACHE_KEYS)
+    record = dspy.cache.get(key, IGNORED_CACHE_KEYS)
     if isinstance(record, dict) and record.get("_dspy_format") == CACHE_FORMAT:
         return CallResult.load(record)
     return None
 
 
-def _store(lm, call, result):
-    if call.cache:
-        import dspy
+def _store(key, result):
+    import dspy
 
-        dspy.cache.put(call.key(lm), result.dump(), IGNORED_CACHE_KEYS)
+    dspy.cache.put(key, result.dump(), IGNORED_CACHE_KEYS)
 
 
 def _delay(exc, attempt):
@@ -485,8 +486,10 @@ async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results):
 
 
 def execute(lm, call):
-    if result := _cached(lm, call):
-        return result
+    if call.cache:
+        key = call.key(lm)
+        if result := _cached(key):
+            return result
     backend, provider = _engine(lm, call, False)
     results = []
     # Candidates are separate sequential requests. Bounded parallelism is a
@@ -508,7 +511,8 @@ def execute(lm, call):
             # run inside the retry region, even if custom code raises here.
             _price_result(lm, state.result, provider, candidate.request)
         result = results[0] if len(results) == 1 else combine(results, model_type=lm.model_type)
-        _store(lm, call, result)
+        if call.cache:
+            _store(key, result)
         return result
     except BaseException as exc:
         _account_failed_call(lm, results, exc)
@@ -517,7 +521,8 @@ def execute(lm, call):
 
 async def aexecute(lm, call):
     if call.cache:
-        if result := await asyncio.to_thread(_cached, lm, call):
+        key = await asyncio.to_thread(call.key, lm, asynchronous=True)
+        if result := await asyncio.to_thread(_cached, key):
             return result
     backend, provider = _engine(lm, call, True)
     results = []
@@ -538,7 +543,7 @@ async def aexecute(lm, call):
         if call.cache:
             # Cancellation may leave this worker writing a complete result,
             # never a partial one. Usage still belongs to this public call.
-            await asyncio.to_thread(_store, lm, call, result)
+            await asyncio.to_thread(_store, key, result)
         return result
     except BaseException as exc:
         _account_failed_call(lm, results, exc)

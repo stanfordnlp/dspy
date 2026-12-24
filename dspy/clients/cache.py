@@ -15,6 +15,8 @@ from dspy.utils.json_utils import dumps
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url"]
+
 
 def _transform_value(value):
     if isinstance(value, type) and issubclass(value, pydantic.BaseModel):
@@ -237,7 +239,7 @@ def request_cache(
         enable_memory_cache: Whether to enable in-memory cache at call time. If False, the memory cache will not be
             written to on new data.
     """
-    ignored_args_for_cache_key = ignored_args_for_cache_key or ["api_key", "api_base", "base_url"]
+    ignored_args_for_cache_key = ignored_args_for_cache_key or _DEFAULT_IGNORED_CACHE_KEYS
     # Deprecation notice
     if maxsize is not None:
         logger.warning(

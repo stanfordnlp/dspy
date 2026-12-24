@@ -60,6 +60,18 @@ async def test_dspy_cache(asynchronous, monkeypatch, tmp_path):
         dspy.cache = original
 
 
+@pytest.mark.asyncio
+async def test_sync_and_async_calls_share_cache(monkeypatch):
+    transport = native_transport(monkeypatch, [wire("answer"), wire("new answer")])
+    lm = dspy.LM("openai/gpt-4o-mini", model_type="chat")
+    try:
+        assert lm("query") == ["answer"]
+        assert await lm.acall("query") == ["answer"]
+        assert len(transport.requests) == 1
+    finally:
+        await lm.aclose()
+
+
 def test_disabled_cache_skips_cache_key(monkeypatch):
     native_transport(monkeypatch, [wire()])
     original = dspy.cache

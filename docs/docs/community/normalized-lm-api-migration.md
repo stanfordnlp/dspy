@@ -189,8 +189,8 @@ stop sequences to the provider directly.
 
 DSPy owns response caching, retries, candidate fan-out, callbacks and history.
 Every call is cached by its lm15 `Request`, model type, `rollout_id` and `n`.
-Sync and async calls keep separate cache entries, so one engine's answer cannot
-replace its counterpart's answer in a custom engine pair. Cache
+Built-in engines share cache entries across sync and async calls. Custom engine
+pairs keep separate entries so one engine's answer cannot replace the other's. Cache
 entries written by DSPy 3.4's ordinary calls used the old dictionary key and are
 **not** read anymore: after upgrading, previously cached answers are generated
 again once. Nothing errors; the cost is one regeneration per cached prompt.

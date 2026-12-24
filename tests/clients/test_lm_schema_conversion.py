@@ -11,8 +11,7 @@ from dspy.clients.execution import prepare
 from dspy.clients.requests import build_request, close_object_schemas
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_generated_nested_schema_is_prepared_without_mutation(asynchronous):
+def test_generated_nested_schema_is_prepared_without_mutation():
     class Item(pydantic.BaseModel):
         name: str
 
@@ -22,7 +21,7 @@ def test_generated_nested_schema_is_prepared_without_mutation(asynchronous):
 
     original = copy.deepcopy(Answer.model_json_schema())
     lm = dspy.LM("openai/gpt-4.1-mini", model_type="responses", engine="lm15", cache=False)
-    call = prepare(lm, "Return an answer.", {"response_format": Answer}, asynchronous=asynchronous)
+    call = prepare(lm, "Return an answer.", {"response_format": Answer})
     schema = call.request.config.response_format["schema"]
 
     assert schema["additionalProperties"] is False
