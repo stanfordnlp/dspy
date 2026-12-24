@@ -15,7 +15,6 @@ from functools import wraps
 from dspy.clients.backend_selection import compatibility_model, select_backend
 from dspy.clients.engines.litellm_errors import litellm_errors
 from dspy.clients.errors import error_boundary
-from dspy.clients.model_metadata import _load as _metadata
 from dspy.clients.model_metadata import model_info
 from dspy.lm15 import UnsupportedFeatureError
 
@@ -159,13 +158,11 @@ def _capabilities(lm, options=None):
     route = selection.resolution
     if not selection.native and not (route is not None and route.declared):
         return _litellm_capabilities(lm, selection)
-    # Only the offline route and the process-wide metadata map determine
-    # these hints; the map changes once when its background refresh lands.
-    # Always check client overrides and fallback above first.
-    metadata = _metadata()
+    # Only the offline route and the process-wide metadata snapshot determine
+    # these hints. Always check client overrides and fallback above first.
     cached = getattr(lm, "_native_hints", None)
-    if cached is not None and cached[0] is route and cached[1] is metadata:
-        return cached[2]
+    if cached is not None and cached[0] is route:
+        return cached[1]
 
     # A declared provider is described by its declaration on either route:
     # the LiteLLM fallback reaches the same server through the generic door.
@@ -263,5 +260,5 @@ def _capabilities(lm, options=None):
     if reasoning:
         params.add("reasoning_effort")
     hints = Capabilities(tools, reasoning, schema, frozenset(params), _TOOL_RESULT_MEDIA_ADMITS[media_policy])
-    lm._native_hints = route, metadata, hints
+    lm._native_hints = route, hints
     return hints

@@ -175,41 +175,55 @@ def test_invalid_pointer_aliases_do_not_supply_metadata(monkeypatch, pointer):
     assert metadata.model_info("openai-chat", "test-latest") == {}
 
 
-def test_remote_fetched_once_in_background_and_fallback(monkeypatch):
+def test_remote_first_once_and_fallback(monkeypatch):
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
     with patch.object(metadata.urllib.request, "urlopen", side_effect=OSError("secret")) as fetch:
         metadata.model_info("openai-chat", "gpt-4o")
         metadata.model_info("openai-chat", "gpt-4o")
-        metadata._refresh_thread.join(5)
     assert fetch.call_count == 1
     assert metadata.source_info()["source"] == "local"
     assert metadata.source_info()["fallback_reason"] == "OSError"
 
 
-def test_valid_remote_map_is_adopted_without_blocking(monkeypatch):
+@pytest.mark.parametrize("encoding", ["", "gzip"])
+def test_valid_remote_map_is_adopted(monkeypatch, encoding):
+    import gzip
     import io
-    import threading
 
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
     data = metadata._snapshot()
     data["openai/test-remote"] = {"supports_reasoning": True}
-    release = threading.Event()
+    body = json.dumps(data).encode()
+    response = io.BytesIO(gzip.compress(body) if encoding else body)
+    response.headers = {"Content-Encoding": encoding}
+    with patch.object(metadata.urllib.request, "urlopen", return_value=response):
+        assert metadata.model_info("openai-chat", "test-remote")["supports_reasoning"]
+    assert metadata.source_info()["source"] == "remote"
+
+
+def test_slow_remote_map_falls_back_for_the_whole_process(monkeypatch):
+    import io
+    import threading
+
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
+    monkeypatch.setattr(metadata, "_FETCH_WAIT", 0.05)
+    data = metadata._snapshot()
+    data["openai/test-remote"] = {"supports_reasoning": True}
+    release, finished = threading.Event(), threading.Event()
 
     def download(*args, **kwargs):
         release.wait(5)
+        finished.set()
         return io.BytesIO(json.dumps(data).encode())
 
     with patch.object(metadata.urllib.request, "urlopen", side_effect=download):
-        # The bundled snapshot answers while the download is still pending.
-        lm = dspy.LM("openai/test-remote", engine="lm15")
         assert metadata.model_info("openai-chat", "test-remote") == {}
-        assert not lm.supports_reasoning
-        assert metadata.source_info()["source"] == "local"
         release.set()
-        metadata._refresh_thread.join(5)
-    assert metadata.model_info("openai-chat", "test-remote")["supports_reasoning"]
-    assert lm.supports_reasoning  # capability hints follow the refreshed map
-    assert metadata.source_info()["source"] == "remote"
+        assert finished.wait(5)
+    # A download that finishes late never replaces the map chosen at first use.
+    assert metadata.model_info("openai-chat", "test-remote") == {}
+    assert metadata.source_info()["source"] == "local"
+    assert metadata.source_info()["fallback_reason"] == "TimeoutError"
 
 
 def answer(model, **usage):

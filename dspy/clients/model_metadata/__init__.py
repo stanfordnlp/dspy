@@ -1,8 +1,8 @@
 """Model metadata without an inference SDK dependency.
 
-On first use, serve the packaged snapshot and fetch the upstream map once in a
-background thread (five-second timeout), swapping it in when it validates. The
-first LM call therefore never waits on the network.
+Match the existing remote-first loading policy: once on first use, fetch the
+upstream map, waiting at most two seconds in total, otherwise use the packaged
+backup for the rest of the process. The map never changes after first use.
 LITELLM_LOCAL_MODEL_COST_MAP and LITELLM_MODEL_COST_MAP_URL retain their meaning.
 No persistent remote cache is introduced. Metadata is advisory, not routing.
 """
@@ -16,15 +16,18 @@ import os
 import re
 import threading
 import urllib.request
+import zlib
 from importlib.resources import files
 
 logger = logging.getLogger(__name__)
 _URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 _RESERVED = {"sample_spec", "fallback_generalizations"}
+_MAX_BYTES = 32 * 1024 * 1024
+# Total wait for the upstream map, DNS included. Gzip makes it ~0.4 MB.
+_FETCH_WAIT = 2.0
 _lock = threading.RLock()
 _data = None
 _source = {}
-_refresh_thread = None
 # model_info results for one map: (map, {(model, namespaces): entry}).
 _info_memo = (None, {})
 
@@ -45,8 +48,32 @@ async def apreload():
         await asyncio.to_thread(_load)
 
 
+def _fetch(url, local, outcome, done):
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "DSPy/model-metadata", "Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = response.read(_MAX_BYTES + 1)
+            encoding = (getattr(response, "headers", None) or {}).get("Content-Encoding", "")
+        if encoding == "gzip":
+            payload = zlib.decompressobj(wbits=31).decompress(payload, _MAX_BYTES + 1)
+        if len(payload) > _MAX_BYTES:
+            raise ValueError("metadata exceeds 32 MB")
+        if outcome.get("abandoned"):
+            return  # the caller already settled on the bundled snapshot
+        candidate = json.loads(payload)
+        if not isinstance(candidate, dict) or _count(candidate) < max(100, _count(local) * 0.5):
+            raise ValueError("metadata is empty or has shrunk unexpectedly")
+        if any(not isinstance(v, dict) for k, v in candidate.items() if k not in _RESERVED):
+            raise ValueError("model entries must be objects")
+        outcome["data"] = candidate
+    except Exception as exc:
+        outcome["error"] = exc
+    finally:
+        done.set()
+
+
 def _load():
-    global _data, _source, _refresh_thread
+    global _data, _source
     # The map is published only after it is fully built. Normal reads need
     # neither a network call nor a blocking lock after initialization.
     if _data is not None:
@@ -56,49 +83,35 @@ def _load():
             return _data
         local = _snapshot()
         forced = os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true"
-        _source = {"source": "local", "is_env_forced": forced, "fallback_reason": None,
-                   "snapshot_version": json.loads(files(__package__).joinpath("provenance.json").read_text())["version"]}
-        _data = local
+        url = os.getenv("LITELLM_MODEL_COST_MAP_URL", _URL)
+        data = local
+        reason = None
+        remote = False
         if not forced:
-            url = os.getenv("LITELLM_MODEL_COST_MAP_URL", _URL)
-            thread = threading.Thread(target=_refresh, args=(local, url), daemon=True,
-                                      name="dspy-model-metadata-refresh")
+            # A thread bounds the whole fetch; urlopen's timeout bounds each
+            # socket operation but not DNS or the total time.
+            outcome, done = {}, threading.Event()
             try:
-                thread.start()
-            except RuntimeError as exc:  # e.g. Pyodide, which cannot start threads
-                _source["fallback_reason"] = type(exc).__name__
+                threading.Thread(target=_fetch, args=(url, local, outcome, done), daemon=True,
+                                 name="dspy-model-metadata-fetch").start()
+            except RuntimeError:  # e.g. Pyodide, which cannot start threads
+                _fetch(url, local, outcome, done)
+            if not done.wait(_FETCH_WAIT):
+                outcome["abandoned"] = True
+                reason = "TimeoutError"
+            elif "data" in outcome:
+                data, remote = outcome["data"], True
             else:
-                _refresh_thread = thread
-        return local
-
-
-def _refresh(local, url):
-    """Fetch the upstream map and swap it in if ``local`` is still the published map."""
-    global _data, _source
-    try:
-        request = urllib.request.Request(url, headers={"User-Agent": "DSPy/model-metadata"})
-        with urllib.request.urlopen(request, timeout=5) as response:
-            payload = response.read(32 * 1024 * 1024 + 1)
-        if len(payload) > 32 * 1024 * 1024:
-            raise ValueError("metadata exceeds 32 MB")
-        candidate = json.loads(payload)
-        if not isinstance(candidate, dict) or _count(candidate) < max(100, _count(local) * 0.5):
-            raise ValueError("metadata is empty or has shrunk unexpectedly")
-        if any(not isinstance(v, dict) for k, v in candidate.items() if k not in _RESERVED):
-            raise ValueError("model entries must be objects")
-    except Exception as exc:
-        # The configured URL may contain credentials; do not log it or
-        # exceptions from the HTTP client verbatim.
-        reason = type(exc).__name__
-        logger.warning("Model metadata refresh failed (%s); using bundled snapshot.", reason)
-        with _lock:
-            if _data is local:
-                _source = {**_source, "fallback_reason": reason}
-        return
-    with _lock:
-        if _data is local:
-            _source = {**_source, "source": "remote"}
-            _data = candidate
+                reason = type(outcome["error"]).__name__
+            if reason is not None:
+                # The configured URL may contain credentials; do not log it or
+                # exceptions from the HTTP client verbatim.
+                logger.warning("Model metadata refresh failed (%s); using bundled snapshot.", reason)
+        _source = {"source": "remote" if remote else "local", "is_env_forced": forced,
+                   "fallback_reason": reason,
+                   "snapshot_version": json.loads(files(__package__).joinpath("provenance.json").read_text())["version"]}
+        _data = data
+        return data
 
 
 def source_info():
@@ -155,8 +168,8 @@ def model_info(provider, model, *, namespaces=None):
     if not names:
         return {}
     # Lookups for models missing from the map scan every entry, and pricing
-    # repeats them on each call. Results are kept per map, so a refreshed map
-    # starts empty.
+    # repeats them on each call. Results are kept for the loaded map object,
+    # so replacing the map (as tests do) starts over.
     owner, memo = _info_memo
     if owner is not data:
         owner, memo = data, {}

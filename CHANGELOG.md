@@ -40,7 +40,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Changed Defaults & Behavior
 
-- Model metadata (capabilities and cost estimates) now starts from the bundled LiteLLM snapshot and fetches the upstream map in a background thread, so the first LM call in a process no longer waits up to 5 seconds on the download. Calls made before the download finishes use the bundled snapshot; `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. ([#11204](https://github.com/stanfordnlp/dspy/pull/11204))
+- On first use, DSPy now requests the upstream LiteLLM model metadata map gzip-compressed (about 0.4 MB instead of 6.6 MB) and waits at most 2 seconds in total for it, DNS included. Previously the 5-second timeout applied to each socket operation, so a dropped connection cost 5 seconds and a slow link could take much longer. If the download doesn't finish in time, the bundled snapshot is used for the rest of the process, as it already was when the download failed. `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. ([#11204](https://github.com/stanfordnlp/dspy/pull/11204))
 
 ### Deprecations
 
