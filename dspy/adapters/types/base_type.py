@@ -1,4 +1,5 @@
 import dataclasses
+import itertools
 import json
 import re
 import secrets
@@ -23,8 +24,10 @@ _MARKER_PATTERN = re.compile(rf"{CUSTOM_TYPE_START_IDENTIFIER}(.*?){CUSTOM_TYPE_
 
 # While `render_with_part_tokens` runs, `serialize_model` puts a short token behind the marker instead of the
 # JSON-encoded parts (multi-MB for inline media), and `parts_from_text` swaps the parts back. Holds the
-# render's random nonce and its token -> parts table.
+# render's nonce (random per process, numbered per render) and its token -> parts table.
 _part_tokens: ContextVar[tuple[str, dict[str, tuple[Part, ...]]] | None] = ContextVar("dspy_part_tokens", default=None)
+_PROCESS_NONCE = str(secrets.randbits(64))
+_render_ids = itertools.count()
 
 
 class TypeFormatError(TypeError):
@@ -182,10 +185,10 @@ def parts_from_text(text: str) -> tuple[Part, ...]:
             continue
         values = _payload_values(chunk.strip()) if index % 2 else [chunk]
         for value in values:
-            if _is_part(value):
-                part = value
+            if isinstance(value, dict):
+                part = part_from_dict(value)
             else:
-                part = part_from_dict(value) if isinstance(value, dict) else TextPart(str(value))
+                part = value if not isinstance(value, str) and _is_part(value) else TextPart(str(value))
             # Only coalesce plain text; continuation metadata belongs to its original part.
             if (
                 merged
@@ -229,7 +232,7 @@ def render_with_part_tokens(render: Callable[[], _T]) -> _T:
     """
     if _part_tokens.get() is not None:
         return render()
-    nonce = str(secrets.randbits(64))
+    nonce = f"{_PROCESS_NONCE}.{next(_render_ids)}"
     parts_by_token: dict[str, tuple[Part, ...]] = {}
     reset = _part_tokens.set((nonce, parts_by_token))
     try:
