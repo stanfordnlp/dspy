@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- Model metadata (capabilities and cost estimates) now starts from the bundled LiteLLM snapshot and fetches the upstream map in a background thread, so the first LM call in a process no longer waits up to 5 seconds on the download. Calls made before the download finishes use the bundled snapshot; `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. (PR_LINK)
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))

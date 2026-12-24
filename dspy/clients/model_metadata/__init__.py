@@ -1,7 +1,8 @@
 """Model metadata without an inference SDK dependency.
 
-Match the existing remote-first loading policy: once on first use, fetch the
-upstream map with a five-second timeout, otherwise use the packaged backup.
+On first use, serve the packaged snapshot and fetch the upstream map once in a
+background thread (five-second timeout), swapping it in when it validates. The
+first LM call therefore never waits on the network.
 LITELLM_LOCAL_MODEL_COST_MAP and LITELLM_MODEL_COST_MAP_URL retain their meaning.
 No persistent remote cache is introduced. Metadata is advisory, not routing.
 """
@@ -23,6 +24,9 @@ _RESERVED = {"sample_spec", "fallback_generalizations"}
 _lock = threading.RLock()
 _data = None
 _source = {}
+_refresh_thread = None
+# model_info results for one map: (map, {(model, namespaces): entry}).
+_info_memo = (None, {})
 
 
 def _snapshot():
@@ -42,7 +46,7 @@ async def apreload():
 
 
 def _load():
-    global _data, _source
+    global _data, _source, _refresh_thread
     # The map is published only after it is fully built. Normal reads need
     # neither a network call nor a blocking lock after initialization.
     if _data is not None:
@@ -52,33 +56,49 @@ def _load():
             return _data
         local = _snapshot()
         forced = os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true"
-        url = os.getenv("LITELLM_MODEL_COST_MAP_URL", _URL)
-        data = local
-        reason = None
-        remote = False
-        if not forced:
-            try:
-                request = urllib.request.Request(url, headers={"User-Agent": "DSPy/model-metadata"})
-                with urllib.request.urlopen(request, timeout=5) as response:
-                    payload = response.read(32 * 1024 * 1024 + 1)
-                if len(payload) > 32 * 1024 * 1024:
-                    raise ValueError("metadata exceeds 32 MB")
-                candidate = json.loads(payload)
-                if not isinstance(candidate, dict) or _count(candidate) < max(100, _count(local) * 0.5):
-                    raise ValueError("metadata is empty or has shrunk unexpectedly")
-                if any(not isinstance(v, dict) for k, v in candidate.items() if k not in _RESERVED):
-                    raise ValueError("model entries must be objects")
-                data, remote = candidate, True
-            except Exception as exc:
-                # The configured URL may contain credentials; do not log it or
-                # exceptions from the HTTP client verbatim.
-                reason = type(exc).__name__
-                logger.warning("Model metadata refresh failed (%s); using bundled snapshot.", reason)
-        _source = {"source": "remote" if remote else "local", "is_env_forced": forced,
-                   "fallback_reason": reason,
+        _source = {"source": "local", "is_env_forced": forced, "fallback_reason": None,
                    "snapshot_version": json.loads(files(__package__).joinpath("provenance.json").read_text())["version"]}
-        _data = data
-        return data
+        _data = local
+        if not forced:
+            url = os.getenv("LITELLM_MODEL_COST_MAP_URL", _URL)
+            thread = threading.Thread(target=_refresh, args=(local, url), daemon=True,
+                                      name="dspy-model-metadata-refresh")
+            try:
+                thread.start()
+            except RuntimeError as exc:  # e.g. Pyodide, which cannot start threads
+                _source["fallback_reason"] = type(exc).__name__
+            else:
+                _refresh_thread = thread
+        return local
+
+
+def _refresh(local, url):
+    """Fetch the upstream map and swap it in if ``local`` is still the published map."""
+    global _data, _source
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "DSPy/model-metadata"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = response.read(32 * 1024 * 1024 + 1)
+        if len(payload) > 32 * 1024 * 1024:
+            raise ValueError("metadata exceeds 32 MB")
+        candidate = json.loads(payload)
+        if not isinstance(candidate, dict) or _count(candidate) < max(100, _count(local) * 0.5):
+            raise ValueError("metadata is empty or has shrunk unexpectedly")
+        if any(not isinstance(v, dict) for k, v in candidate.items() if k not in _RESERVED):
+            raise ValueError("model entries must be objects")
+    except Exception as exc:
+        # The configured URL may contain credentials; do not log it or
+        # exceptions from the HTTP client verbatim.
+        reason = type(exc).__name__
+        logger.warning("Model metadata refresh failed (%s); using bundled snapshot.", reason)
+        with _lock:
+            if _data is local:
+                _source = {**_source, "fallback_reason": reason}
+        return
+    with _lock:
+        if _data is local:
+            _source = {**_source, "source": "remote"}
+            _data = candidate
 
 
 def source_info():
@@ -129,10 +149,28 @@ def model_info(provider, model, *, namespaces=None):
     provider (its registration's ``metadata_namespaces``); an empty tuple
     reads nothing. Without it the provider's own namespace table applies.
     """
+    global _info_memo
     data = _load()
     names = tuple(namespaces) if namespaces is not None else _provider_names(provider)
     if not names:
         return {}
+    # Lookups for models missing from the map scan every entry, and pricing
+    # repeats them on each call. Results are kept per map, so a refreshed map
+    # starts empty.
+    owner, memo = _info_memo
+    if owner is not data:
+        owner, memo = data, {}
+        _info_memo = (owner, memo)
+    result = memo.get((model, names))
+    if result is None:
+        result = _model_info(data, model, names)
+        if len(memo) >= 1024:
+            memo.clear()
+        memo[model, names] = result
+    return copy.deepcopy(result)
+
+
+def _model_info(data, model, names):
     keys = [f"{name}/{model}" for name in names]
     bare = _entry(data, model)
     if isinstance(bare, dict) and bare.get("litellm_provider") in names:

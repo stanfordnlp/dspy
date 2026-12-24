@@ -112,6 +112,20 @@ def test_call_through_lm_client(benchmark, cached):
         assert benchmark(call).answer == "Paris"
 
 
+def test_call_uncatalogued_model_through_lm_client(benchmark):
+    # Pricing a model the metadata map doesn't list must not rescan the whole map on every call.
+    program = dspy.Predict("question -> answer")
+    lm = dspy.LM("openai/my-finetune", api_key="sk-test", cache=False)
+    reply = HttpResponse(200, "OK", [], RESPONSE_BODY.replace(b"gpt-4o-mini", b"my-finetune"))
+
+    def call():
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+            return program(question="What is the capital of France?")
+
+    with patch("dspy._vendor.lm15.providers.base.BaseProviderLM._send", return_value=reply):
+        assert benchmark(call).answer == "Paris"
+
+
 TOOL_CALL_BODY = b"""{"id": "r", "model": "gpt-4o-mini", "status": "completed", "output": [{"type": "function_call",
 "call_id": "c1", "name": "lookup", "arguments": "{\\"city\\": \\"Paris\\"}"}]}"""
 
