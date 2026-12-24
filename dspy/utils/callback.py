@@ -3,6 +3,8 @@ import inspect
 import logging
 import threading
 import uuid
+from collections.abc import Generator as _Generator
+from contextlib import contextmanager as _contextmanager
 from types import FunctionType
 from typing import Any, Callable, TypeVar, cast
 
@@ -374,47 +376,6 @@ def with_callbacks(fn: F) -> F:
     if getattr(fn, "__dspy_with_callbacks__", False):
         return fn
 
-    def _execute_start_callbacks(
-        instance: object,
-        fn: F,
-        call_id: str,
-        callbacks: list[BaseCallback],
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> None:
-        """Execute all start callbacks for a function call."""
-        # Keep the existing argument-binding behavior during this typing-only migration.
-        inputs = inspect.getcallargs(fn, instance, *args, **kwargs)  # ty: ignore[deprecated]
-        if "self" in inputs:
-            inputs.pop("self")
-        elif "instance" in inputs:
-            inputs.pop("instance")
-        for callback in callbacks:
-            try:
-                _get_on_start_handler(callback, instance, fn)(call_id=call_id, instance=instance, inputs=inputs)
-            except Exception as e:
-                logger.warning(f"Error when calling callback {callback}: {e}")
-
-    def _execute_end_callbacks(
-        instance: object,
-        fn: F,
-        call_id: str,
-        results: object,
-        exception: BaseException | None,
-        callbacks: list[BaseCallback],
-    ) -> None:
-        """Execute all end callbacks for a function call, in reverse order of the start callbacks."""
-        # Unwind like a stack so callbacks that set and reset contextvars restore them correctly.
-        for callback in reversed(callbacks):
-            try:
-                _get_on_end_handler(callback, instance, fn)(
-                    call_id=call_id,
-                    outputs=results,
-                    exception=exception,
-                )
-            except Exception as e:
-                logger.warning(f"Error when applying callback {callback}'s end handler on function {fn.__name__}: {e}.")
-
     if inspect.iscoroutinefunction(fn):
 
         @functools.wraps(fn)
@@ -423,25 +384,9 @@ def with_callbacks(fn: F) -> F:
             if not callbacks:
                 return await fn(instance, *args, **kwargs)
 
-            call_id = uuid.uuid4().hex
-
-            _execute_start_callbacks(instance, fn, call_id, callbacks, args, kwargs)
-
-            # Active ID must be set right before the function is called, not before calling the callbacks.
-            parent_call_id = callback_context.ACTIVE_CALL_ID.get()
-            callback_context.ACTIVE_CALL_ID.set(call_id)
-
-            results = None
-            exception = None
-            try:
-                results = await fn(instance, *args, **kwargs)
-                return results
-            except BaseException as e:
-                exception = e
-                raise
-            finally:
-                callback_context.ACTIVE_CALL_ID.set(parent_call_id)
-                _execute_end_callbacks(instance, fn, call_id, results, exception, callbacks)
+            with _callback_context(instance, fn, callbacks, args, kwargs) as end:
+                end["outputs"] = await fn(instance, *args, **kwargs)
+                return end["outputs"]
 
         # Both wrappers forward arguments and results unchanged. Preserve the full
         # callable type, including generic/overloaded methods and coroutine results.
@@ -456,25 +401,9 @@ def with_callbacks(fn: F) -> F:
             if not callbacks:
                 return fn(instance, *args, **kwargs)
 
-            call_id = uuid.uuid4().hex
-
-            _execute_start_callbacks(instance, fn, call_id, callbacks, args, kwargs)
-
-            # Active ID must be set right before the function is called, not before calling the callbacks.
-            parent_call_id = callback_context.ACTIVE_CALL_ID.get()
-            callback_context.ACTIVE_CALL_ID.set(call_id)
-
-            results = None
-            exception = None
-            try:
-                results = fn(instance, *args, **kwargs)
-                return results
-            except BaseException as e:
-                exception = e
-                raise
-            finally:
-                callback_context.ACTIVE_CALL_ID.set(parent_call_id)
-                _execute_end_callbacks(instance, fn, call_id, results, exception, callbacks)
+            with _callback_context(instance, fn, callbacks, args, kwargs) as end:
+                end["outputs"] = fn(instance, *args, **kwargs)
+                return end["outputs"]
 
         sync_wrapper.__dict__["__dspy_with_callbacks__"] = True
         return cast(F, sync_wrapper)
@@ -491,63 +420,87 @@ def _get_active_callbacks(instance: object) -> list[BaseCallback]:
     return callbacks
 
 
-def _get_on_start_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
-    """Selects the appropriate on_start handler of the callback based on the instance and function name."""
+@_contextmanager
+def _callback_context(
+    instance: object, fn: FunctionType, callbacks: list[BaseCallback], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> _Generator[dict[str, object], None, None]:
+    call_id = uuid.uuid4().hex
+    inputs = inspect.getcallargs(fn, instance, *args, **kwargs)  # ty: ignore[deprecated]
+    if "self" in inputs:
+        inputs.pop("self")
+    elif "instance" in inputs:
+        inputs.pop("instance")
+
+    try:
+        kind = _get_callback_kind(instance, fn)
+    except Exception as e:
+        # Report unsupported methods like handler failures, once per callback and phase.
+        kind = e
+
+    def _dispatch(phase: str, **payload: object) -> None:
+        # Unwind like a stack so callbacks that set and reset contextvars restore them correctly.
+        for callback in callbacks if phase == "start" else reversed(callbacks):
+            if isinstance(kind, Exception):
+                error = kind
+            else:
+                try:
+                    getattr(callback, f"on_{kind}_{phase}")(call_id=call_id, **payload)
+                    continue
+                except Exception as e:
+                    error = e
+            if phase == "start":
+                logger.warning(f"Error when calling callback {callback}: {error}")
+            else:
+                logger.warning(
+                    f"Error when applying callback {callback}'s end handler on function {fn.__name__}: {error}."
+                )
+
+    _dispatch("start", instance=instance, inputs=inputs)
+    end: dict[str, object] = {"outputs": None, "exception": None}
+    # Only the wrapped method sees the new ID, not the callbacks.
+    parent_call_id = callback_context.ACTIVE_CALL_ID.get()
+    callback_context.ACTIVE_CALL_ID.set(call_id)
+    try:
+        yield end
+    except BaseException as e:
+        end["exception"] = e
+        raise
+    finally:
+        callback_context.ACTIVE_CALL_ID.set(parent_call_id)
+        _dispatch("end", **end)
+
+
+def _get_callback_kind(instance: object, fn: FunctionType) -> str:
     from dspy.teleprompt.teleprompt import Teleprompter
 
     if isinstance(instance, dspy.BaseLM):
-        return callback.on_lm_start
+        return "lm"
     elif isinstance(instance, dspy.Evaluate):
-        return callback.on_evaluate_start
+        return "evaluate"
     elif isinstance(instance, dspy.CodeInterpreter):
-        return getattr(callback, f"on_interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}_start")
+        return f"interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}"
     elif isinstance(instance, Teleprompter):
-        return callback.on_compile_start
+        return "compile"
 
     if isinstance(instance, dspy.Adapter):
-        if fn.__name__ == "format":
-            return callback.on_adapter_format_start
-        elif fn.__name__ == "parse":
-            return callback.on_adapter_parse_start
-        else:
-            raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
+        if fn.__name__ in ("format", "parse"):
+            return f"adapter_{fn.__name__}"
+        raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
 
     if isinstance(instance, dspy.Tool):
-        return callback.on_tool_start
+        return "tool"
 
     if isinstance(instance, dspy.Embedder):
-        return callback.on_embedding_start
+        return "embedding"
 
     # We treat everything else as a module.
-    return callback.on_module_start
+    return "module"
+
+
+# Older cloudpickled wrappers reference these helpers by name.
+def _get_on_start_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
+    return getattr(callback, f"on_{_get_callback_kind(instance, fn)}_start")
 
 
 def _get_on_end_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
-    """Selects the appropriate on_end handler of the callback based on the instance and function name."""
-    from dspy.teleprompt.teleprompt import Teleprompter
-
-    if isinstance(instance, dspy.BaseLM):
-        return callback.on_lm_end
-    elif isinstance(instance, dspy.Evaluate):
-        return callback.on_evaluate_end
-    elif isinstance(instance, dspy.CodeInterpreter):
-        return getattr(callback, f"on_interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}_end")
-    elif isinstance(instance, Teleprompter):
-        return callback.on_compile_end
-
-    if isinstance(instance, (dspy.Adapter)):
-        if fn.__name__ == "format":
-            return callback.on_adapter_format_end
-        elif fn.__name__ == "parse":
-            return callback.on_adapter_parse_end
-        else:
-            raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
-
-    if isinstance(instance, dspy.Tool):
-        return callback.on_tool_end
-
-    if isinstance(instance, dspy.Embedder):
-        return callback.on_embedding_end
-
-    # We treat everything else as a module.
-    return callback.on_module_end
+    return getattr(callback, f"on_{_get_callback_kind(instance, fn)}_end")
