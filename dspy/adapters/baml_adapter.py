@@ -9,8 +9,8 @@ from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
+from dspy.adapters.chat_adapter import _field_header
 from dspy.adapters.json_adapter import JSONAdapter
-from dspy.adapters.utils import format_field_value as original_format_field_value
 from dspy.signatures.signature import Signature
 
 # Changing the comment symbol to Python's # rather than other languages' // seems to help
@@ -233,7 +233,7 @@ class BAMLAdapter(JSONAdapter):
         # Add input structure section
         if signature.input_fields:
             for name in signature.input_fields.keys():
-                sections.append(f"[[ ## {name} ## ]]")
+                sections.append(_field_header(name))
                 sections.append(f"{{{name}}}")
                 sections.append("")  # Empty line after each input
 
@@ -241,7 +241,7 @@ class BAMLAdapter(JSONAdapter):
         if signature.output_fields:
             for name, field in signature.output_fields.items():
                 field_type = field.annotation
-                sections.append(f"[[ ## {name} ## ]]")
+                sections.append(_field_header(name))
                 sections.append(f"Output field `{name}` should be of type: {_render_type_str(field_type, indent=0)}\n")
 
         # Add completed section
@@ -258,24 +258,10 @@ class BAMLAdapter(JSONAdapter):
         main_request: bool = False,
     ) -> str:
         """Overrides the base method to render Pydantic input instances as clean JSON."""
-        messages = [prefix]
-        for key, field_info in signature.input_fields.items():
-            if key in inputs:
-                value = inputs.get(key)
-                formatted_value = ""
-                if isinstance(value, BaseModel):
-                    # Use clean, indented JSON for Pydantic instances
-                    formatted_value = value.model_dump_json(indent=2, by_alias=True)
-                else:
-                    # Fallback to the original dspy formatter for other types
-                    formatted_value = original_format_field_value(field_info=field_info, value=value)
-
-                messages.append(f"[[ ## {key} ## ]]\n{formatted_value}")
-
-        if main_request:
-            output_requirements = self.user_message_output_requirements(signature)
-            if output_requirements is not None:
-                messages.append(output_requirements)
-
-        messages.append(suffix)
-        return "\n\n".join(m for m in messages if m).strip()
+        input_fields = signature.input_fields
+        inputs = {
+            key: value.model_dump_json(indent=2, by_alias=True) if isinstance(value, BaseModel) else value
+            for key, value in inputs.items()
+            if key in input_fields
+        }
+        return super().format_user_message_content(signature, inputs, prefix, suffix, main_request)
