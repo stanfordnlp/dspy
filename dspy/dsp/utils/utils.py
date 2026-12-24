@@ -83,13 +83,15 @@ def batch(group, bsize, provide_offset=False):
     
     Args:
         group: List to batch.
-        bsize: Maximum size of each batch.
+        bsize: Maximum size of each batch (must be > 0).
         provide_offset: If True, yield (offset, batch) tuples. If False,
                       yield just the batch (default: False).
     
     Yields:
         Batches of the input list, each up to bsize elements.
     """
+    if bsize <= 0:
+        raise ValueError(f"bsize must be a positive integer, got {bsize!r}")
     offset = 0
     while offset < len(group):
         batch_data = group[offset : offset + bsize]
