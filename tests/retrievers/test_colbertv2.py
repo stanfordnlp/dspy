@@ -2,7 +2,19 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import dspy
 from dspy.dsp.colbertv2 import colbertv2_get_request_v2, colbertv2_post_request_v2
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_colbertv2_caches_query_once(method):
+    retriever = dspy.ColBERTv2(url="http://test", post_requests=method == "post")
+    with patch(f"dspy.dsp.colbertv2.requests.{method}") as request:
+        request.return_value.json.return_value = {"topk": [{"text": "doc1"}]}
+        assert retriever("query", k=1)[0].text == "doc1"
+        assert retriever("query", k=1)[0].text == "doc1"
+        request.assert_called_once()
+        assert len(dspy.cache.memory_cache) == 1
 
 
 def test_get_request_raises_on_server_error():

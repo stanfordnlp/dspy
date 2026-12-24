@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Breaking Changes
+
+- Removed undocumented `dspy.dsp` helpers: `timestamp`, `file_tqdm`, `create_directory`, `batch`, `dotdict_lax`, `flatten`, `zipstar`, `zip_first`, `int_or_float`, `groupby_first_item`, `process_grouped_by_first_item`, `grouper`, `lengths2offsets`, `NullContextManager`, `load_batch_backgrounds`, `locate_answers`, `strip_accents`, unused `Tokens` annotation and slicing methods, `Tokenizer.shutdown`, `ColBERTv2RetrieverLocal`, `ColBERTv2RerankerLocal`, and `colbertv2_{get,post}_request_v2_wrapped`. For hosted retrieval, use `dspy.ColBERTv2(url)(query, k=k)` instead of the request wrappers.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
