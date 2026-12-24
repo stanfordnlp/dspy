@@ -1,5 +1,4 @@
 import contextlib
-import copy
 import logging
 import signal
 import sys
@@ -156,8 +155,8 @@ class ParallelExecutor:
             original = thread_local_overrides.get()
             new_overrides = {**original, **parent_overrides}
             if new_overrides.get("usage_tracker"):
-                # Usage tracker needs to be deep copied across threads so that each thread tracks its own usage
-                new_overrides["usage_tracker"] = copy.deepcopy(new_overrides["usage_tracker"])
+                # Each thread tracks its own usage in a copy of the parent's tracker, copied lazily on first read
+                new_overrides["usage_tracker"] = new_overrides["usage_tracker"]._fork()
             token = thread_local_overrides.set(new_overrides)
 
             try:

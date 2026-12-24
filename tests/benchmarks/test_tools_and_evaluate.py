@@ -99,6 +99,27 @@ def test_evaluate_100_examples(benchmark):
     assert benchmark(run).score == 100.0
 
 
+def test_evaluate_threads_inside_track_usage(benchmark):
+    # Each worker gets its own copy of the enclosing tracker, which already holds earlier usage.
+    devset = [dspy.Example(question=f"Question {i}?", answer="Paris").with_inputs("question") for i in range(100)]
+    program = dspy.Predict("question -> answer")
+    lm = cycling_lm([{"answer": "Paris"}])
+    evaluate = dspy.Evaluate(
+        devset=devset,
+        metric=lambda example, prediction, trace=None: example.answer == prediction.answer,
+        num_threads=2,
+        display_progress=False,
+    )
+
+    def run():
+        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()), dspy.track_usage() as tracker:
+            for _ in range(1000):
+                tracker.add_usage("openai/gpt-4o-mini", {"prompt_tokens": 10, "completion_tokens": 5})
+            return evaluate(program)
+
+    assert benchmark(run).score == 100.0
+
+
 def test_evaluate_local_batch(benchmark):
     # Keep each prediction cheap so the cost of tracking progress is visible.
     class Parity(dspy.Module):
