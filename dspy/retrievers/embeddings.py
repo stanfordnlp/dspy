@@ -10,6 +10,10 @@ from dspy.utils.unbatchify import Unbatchify
 
 np = require("numpy")
 
+# How long a search waits for concurrent queries to join its batch. Concurrent callers arrive within a millisecond or
+# two, so a short window still fills batches under load without adding Unbatchify's 100 ms default to every query.
+_SEARCH_BATCH_WAIT_SECONDS = 0.002
+
 
 class Embeddings:
     """DSPy Embeddings retriever.
@@ -41,7 +45,7 @@ class Embeddings:
         self.corpus_embeddings = self._normalize(self.corpus_embeddings) if self.normalize else self.corpus_embeddings
 
         self.index = self._build_faiss() if len(corpus) >= brute_force_threshold else None
-        self.search_fn = Unbatchify(self._batch_forward)
+        self.search_fn = Unbatchify(self._batch_forward, max_wait_time=_SEARCH_BATCH_WAIT_SECONDS)
 
     @with_callbacks
     def __call__(self, query: str):
@@ -244,7 +248,7 @@ class Embeddings:
         # Create a minimal instance without triggering embedding computation
         instance = cls.__new__(cls)
         # Initialize the search function (required since we bypassed __init__)
-        instance.search_fn = Unbatchify(instance._batch_forward)
+        instance.search_fn = Unbatchify(instance._batch_forward, max_wait_time=_SEARCH_BATCH_WAIT_SECONDS)
         instance.load(path, embedder)
         return instance
 
