@@ -1,11 +1,11 @@
 import asyncio
-import concurrent.futures
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from dspy.dsp.utils.settings import settings
 from dspy.utils.callback import BaseCallback
 from dspy.utils.lazy_import import require
+from dspy.utils.syncify import run_async
 
 if TYPE_CHECKING:
     from dspy.signatures.signature import Signature
@@ -39,27 +39,11 @@ class StatusMessage:
 def sync_send_to_stream(stream, message):
     """Send message to stream in a sync context, regardless of event loop state."""
 
-    async def _send():
-        await stream.send(message)
-
     try:
         asyncio.get_running_loop()
-
-        # If we're in an event loop, offload to a new thread with its own event loop
-        def run_in_new_loop():
-            new_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(new_loop)
-            try:
-                return new_loop.run_until_complete(_send())
-            finally:
-                new_loop.close()
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(run_in_new_loop)
-            return future.result()
     except RuntimeError:
-        # Not in an event loop, safe to use a new event loop in this thread
-        return anyio.from_thread.run(_send)
+        return anyio.from_thread.run(stream.send, message)
+    return run_async(stream.send(message))
 
 
 class StatusMessageProvider:

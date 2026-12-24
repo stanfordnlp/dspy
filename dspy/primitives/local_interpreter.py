@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import contextvars
 import inspect
 import json
 import keyword
@@ -21,27 +19,7 @@ from typing import Any, NoReturn
 
 from dspy.primitives.code_interpreter import CodeExecutionError, CodeInterpreterError, FinalOutput
 from dspy.utils.callback import BaseCallback, with_callbacks
-
-
-def _run_in_thread(function: Callable[[], Any]) -> Future[Any]:
-    outcome = Future()
-
-    def run() -> None:
-        try:
-            outcome.set_result(function())
-        except BaseException as exc:
-            outcome.set_exception(exc)
-
-    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
-    return outcome
-
-
-def _await_in_sync(awaitable: Any) -> Any:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(awaitable)
-    return _run_in_thread(lambda: asyncio.run(awaitable)).result()
+from dspy.utils.syncify import _run_in_thread, run_async
 
 
 class LocalInterpreter:
@@ -214,7 +192,7 @@ class LocalInterpreter:
         if tool_name not in self.tools:
             raise CodeInterpreterError(f"Unknown tool: {tool_name}")
         result = self.tools[tool_name](*args, **kwargs)
-        return _await_in_sync(result) if inspect.isawaitable(result) else result
+        return run_async(result) if inspect.isawaitable(result) else result
 
     def _handle_tool(self, request: dict[str, Any], process: subprocess.Popen[str]) -> None:
         try:

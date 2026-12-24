@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 import dspy
 
 
@@ -12,6 +14,19 @@ def test_syncify_in_place():
     sync_program = dspy.syncify(MyProgram())
     assert sync_program(1) == 2
     assert sync_program(2) == 3
+
+
+@pytest.mark.anyio
+async def test_syncify_preserves_context_inside_running_loop():
+    class MyProgram(dspy.Module):
+        async def aforward(self):
+            await asyncio.sleep(0)
+            return dspy.settings.lm
+
+    sync_program = dspy.syncify(MyProgram())
+    lm = dspy.utils.DummyLM([])
+    with dspy.context(lm=lm):
+        assert sync_program() is lm
 
 
 def test_syncify_with_wrapper():
