@@ -168,7 +168,7 @@ def zip_first(list1, list2):
 
 
 def int_or_float(val):
-    if "." in val:
+    if "." in val or "e" in val.lower():
         return float(val)
 
     return int(val)
