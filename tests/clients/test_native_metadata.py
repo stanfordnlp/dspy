@@ -201,11 +201,14 @@ def test_valid_remote_map_is_adopted_without_blocking(monkeypatch):
 
     with patch.object(metadata.urllib.request, "urlopen", side_effect=download):
         # The bundled snapshot answers while the download is still pending.
+        lm = dspy.LM("openai/test-remote", engine="lm15")
         assert metadata.model_info("openai-chat", "test-remote") == {}
+        assert not lm.supports_reasoning
         assert metadata.source_info()["source"] == "local"
         release.set()
         metadata._refresh_thread.join(5)
     assert metadata.model_info("openai-chat", "test-remote")["supports_reasoning"]
+    assert lm.supports_reasoning  # capability hints follow the refreshed map
     assert metadata.source_info()["source"] == "remote"
 
 
