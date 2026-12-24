@@ -298,9 +298,11 @@ concurrent.futures.ThreadPoolExecutor = InlineExecutor
 del InlineExecutor
 `);
   }
-  // Snapshot build mode runs no sandboxed code either: it imports dspy, writes the sandbox's memory, and exits.
+  // Snapshot build mode runs no sandboxed code either: it imports dspy and the module RLM and Flex bootstrap the
+  // sandbox with (~0.85 s to import), writes the sandbox's memory, and exits.
   if (snapshotTarget) {
     pyodide.pyimport("dspy");
+    pyodide.pyimport("dspy.primitives.sandbox_guest");
     pyodide.runPython(`import sys; sys.__dspy_layout = ${JSON.stringify(layout)}`);
     for (const key of Object.keys(pyodide.loadedPackages)) delete pyodide.loadedPackages[key]; // must be empty in it
     Deno.writeFileSync(snapshotTarget, pyodide.makeMemorySnapshot());
