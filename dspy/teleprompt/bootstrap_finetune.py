@@ -271,14 +271,6 @@ def assert_all_predictors_have_lms(program: Module, role: str = "program") -> No
         )
 
 
-def copy_program_with_lms(program: Module) -> Module:
-    pred_lms = [pred.lm for pred in program.predictors()]
-    program = program.deepcopy()
-    for ind, pred in enumerate(program.predictors()):
-        pred.lm = pred_lms[ind]
-    return program
-
-
 def prepare_student(student: Module) -> Module:
     if getattr(student, "_compiled", False):
         raise ValueError("The student program should not be compiled.")

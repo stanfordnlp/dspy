@@ -13,7 +13,6 @@ MAX_HISTORY_SIZE = 10_000
 GLOBAL_HISTORY = []
 LM_CLASS_STATE_KEY = "_dspy_lm_class"
 _BUILTIN_LM_CLASS_PATH = "dspy.clients.lm.LM"
-_MIGRATION_GUIDE = "https://dspy.ai/community/normalized-lm-api-migration/"
 
 
 def record_history(client, entry):
