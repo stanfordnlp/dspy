@@ -129,7 +129,7 @@ async def test_predict_native_boxes_evidence_images_and_cache(asynchronous, mixe
         })
     wire_response = {"model": "jev-1.14.0", "answers": answers, "usage": {"input_tokens": 31, "output_tokens": 8}}
     transport = FakeTransport([DualResponse(200, json.dumps(wire_response).encode())])
-    monkeypatch.setattr("dspy.clients.execution.RouterConfig", lambda **kwargs: lm15.RouterConfig(**{**kwargs, "transport": transport}))
+    monkeypatch.setattr("dspy.clients.execution.RouterConfig", lambda **kwargs: lm15.RouterConfig(**{**kwargs, "max_connections": None, "transport": transport}))
     lm = dspy.LM("typesafe:jev-1.14.0", engine="lm15", api_key="test", num_retries=0)
     image = dspy.Image(Image.new("RGB", (320, 280), "red"))
     predict = dspy.Predict(signature)
@@ -197,7 +197,7 @@ async def test_native_state_serializes_inputs_and_demos(media_location, asynchro
         demo["metadata"]["photos"] = [{"image": image}]
     response = {"model": "jev-1.14.0", "answers": {"box": {"type": "box", "box": EDGES, "confidence": 0.8}}}
     transport = FakeTransport([DualResponse(200, json.dumps(response).encode())])
-    monkeypatch.setattr("dspy.clients.execution.RouterConfig", lambda **kwargs: lm15.RouterConfig(**{**kwargs, "transport": transport}))
+    monkeypatch.setattr("dspy.clients.execution.RouterConfig", lambda **kwargs: lm15.RouterConfig(**{**kwargs, "max_connections": None, "transport": transport}))
     lm = dspy.LM("typesafe:jev-1.14.0", engine="lm15", api_key="test", cache=False, num_retries=0)
     predict = dspy.Predict(signature)
     predict.demos = [dspy.Example(**demo)]
@@ -232,7 +232,7 @@ def test_unsupported_native_outputs_are_refused(annotation, monkeypatch):
     from dspy._vendor.lm15.testing import FakeTransport
 
     transport = FakeTransport([])
-    monkeypatch.setattr("dspy.clients.execution.RouterConfig", lambda **kwargs: lm15.RouterConfig(**{**kwargs, "transport": transport}))
+    monkeypatch.setattr("dspy.clients.execution.RouterConfig", lambda **kwargs: lm15.RouterConfig(**{**kwargs, "max_connections": None, "transport": transport}))
     signature = Locate.with_updated_fields("box", type_=annotation)
     lm = dspy.LM("typesafe:jev-1.14.0", engine="lm15", api_key="test", cache=False, num_retries=0)
     try:

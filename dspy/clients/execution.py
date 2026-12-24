@@ -30,7 +30,7 @@ from dspy.dsp.utils.settings import settings
 from dspy.lm15 import ProviderError, Request, Response, RouterConfig, StreamAssemblyError, UnsupportedFeatureError
 from dspy.utils.exceptions import LMConfigurationError, LMUnsupportedFeatureError, is_retryable_lm_error
 
-IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url"]
+IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url", "max_connections"]
 _MESSAGES_REMOVED = (
     "lm(messages=[...]) was removed in DSPy 3.5. Build a dspy.lm15.Request with Message objects "
     "(system text goes in Request.system) and call lm(request); it returns an lm15 Response. "
@@ -181,6 +181,26 @@ def _declared_fallback(lm, binding, resolution, clients):
     return f"{door}/{resolution.model}", options
 
 
+def _default_max_connections():
+    """The native pool size when the LM sets none.
+
+    lm15's own default (100) queued every call past the 100th behind a busy
+    connection, so a 1024-thread Evaluate ran 100 calls at a time. Use the
+    OpenAI SDK's 1000, but at most half the open-file limit: the pool keeps
+    idle sockets open, and a pool larger than the limit leaves the process
+    unable to open files after a wide burst (macOS defaults to 256).
+    """
+    try:
+        import resource
+
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, OSError, ValueError):
+        return 1000
+    if soft == resource.RLIM_INFINITY:
+        return 1000
+    return max(100, min(1000, soft // 2))
+
+
 def _engine(lm, call, asynchronous):
     # Setup is outside the retry loop. Routing refusals need the same public
     # error projection as engine-call failures.
@@ -213,10 +233,12 @@ def _select_engine(lm, call, asynchronous):
                 "the LiteLLM compatibility engine has no prompt-cache bridge.", model=lm.model,
             )
         cls = AsyncLiteLLMEngine if asynchronous else LiteLLMEngine
+        # max_connections sizes the native pool; LiteLLM manages its own pools.
+        options = {key: value for key, value in clients.items() if key != "max_connections"}
         if binding is not None:
-            wire_model, options = _declared_fallback(lm, binding, resolution, clients)
+            wire_model, options = _declared_fallback(lm, binding, resolution, options)
             return cls(model_type=selection.model_type, wire_model=wire_model, **options), resolution.provider
-        return cls(model_type=selection.model_type, wire_model=compatibility_model(lm, selection), **clients), None
+        return cls(model_type=selection.model_type, wire_model=compatibility_model(lm, selection), **options), None
 
     if not selection.native:
         return compatibility_engine()
@@ -235,8 +257,11 @@ def _select_engine(lm, call, asynchronous):
             provider = resolution.provider
             api_keys = {provider: clients["api_key"]} if "api_key" in clients else None
             url = clients.get("api_base") or clients.get("base_url")
+            max_connections = clients.get("max_connections")
+            if max_connections is None:
+                max_connections = _default_max_connections()
             config = RouterConfig(api_keys=api_keys, base_urls={provider: url} if url else None, timeouts=timeouts,
-                                  providers=_definitions(lm._providers))
+                                  max_connections=max_connections, providers=_definitions(lm._providers))
             cls = AsyncLM15Engine if asynchronous else LM15Engine
             backend = cls(config, model_type=lm.model_type)
             lm._engine_store[key] = backend

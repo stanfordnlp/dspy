@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- The native lm15 engine now keeps up to 1000 connections in flight per LM, and per event loop for async calls (half the process's open-file limit if that is lower, but at least 100), instead of lm15's 100. Evaluations and async batches wider than 100 no longer queue behind the 100th connection, so more requests reach the provider at once; lower `num_threads` or set `max_connections` if your provider rate-limits that concurrency. `dspy.LM(..., max_connections=N)` now sets the native pool size. Before, it moved calls to the LiteLLM engine and sent `max_connections` to the provider as a request parameter; LiteLLM now ignores it. A custom engine refuses it like other client settings, and it no longer affects response cache keys.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))

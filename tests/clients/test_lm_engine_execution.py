@@ -46,7 +46,8 @@ def native_transport(monkeypatch, responses):
 
     transport = FakeTransport(responses)
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(
-        **{**kwargs, "api_keys": {"openai-chat": "fake", **(kwargs.get("api_keys") or {})}, "transport": transport},
+        **{**kwargs, "max_connections": None, "api_keys": {"openai-chat": "fake", **(kwargs.get("api_keys") or {})},
+           "transport": transport},
     ))
     return transport
 

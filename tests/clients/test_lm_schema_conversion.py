@@ -241,7 +241,7 @@ async def test_native_anthropic_preserves_provider_thinking_controls(asynchronou
            "usage": {"input_tokens": 3, "output_tokens": 1}}
     transport = FakeTransport([DualResponse(status=200, body=json.dumps(raw).encode())])
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(
-        **{**kwargs, "api_keys": {"anthropic": "test"}, "transport": transport},
+        **{**kwargs, "max_connections": None, "api_keys": {"anthropic": "test"}, "transport": transport},
     ))
     lm = dspy.LM("anthropic/claude-sonnet-4-5", engine=engine, cache=False, num_retries=0, max_tokens=4096)
     request = build_request(lm, "hello", {"thinking": thinking})
@@ -332,7 +332,7 @@ async def test_native_claude_summary_reaches_predict(asynchronous, monkeypatch):
                 "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 7},
             }).encode())
 
-    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(**{**kwargs, "transport": Transport()}))
+    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(**{**kwargs, "max_connections": None, "transport": Transport()}))
     lm = dspy.LM("anthropic:claude-sonnet-5", engine="lm15", api_key="fake", cache=False, num_retries=0)
     try:
         with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):

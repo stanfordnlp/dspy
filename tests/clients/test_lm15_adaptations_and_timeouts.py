@@ -101,6 +101,25 @@ def test_different_timeouts_get_different_engines_and_close_releases_them():
     assert fast.router._transport is None and slow.router._transport is None
 
 
+def test_max_connections_sizes_the_native_pool_and_is_not_sent_to_the_provider(monkeypatch):
+    import resource
+
+    lm = dspy.LM("openai/gpt-4o", max_connections=500, api_key="k", cache=False)
+    assert select_backend(lm).native
+    call = prepare(lm, "hello", {})
+    assert call.request.config.extensions is None
+    wide, _ = _engine(lm, call, False)
+    assert wide.router._shared_transport().max_connections == 500
+    # The default stays within half the open-file limit (idle sockets stay open).
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (1024, 4096))
+    default, _ = _engine(lm.copy(max_connections=None), call, False)
+    assert default.router._shared_transport().max_connections == 512
+    # LiteLLM owns its pools: a setting that falls back drops the pool size.
+    compat, _ = _engine(lm.copy(headers={"x": "y"}), call, False)
+    assert "max_connections" not in compat.client_options
+    lm.close()
+
+
 # ─── unrepresentable requests are refused before I/O ────────────────
 
 def test_auto_engine_refuses_unrepresentable_tool_result_images_before_io(monkeypatch):
@@ -109,7 +128,7 @@ def test_auto_engine_refuses_unrepresentable_tool_result_images_before_io(monkey
 
     transport = FakeTransport([])
     router_config = dspy.lm15.RouterConfig
-    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: router_config(**{**kwargs, "transport": transport}))
+    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: router_config(**{**kwargs, "max_connections": None, "transport": transport}))
     lm = dspy.LM("openai/gpt-4o", model_type="chat", api_key="k", cache=False)
     # An image inside a tool result has no slot on the Chat Completions wire:
     # neither native nor compatibility serialization can roundtrip this data.
@@ -154,7 +173,7 @@ def test_history_entry_records_adaptations(monkeypatch):
 
     transport = FakeTransport([_wire()])
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(
-        **{**{k: v for k, v in kwargs.items() if k != "timeouts"}, "api_keys": {"openai-chat": "fake"}, "transport": transport},
+        **{**{k: v for k, v in kwargs.items() if k not in ("timeouts", "max_connections")}, "api_keys": {"openai-chat": "fake"}, "transport": transport},
     ))
     lm = dspy.LM("openai/gpt-4o-mini", model_type="chat", cache=False)
     assert lm("hello", top_k=3) == ["hello"]
@@ -222,7 +241,7 @@ def test_stop_word_split_across_stream_chunks_is_honoured(monkeypatch):
     frames.append('event: response.completed\ndata: {"type":"response.completed","response":{"id":"r","model":"gpt-5","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":9}}}\n\n')
     transport = FakeTransport([FakeResponse(status=200, body="".join(frames).encode())])
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(
-        **{**{k: v for k, v in kwargs.items() if k != "timeouts"}, "api_keys": {"openai": "fake"}, "transport": transport},
+        **{**{k: v for k, v in kwargs.items() if k not in ("timeouts", "max_connections")}, "api_keys": {"openai": "fake"}, "transport": transport},
     ))
     lm = dspy.LM("openai/gpt-5", model_type="responses", cache=False)
     outputs = lm("hello", stop=["STOP"])
@@ -257,7 +276,7 @@ def test_stop_word_spanning_two_text_parts_is_honoured(monkeypatch):
     ]
     transport = FakeTransport([FakeResponse(status=200, body="".join(frames).encode())])
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(
-        **{**{k: v for k, v in kwargs.items() if k != "timeouts"}, "api_keys": {"openai": "fake"}, "transport": transport},
+        **{**{k: v for k, v in kwargs.items() if k not in ("timeouts", "max_connections")}, "api_keys": {"openai": "fake"}, "transport": transport},
     ))
     lm = dspy.LM("openai/gpt-5", model_type="responses", cache=False)
     assert lm("hello", stop=["STOP"])[0]["text"] == "alpha "

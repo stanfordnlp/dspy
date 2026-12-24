@@ -225,7 +225,7 @@ async def test_chain_of_thought_respects_provider_thinking(thinking, reasoning, 
            "content": content, "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 5}}
     transport = FakeTransport([DualResponse(status=200, body=json.dumps(raw).encode())])
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(
-        **{**kwargs, "api_keys": {"anthropic": "test"}, "transport": transport},
+        **{**kwargs, "max_connections": None, "api_keys": {"anthropic": "test"}, "transport": transport},
     ))
     default = {"type": "enabled", "budget_tokens": 1024} if disabled else {"type": "disabled"}
     lm = dspy.LM("anthropic/claude-sonnet-4-5", engine="lm15", cache=False, num_retries=0,
