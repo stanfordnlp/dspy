@@ -110,6 +110,9 @@ class History(pydantic.BaseModel):
         History owns event dispatch and conversation ordering. REPL events own their action/observation
         representation; the adapter only renders fields and does not inspect their serialized layout.
         """
+        if not self.messages:
+            return []
+
         from dspy._vendor.lm15.serde import continuation_from_dict
         from dspy._vendor.lm15.types import tool_result
         from dspy.adapters.base import (
