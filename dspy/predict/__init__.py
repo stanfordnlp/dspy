@@ -30,6 +30,6 @@ __all__, __getattr__, __dir__ = exports(
         "dspy.predict.refine": "Refine",
         "dspy.predict.rlm": "RLM",
     },
-    submodules="aggregation avatar best_of_n chain_of_thought flex knn multi_chain_comparison parallel parameter "
+    submodules="aggregation best_of_n chain_of_thought flex knn multi_chain_comparison parallel parameter "
     "predict react react_v2 refine rlm",
 )
