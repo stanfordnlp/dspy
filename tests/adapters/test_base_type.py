@@ -72,3 +72,19 @@ def test_custom_input_preserves_text_continuation():
         assert dspy.Predict(QA)(context=Annotated()).answer == "ok"
 
     assert source in lm.history[0]["request"].messages[-1].parts
+
+
+def test_format_places_media_parts_and_keeps_assistant_text():
+    image = dspy.Image("data:image/png;base64,iVBORw0KGgo=")
+
+    class Draw(dspy.Signature):
+        references: list[dspy.Image] = dspy.InputField()
+        drawing: dspy.Image = dspy.OutputField()
+
+    demo = dspy.Example(references=[image], drawing=image).with_inputs("references")
+    for adapter in (dspy.ChatAdapter(), dspy.XMLAdapter()):
+        user_demo, assistant_demo, user = adapter.format(Draw, [demo], {"references": [image, image]}).messages
+        assert user_demo.parts.count(image.format()[0]) == 1
+        assert user.parts.count(image.format()[0]) == 2
+        # Assistant text is not split into parts, so it carries the marker-wrapped JSON payload.
+        assert str(image) in assistant_demo.parts[0].text

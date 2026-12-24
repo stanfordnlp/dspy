@@ -3,7 +3,7 @@ import logging
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Any, get_args, get_origin
 
 # Initialize lm15 before its submodules when clients and adapters load concurrently.
@@ -12,7 +12,7 @@ from dspy._vendor.lm15.providers.common import MEDIA_KINDS
 from dspy._vendor.lm15.serde import continuation_to_dict
 from dspy._vendor.lm15.types import Part, ToolResultPart
 from dspy.adapters.types import History, Type
-from dspy.adapters.types.base_type import CUSTOM_TYPE_START_IDENTIFIER, parts_from_text
+from dspy.adapters.types.base_type import CUSTOM_TYPE_START_IDENTIFIER, parts_from_text, render_with_part_tokens
 from dspy.adapters.types.citation import Citations
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import Tool, ToolCalls
@@ -92,6 +92,16 @@ class Prompt:
 
     def __post_init__(self):
         object.__setattr__(self, "messages", tuple(self.messages))
+
+
+def _with_part_tokens(format_fn):
+    """Render `format` with content parts passed through the prompt text as tokens instead of their JSON."""
+
+    @wraps(format_fn)
+    def format(self, signature, demos, inputs):
+        return render_with_part_tokens(lambda: format_fn(self, signature, demos, inputs))
+
+    return format
 
 
 def user_message(text: str) -> Message:
@@ -371,6 +381,7 @@ class Adapter:
         responses = [await lm.acall(candidate, **options) for candidate, options in _candidate_calls(lm, lm_kwargs, request)]
         return self._call_postprocess(processed_signature, signature, responses)
 
+    @_with_part_tokens
     def format(
         self,
         signature: type[Signature],
