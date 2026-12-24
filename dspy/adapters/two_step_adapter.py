@@ -1,7 +1,7 @@
 import warnings
 from typing import Any
 
-from dspy.adapters.base import Adapter, Prompt, response_text, user_message
+from dspy.adapters.base import Adapter, Prompt, _with_part_tokens, response_text, user_message
 from dspy.adapters.chat_adapter import ChatAdapter
 from dspy.adapters.types import ToolCalls
 from dspy.adapters.utils import get_field_description_string
@@ -57,6 +57,7 @@ class TwoStepAdapter(Adapter):
             raise ValueError("extraction_model must be an instance of dspy.BaseLM")
         self.extraction_model = extraction_model
 
+    @_with_part_tokens
     def format(self, signature: type[Signature], demos: list[dict[str, Any]], inputs: dict[str, Any]) -> Prompt:
         """
         Format a prompt for the first stage with the main LM.

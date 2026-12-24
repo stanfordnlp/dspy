@@ -1,13 +1,18 @@
+import dataclasses
+import itertools
 import json
 import re
-from typing import TYPE_CHECKING, Any, Optional, get_args, get_origin
+import secrets
+from collections.abc import Callable
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any, Optional, TypeVar, get_args, get_origin
 
 import pydantic
 
 # Load the package before any vendored submodule on concurrent first use.
 from dspy.lm15 import Response, TextPart  # isort: skip
 from dspy._vendor.lm15.serde import part_from_dict, part_to_dict
-from dspy._vendor.lm15.types import Part, _is_part
+from dspy._vendor.lm15.types import Part, _is_part, _MediaMixin
 from dspy.clients.base_lm import BaseLM
 
 if TYPE_CHECKING:
@@ -16,6 +21,13 @@ if TYPE_CHECKING:
 CUSTOM_TYPE_START_IDENTIFIER = "<<CUSTOM-TYPE-START-IDENTIFIER>>"
 CUSTOM_TYPE_END_IDENTIFIER = "<<CUSTOM-TYPE-END-IDENTIFIER>>"
 _MARKER_PATTERN = re.compile(rf"{CUSTOM_TYPE_START_IDENTIFIER}(.*?){CUSTOM_TYPE_END_IDENTIFIER}", re.DOTALL)
+
+# While `render_with_part_tokens` runs, `serialize_model` puts a short token behind the marker instead of the
+# JSON-encoded parts (multi-MB for inline media), and `parts_from_text` swaps the parts back. Holds the
+# render's nonce (random per process, numbered per render) and its token -> parts table.
+_part_tokens: ContextVar[tuple[str, dict[str, tuple[Part, ...]]] | None] = ContextVar("dspy_part_tokens", default=None)
+_PROCESS_NONCE = str(secrets.randbits(64))
+_render_ids = itertools.count()
 
 
 class TypeFormatError(TypeError):
@@ -92,6 +104,13 @@ class Type(pydantic.BaseModel):
                     f"{type(self).__name__}.format() must return a string or dspy.lm15 content parts; "
                     "OpenAI-style content dictionaries are no longer accepted (DSPy 3.5)."
                 )
+            scope = _part_tokens.get()
+            if scope is not None and all(map(_round_trips, formatted)):
+                nonce, parts_by_token = scope
+                # A JSON string literal, so the token gains backslashes wherever the real payload would.
+                token = f'"{nonce}-{len(parts_by_token)}"'
+                parts_by_token[token] = tuple(formatted)
+                return f"{CUSTOM_TYPE_START_IDENTIFIER}{token}{CUSTOM_TYPE_END_IDENTIFIER}"
             payload = json.dumps([part_to_dict(part) for part in formatted], ensure_ascii=False)
             return f"{CUSTOM_TYPE_START_IDENTIFIER}{payload}{CUSTOM_TYPE_END_IDENTIFIER}"
         return formatted
@@ -164,9 +183,12 @@ def parts_from_text(text: str) -> tuple[Part, ...]:
     for index, chunk in enumerate(_MARKER_PATTERN.split(text)):
         if not chunk and index % 2 == 0:
             continue
-        values = _values_from_payload(chunk.strip()) if index % 2 else [chunk]
+        values = _payload_values(chunk.strip()) if index % 2 else [chunk]
         for value in values:
-            part = part_from_dict(value) if isinstance(value, dict) else TextPart(str(value))
+            if isinstance(value, dict):
+                part = part_from_dict(value)
+            else:
+                part = value if not isinstance(value, str) and _is_part(value) else TextPart(str(value))
             # Only coalesce plain text; continuation metadata belongs to its original part.
             if (
                 merged
@@ -179,6 +201,61 @@ def parts_from_text(text: str) -> tuple[Part, ...]:
             else:
                 merged.append(part)
     return tuple(merged) or (TextPart(""),)
+
+
+def _payload_values(payload: str) -> list[Any]:
+    scope = _part_tokens.get()
+    if scope is not None:
+        parts_by_token = scope[1]
+        # The token as rendered, or JSON-encoded once (a list or dict value), which the payload parser also accepts.
+        parts = parts_by_token.get(payload) or parts_by_token.get(payload.replace('\\"', '"'))
+        if parts is not None:
+            return list(parts)
+    return _values_from_payload(payload)
+
+
+def _round_trips(part: Part) -> bool:
+    """Whether `part_from_dict(part_to_dict(part))` rebuilds an equal part, so a token can stand in for its JSON."""
+    plain = isinstance(part, TextPart) or (isinstance(part, _MediaMixin) and part.path is None)
+    return plain and not part.continuation
+
+
+_T = TypeVar("_T")
+
+
+def render_with_part_tokens(render: Callable[[], _T]) -> _T:
+    """Run an adapter's prompt rendering with content parts passed through the text as tokens.
+
+    Returns what `render()` returns with the JSON payload encoding; tokens just skip encoding and decoding
+    the parts. If any token is left in the result, i.e. it landed somewhere `parts_from_text` does not read
+    (assistant text, say), the rendering is redone without tokens.
+    """
+    if _part_tokens.get() is not None:
+        return render()
+    nonce = f"{_PROCESS_NONCE}.{next(_render_ids)}"
+    parts_by_token: dict[str, tuple[Part, ...]] = {}
+    reset = _part_tokens.set((nonce, parts_by_token))
+    try:
+        result = render()
+    finally:
+        _part_tokens.reset(reset)
+    if parts_by_token and _mentions(result, f"{nonce}-"):
+        result = render()
+    return result
+
+
+def _mentions(value: Any, needle: str) -> bool:
+    if isinstance(value, str):
+        return needle in value
+    if isinstance(value, (list, tuple)):
+        return any(_mentions(item, needle) for item in value)
+    if isinstance(value, dict):
+        return any(_mentions(key, needle) or _mentions(item, needle) for key, item in value.items())
+    if isinstance(value, _MediaMixin):
+        return False  # Media fields are never rendered text; skip scanning multi-MB base64.
+    if dataclasses.is_dataclass(value):
+        return any(_mentions(getattr(value, field.name), needle) for field in dataclasses.fields(value))
+    return False
 
 
 def _values_from_payload(payload: str) -> list[Any]:
