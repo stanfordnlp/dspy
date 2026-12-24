@@ -2,21 +2,9 @@ import warnings
 
 from dspy.evaluate.evaluate import Evaluate
 from dspy.teleprompt.teleprompt import Teleprompter
+from dspy.utils.lazy_import import require
 
 from .bootstrap import BootstrapFewShot
-
-
-def _import_optuna():
-    try:
-        import optuna
-    except ModuleNotFoundError as exc:
-        if exc.name == "optuna":
-            raise ImportError(
-                "BootstrapFewShotWithOptuna requires optional dependency 'optuna'. "
-                "Install it with `pip install dspy[optuna]`."
-            ) from exc
-        raise
-    return optuna
 
 
 class BootstrapFewShotWithOptuna(Teleprompter):
@@ -76,7 +64,7 @@ class BootstrapFewShotWithOptuna(Teleprompter):
         return result.score
 
     def compile(self, student, *, teacher=None, max_demos=None, trainset, valset=None):
-        optuna = _import_optuna()
+        create_study = require("optuna", feature="BootstrapFewShotWithOptuna").create_study
         self.trainset = trainset
         self.valset = valset or trainset
         self.student = student.reset_copy()
@@ -92,7 +80,7 @@ class BootstrapFewShotWithOptuna(Teleprompter):
         self.compiled_teleprompter = teleprompter_optimize.compile(
             self.student, teacher=self.teacher, trainset=self.trainset,
         )
-        study = optuna.create_study(direction="maximize")
+        study = create_study(direction="maximize")
         study.optimize(self.objective, n_trials=self.num_candidate_sets)
         best_program = study.trials[study.best_trial.number].user_attrs["program"]
         print("Best score:", study.best_value)

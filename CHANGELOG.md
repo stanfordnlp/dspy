@@ -38,6 +38,14 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Breaking Changes
+
+- Removed the deprecated `dspy.teleprompt.signature_opt` module. Replace `from dspy.teleprompt.signature_opt import SignatureOptimizer` with `from dspy.teleprompt import COPRO` and `SignatureOptimizer(...).compile(student, devset=data, ...)` with `COPRO(...).compile(student, trainset=data, ...)`.
+
+### Changed Defaults & Behavior
+
+- Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. Notebook source lookup is local to the instruction proposer.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))

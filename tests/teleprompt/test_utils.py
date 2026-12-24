@@ -1,8 +1,23 @@
+import subprocess
+import sys
 from unittest.mock import Mock, patch
 
 import dspy
 from dspy.teleprompt.utils import create_n_fewshot_demo_sets, eval_candidate_program
 from dspy.utils.dummies import DummyLM
+
+
+def test_importing_optimizers_preserves_inspect_getfile():
+    # Use a fresh interpreter because test collection already imports the optimizers.
+    code = """
+import inspect
+original = inspect.getfile
+import dspy
+dspy.MIPROv2
+dspy.BootstrapFewShot
+assert inspect.getfile is original
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 class DummyModule(dspy.Module):
