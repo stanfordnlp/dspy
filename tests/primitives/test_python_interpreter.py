@@ -25,6 +25,7 @@ import dspy.primitives.python_interpreter as python_interpreter
 from dspy.primitives.code_interpreter import CodeExecutionError, CodeInterpreterError, FinalOutput
 from dspy.primitives.deno_utils import deno_subprocess_env
 from dspy.primitives.python_interpreter import (
+    _SENT_VAR_THRESHOLD,
     LARGE_VAR_THRESHOLD,
     PythonInterpreter,
     _find_deno_executable,
@@ -441,10 +442,12 @@ def test_pydantic_json_values_are_compatible_with_large_variable_injection(monke
 
     assert interpreter._to_json_compatible(value) == expected
 
+    monkeypatch.setattr("dspy.primitives.python_interpreter._SENT_VAR_THRESHOLD", 0)
     monkeypatch.setattr("dspy.primitives.python_interpreter.LARGE_VAR_THRESHOLD", 0)
-    code = interpreter._inject_variables("hit", {"hit": value})
-    assert "hit = json.loads" in code
-    assert json.loads(interpreter._pending_large_vars["hit"]) == expected
+    interpreter._inject_variables("hit", {"hit": value})
+    contents, loader, _ = interpreter._pending_large_vars["hit"]
+    assert "json" in loader
+    assert json.loads(contents) == expected
 
 
 def test_json_mode_values_cross_every_host_to_sandbox_path():
@@ -1669,6 +1672,18 @@ def test_large_list_variable(pooled_interpreter):
     assert result == [num_elements, "x", "x", "list"]
 
 
+def test_large_variable_is_fresh_on_every_execution(pooled_interpreter):
+    """A large variable sent once is still a fresh, unchanged copy in each execution that passes it, like a small one."""
+    data = {1: ["x" * _SENT_VAR_THRESHOLD], "n": [1, float("nan")]}
+    code = "r = (sorted(map(str, map(type, data))), len(data[1]), data['n'][1] != data['n'][1]); data[1].append(0); r"
+    expected = [["<class 'int'>", "<class 'str'>"], 1, True]
+
+    assert pooled_interpreter.execute(code, variables={"data": data}) == expected
+    assert pooled_interpreter.execute(code, variables={"data": data}) == expected
+    data[1].append("y")
+    assert pooled_interpreter.execute(code, variables={"data": data}) == [expected[0], 2, True]
+
+
 def test_nested_sets_and_tuples(pooled_interpreter):
     """Test that nested structures with sets and tuples are converted to JSON-compatible types."""
     complex_data = {"tags": {1, 2, 3}, "coords": (10, 20), "nested": [{"inner_set": {"a", "b"}}]}
@@ -1700,7 +1715,7 @@ def test_large_variable_threshold_boundary():
     """
     # Serialized size at threshold - should use embedded (not filesystem)
     # Account for 2 bytes of quotes added by repr()
-    at_threshold = "x" * (LARGE_VAR_THRESHOLD - 2)
+    at_threshold = "x" * (_SENT_VAR_THRESHOLD - 2)
 
     interpreter = PythonInterpreter()
     interpreter._pending_large_vars = {}
@@ -1708,7 +1723,7 @@ def test_large_variable_threshold_boundary():
     assert interpreter._pending_large_vars == {}, "Serialized size at threshold should be embedded"
 
     # Serialized size over threshold - should use filesystem
-    over_threshold = "x" * (LARGE_VAR_THRESHOLD - 1)
+    over_threshold = "x" * (_SENT_VAR_THRESHOLD - 1)
     interpreter._pending_large_vars = {}
     interpreter._inject_variables("print(x)", {"x": over_threshold})
     assert "x" in interpreter._pending_large_vars, "Serialized size over threshold should use filesystem"

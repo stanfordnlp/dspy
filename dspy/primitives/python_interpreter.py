@@ -40,6 +40,11 @@ logger = logging.getLogger(__name__)
 # Pyodide's FFI crashes at exactly 128MB (134,217,728 bytes). Use filesystem
 # injection for strings above 100MB to stay safely below this limit.
 LARGE_VAR_THRESHOLD = 100 * 1024 * 1024
+# The sandbox parses a variable written into the code at ~0.2 s/MB. A variable whose literal is larger than this is
+# sent once, through the file system, kept in the sandbox (in _SENT_VARS, out of the code's namespace), and re-bound from
+# there by later executions that pass it with the same value.
+_SENT_VAR_THRESHOLD = 64 * 1024
+_SENT_VARS = "__import__('sys').__dspy_vars"
 MIN_DENO_VERSION = (2, 0, 0)
 MAX_DENO_VERSION = (3, 0, 0)
 DENO_PROBE_TIMEOUT_SECONDS = 10
@@ -354,7 +359,8 @@ class PythonInterpreter:
         self._last_diagnostic: str | None = None
         self._owner_thread: int | None = None
         self._handling_tool_call = False
-        self._pending_large_vars = {}
+        self._pending_large_vars: dict[str, tuple[str, str, str]] = {}
+        self._sent_vars: dict[str, str] = {}  # name -> literal of the value the sandbox holds for it
         self._session_ended = False
 
     def provide_dspy(self) -> None:
@@ -790,22 +796,22 @@ class PythonInterpreter:
                 raise CodeInterpreterError(f"Invalid variable name: '{key}'")
 
         large_vars = {}
-        small_assignments = []
+        assignments = []
         for k, v in variables.items():
             serialized = self._serialize_value(v)
-            if len(serialized) > LARGE_VAR_THRESHOLD:
-                large_vars[k] = json.dumps(self._to_json_compatible(v))
-            else:
-                small_assignments.append(f"{k} = {serialized}")
+            if len(serialized) <= _SENT_VAR_THRESHOLD:
+                assignments.append(f"{k} = {serialized}")
+                continue
+            if self._sent_vars.get(k) != serialized:
+                if len(serialized) > LARGE_VAR_THRESHOLD:
+                    large_vars[k] = (json.dumps(self._to_json_compatible(v)), "__import__('json').loads", serialized)
+                else:
+                    large_vars[k] = (serialized, "__import__('builtins').eval", serialized)
+            # A copy for each execution, so one that changed the value leaves the next its value as passed.
+            copy = "__import__('copy').deepcopy" if serialized[0] in "[{" else ""
+            assignments.append(f"{k} = {copy}({_SENT_VARS}[{k!r}])")
 
         self._pending_large_vars = large_vars
-
-        if large_vars:
-            large_assignments = [f"{k} = json.loads(open('/tmp/dspy_vars/{k}.json').read())" for k in large_vars]
-            assignments = ["import json"] + small_assignments + large_assignments
-        else:
-            assignments = small_assignments
-
         return "\n".join(assignments) + "\n" + code if assignments else code
 
     def _serialize_value(self, value: Any) -> str:
@@ -854,9 +860,16 @@ class PythonInterpreter:
                 raise CodeInterpreterError(f"Unsupported value type: {type(value).__name__}") from None
             return self._serialize_value(coerced)
 
-    def _inject_large_var(self, name: str, value: str) -> None:
-        """Inject a large variable via the virtual filesystem."""
+    def _inject_large_var(self, name: str, value: str, loader: str) -> None:
+        """Load a large variable into the sandbox's ``_SENT_VARS`` through its file system, parsed by ``loader``."""
         self._send_request("inject_var", {"name": name, "value": value}, f"injecting variable '{name}'")
+        path = f"/tmp/dspy_vars/{name}.json"
+        read = f"__import__('builtins').open({path!r}).read()"
+        code = (
+            f"vars(__import__('sys')).setdefault('__dspy_vars', {{}})[{name!r}] = {loader}({read})\n"
+            f"__import__('os').remove({path!r})"
+        )
+        self._send_request("execute", {"code": code}, f"loading variable '{name}'")
 
     @with_callbacks
     def execute(
@@ -874,8 +887,9 @@ class PythonInterpreter:
         self._mount_files()
         self._register_tools()
 
-        for name, value in self._pending_large_vars.items():
-            self._inject_large_var(name, value)
+        for name, (value, loader, serialized) in self._pending_large_vars.items():
+            self._inject_large_var(name, value, loader)
+            self._sent_vars[name] = serialized
 
         # Send the code as JSON-RPC request
         execute_request_id = self._next_request_id()
