@@ -43,6 +43,16 @@ def test_bootstrap_fewshot(benchmark):
     assert len(benchmark(compile_program).demos) == 4
 
 
+def test_named_predictors_with_full_history(benchmark):
+    # BootstrapFewShot looks up the teacher's predictors for every trainset example, after each module's
+    # history has grown to `max_history_size` entries.
+    program = dspy.ChainOfThought("question -> answer")
+    for module in [program, program.predict]:
+        module.history[:] = [{"prompt": f"Question {i}?"} for i in range(dspy.settings.max_history_size)]
+
+    assert [name for name, _ in benchmark(program.named_predictors)] == ["predict"]
+
+
 def test_bootstrap_random_search(benchmark):
     trainset, valset = make_set(8), make_set(8)
     lm = cycling_lm([{"answer": "Paris"}])

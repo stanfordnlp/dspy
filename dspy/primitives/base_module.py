@@ -49,6 +49,10 @@ class BaseModule:
             add_parameter("self", self)
 
         for name, value in self.__dict__.items():
+            # Module's LM call log (up to `max_history_size` entries) and callback list never hold parameters.
+            if name in ("history", "callbacks"):
+                continue
+
             if isinstance(value, Parameter):
                 add_parameter(name, value)
 
