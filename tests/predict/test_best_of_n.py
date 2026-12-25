@@ -95,3 +95,17 @@ def test_failure_budget_per_call(wrapper, fail_count, attempts):
         for call in (1, 2):
             with pytest.raises(ValueError, match=f"failure {call * attempts}"):
                 program(question="What is the capital of Belgium?")
+
+
+@pytest.mark.parametrize("wrapper", [BestOfN, dspy.Refine])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_winning_trace_respects_caller_settings(wrapper, enabled):
+    trace = ["old"] if enabled else None
+    program = wrapper(Predict("question -> answer"), N=1, reward_fn=lambda _, pred: 1, threshold=1)
+    with dspy.context(lm=DummyLM([{"answer": "Brussels"}]), trace=trace, max_trace_size=1):
+        result = program(question="Belgium?")
+
+    assert result.answer == "Brussels"
+    if trace is not None:
+        assert len(trace) == 1
+        assert trace[0][2] is result
