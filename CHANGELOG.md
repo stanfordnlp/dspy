@@ -66,6 +66,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - OpenAI fine-tuning status checks and cancellation now propagate SDK errors instead of reporting transport failures as missing jobs or files. Polling no longer sleeps after observing a terminal status.
 - `Predict` and `Evaluate` now export nested examples and Pydantic models with fields such as `HttpUrl` to JSON instead of raising `TypeError`.
 - `dspy.LM` now matches OpenAI Chat compatibility overrides against the resolved model, not the provider prefix. For example, `gateway/reasoner` uses the reasoning settings for `reasoner`, just as capability checks do.
+- `dspy.LM` can now reload saved custom engines that subclass `dict` without mistaking the restored engine for a second serialized record.
 
 ### Deprecations
 
