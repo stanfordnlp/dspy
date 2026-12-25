@@ -374,6 +374,9 @@ def with_callbacks(fn: F) -> F:
     if getattr(fn, "__dspy_with_callbacks__", False):
         return fn
 
+    # Built on the first call with callbacks; assumes `fn`'s parameters and defaults are not reassigned later.
+    arg_spec: inspect.FullArgSpec | None = None
+
     def _execute_start_callbacks(
         instance: object,
         fn: F,
@@ -383,8 +386,10 @@ def with_callbacks(fn: F) -> F:
         kwargs: dict[str, Any],
     ) -> None:
         """Execute all start callbacks for a function call."""
-        # Keep the existing argument-binding behavior during this typing-only migration.
-        inputs = inspect.getcallargs(fn, instance, *args, **kwargs)  # ty: ignore[deprecated]
+        nonlocal arg_spec
+        if arg_spec is None:
+            arg_spec = inspect.getfullargspec(fn)
+        inputs = _get_call_args(fn, arg_spec, (instance, *args), kwargs)
         if "self" in inputs:
             inputs.pop("self")
         elif "instance" in inputs:
@@ -491,63 +496,112 @@ def _get_active_callbacks(instance: object) -> list[BaseCallback]:
     return callbacks
 
 
+def _get_call_args(
+    fn: Callable[..., Any], spec: inspect.FullArgSpec, positional: tuple[Any, ...], named: dict[str, Any]
+) -> dict[str, Any]:
+    """Returns `inspect.getcallargs(fn, *positional, **named)`, reusing a precomputed `getfullargspec(fn)`.
+
+    `getcallargs` rebuilds the spec on every call, which dominates callback overhead on cheap calls. This follows
+    its steps and key order; a call it would reject goes to `getcallargs` itself, so the error is the same.
+    """
+
+    def reject() -> dict[str, Any]:
+        return inspect.getcallargs(fn, *positional, **named)  # ty: ignore[deprecated]
+
+    args, varargs, varkw, defaults, kwonlyargs, kwonlydefaults, _ = spec
+    defaults = defaults or ()
+    values = (fn.__self__, *positional) if inspect.ismethod(fn) and fn.__self__ is not None else positional
+    num_args = len(args)
+    if len(values) > num_args and not varargs:
+        return reject()
+
+    arg2value: dict[str, Any] = dict(zip(args, values, strict=False))
+    if varargs:
+        arg2value[varargs] = values[num_args:]
+    if varkw:
+        arg2value[varkw] = {}
+    for kw, value in named.items():
+        if kw in args or kw in kwonlyargs:
+            if kw in arg2value:
+                return reject()
+            arg2value[kw] = value
+        elif varkw:
+            arg2value[varkw][kw] = value
+        else:
+            return reject()
+
+    num_required = num_args - len(defaults)
+    for i, arg in enumerate(args):
+        if arg not in arg2value:
+            if i < num_required:
+                return reject()
+            arg2value[arg] = defaults[i - num_required]
+    for kwarg in kwonlyargs:
+        if kwarg not in arg2value:
+            if not kwonlydefaults or kwarg not in kwonlydefaults:
+                return reject()
+            arg2value[kwarg] = kwonlydefaults[kwarg]
+    return arg2value
+
+
 def _get_on_start_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
     """Selects the appropriate on_start handler of the callback based on the instance and function name."""
-    from dspy.teleprompt.teleprompt import Teleprompter
-
-    if isinstance(instance, dspy.BaseLM):
-        return callback.on_lm_start
-    elif isinstance(instance, dspy.Evaluate):
-        return callback.on_evaluate_start
-    elif isinstance(instance, dspy.CodeInterpreter):
-        return getattr(callback, f"on_interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}_start")
-    elif isinstance(instance, Teleprompter):
-        return callback.on_compile_start
-
-    if isinstance(instance, dspy.Adapter):
-        if fn.__name__ == "format":
-            return callback.on_adapter_format_start
-        elif fn.__name__ == "parse":
-            return callback.on_adapter_parse_start
-        else:
-            raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
-
-    if isinstance(instance, dspy.Tool):
-        return callback.on_tool_start
-
-    if isinstance(instance, dspy.Embedder):
-        return callback.on_embedding_start
-
-    # We treat everything else as a module.
-    return callback.on_module_start
+    return getattr(callback, _get_handler_names(instance, fn)[0])
 
 
 def _get_on_end_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
     """Selects the appropriate on_end handler of the callback based on the instance and function name."""
+    return getattr(callback, _get_handler_names(instance, fn)[1])
+
+
+# (start, end) handler names by (instance class, decorated function). The isinstance chain in
+# `_resolve_handler_kind` includes a slow runtime-checkable Protocol check (dspy.CodeInterpreter), and it would
+# otherwise run twice per callback on every call. Keying by class assumes every instance of a class has the same
+# kind, which holds unless instances of one class differ in having the CodeInterpreter attributes
+# (start, execute, shutdown, tools). Cleared when full so dynamically created classes can't grow it unbounded.
+_HANDLER_NAMES: dict[tuple[type, FunctionType], tuple[str, str]] = {}
+_HANDLER_NAMES_MAX_SIZE = 1024
+
+
+def _get_handler_names(instance: object, fn: FunctionType) -> tuple[str, str]:
+    key = (type(instance), fn)
+    names = _HANDLER_NAMES.get(key)
+    if names is None:
+        # Unsupported methods raise here on every call, so each callback still logs the error.
+        kind = _resolve_handler_kind(instance, fn)
+        names = (f"on_{kind}_start", f"on_{kind}_end")
+        if len(_HANDLER_NAMES) >= _HANDLER_NAMES_MAX_SIZE:
+            _HANDLER_NAMES.clear()
+        _HANDLER_NAMES[key] = names
+    return names
+
+
+def _resolve_handler_kind(instance: object, fn: FunctionType) -> str:
+    """Returns the `on_<kind>_start` / `on_<kind>_end` handler kind for the instance and function name."""
     from dspy.teleprompt.teleprompt import Teleprompter
 
     if isinstance(instance, dspy.BaseLM):
-        return callback.on_lm_end
+        return "lm"
     elif isinstance(instance, dspy.Evaluate):
-        return callback.on_evaluate_end
+        return "evaluate"
     elif isinstance(instance, dspy.CodeInterpreter):
-        return getattr(callback, f"on_interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}_end")
+        return f"interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}"
     elif isinstance(instance, Teleprompter):
-        return callback.on_compile_end
+        return "compile"
 
-    if isinstance(instance, (dspy.Adapter)):
+    if isinstance(instance, dspy.Adapter):
         if fn.__name__ == "format":
-            return callback.on_adapter_format_end
+            return "adapter_format"
         elif fn.__name__ == "parse":
-            return callback.on_adapter_parse_end
+            return "adapter_parse"
         else:
             raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
 
     if isinstance(instance, dspy.Tool):
-        return callback.on_tool_end
+        return "tool"
 
     if isinstance(instance, dspy.Embedder):
-        return callback.on_embedding_end
+        return "embedding"
 
     # We treat everything else as a module.
-    return callback.on_module_end
+    return "module"
