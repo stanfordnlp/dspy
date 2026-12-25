@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 from pydantic_core import from_json
 
-from dspy.adapters.chat_adapter import ChatAdapter
+from dspy.adapters.chat_adapter import ChatAdapter, field_header_pattern
 from dspy.adapters.json_adapter import JSONAdapter
 from dspy.adapters.types import Type
 from dspy.adapters.types.reasoning import Reasoning
@@ -421,16 +421,15 @@ class StreamListener:
         adapter = _get_adapter()
         if isinstance(adapter, JSONAdapter):
             return last_tokens
-        elif isinstance(adapter, XMLAdapter):
-            boundary_index = last_tokens.find(f"</{self._wire_field_name}>")
-            if boundary_index == -1:
-                boundary_index = len(last_tokens)
-            return last_tokens[:boundary_index]
         elif isinstance(adapter, ChatAdapter):
-            boundary_index = last_tokens.find("[[")
-            if boundary_index == -1:
-                boundary_index = len(last_tokens)
-            return last_tokens[:boundary_index]
+            # Cut where ChatAdapter.parse would see the next header, so the two agree on header spacing.
+            pattern = (
+                self.adapter_identifiers["XMLAdapter"]["end_identifier"]
+                if isinstance(adapter, XMLAdapter)
+                else field_header_pattern
+            )
+            boundary = pattern.search(last_tokens)
+            return last_tokens[: boundary.start()] if boundary else last_tokens
         else:
             raise ValueError(
                 f"Unsupported adapter for streaming: {adapter}, please use one of the following adapters: "
