@@ -1,8 +1,14 @@
 from unittest.mock import Mock, patch
 
 import dspy
+from dspy.teleprompt.simba_utils import recursive_mask
 from dspy.teleprompt.utils import create_n_fewshot_demo_sets, eval_candidate_program
 from dspy.utils.dummies import DummyLM
+
+
+def test_simba_feedback_preserves_reasoning():
+    output = {"reasoning": dspy.Reasoning(content="because")}
+    assert recursive_mask(output) == {"reasoning": "because"}
 
 
 class DummyModule(dspy.Module):
