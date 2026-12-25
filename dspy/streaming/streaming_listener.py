@@ -421,16 +421,10 @@ class StreamListener:
         adapter = _get_adapter()
         if isinstance(adapter, JSONAdapter):
             return last_tokens
-        elif isinstance(adapter, XMLAdapter):
-            boundary_index = last_tokens.find(f"</{self._wire_field_name}>")
-            if boundary_index == -1:
-                boundary_index = len(last_tokens)
-            return last_tokens[:boundary_index]
         elif isinstance(adapter, ChatAdapter):
-            boundary_index = last_tokens.find("[[")
-            if boundary_index == -1:
-                boundary_index = len(last_tokens)
-            return last_tokens[:boundary_index]
+            adapter_name = "XMLAdapter" if isinstance(adapter, XMLAdapter) else "ChatAdapter"
+            boundary = self.adapter_identifiers[adapter_name]["end_identifier"].search(last_tokens)
+            return last_tokens[: boundary.start()] if boundary else last_tokens
         else:
             raise ValueError(
                 f"Unsupported adapter for streaming: {adapter}, please use one of the following adapters: "

@@ -417,6 +417,9 @@ async def test_streaming_handles_space_correctly():
         (["[[ ## answer", " ## ]]", "\nHow ", "are ", "you ", "doing?", "\n\n[[ ## completed ## ]]"], "How are you doing?"),
         (["[[ ## answer ## ]]\n", "How\n", "are you\n", "doing?", "\n\n[[ ## completed ## ]]"], "How\nare you\ndoing?"),
         (["[[ ## answer ## ]]\n", "How ", "are ", "you ", "doing?\n\n"], "How are you doing?"),
+        (["[[ ## answer ## ]]\n", "A [[wiki]] link", "\n[[ ## completed ## ]]"], "A [[wiki]] link"),
+        (["[[ ## answer ## ]]\n", "[[1, 2], [3, 4]]"], "[[1, 2], [3, 4]]"),
+        (["[[ ## answer ## ]]\n", "A [", "[wiki]] link\n[", "[ ## completed ## ]]"], "A [[wiki]] link"),
     ],
 )
 async def test_streaming_strips_boundary_whitespace_regardless_of_chunking(parts, expected):
