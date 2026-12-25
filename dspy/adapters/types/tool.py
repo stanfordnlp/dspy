@@ -1,6 +1,5 @@
 import asyncio
 import contextvars
-import functools
 import inspect
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +27,16 @@ _TYPE_MAPPING = {"string": str, "integer": int, "number": float, "boolean": bool
 # Runs sync tool functions for `Tool.acall`. Tools usually wait on I/O, so this allows many more threads than asyncio's
 # default executor; threads start only when needed.
 _SYNC_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=128, thread_name_prefix="dspy-tool")
+
+
+def _run_sync_tool(
+    context: contextvars.Context, func: Callable, kwargs: dict[str, Any]
+) -> tuple[Any, BaseException | None]:
+    # Return the error rather than raise it: asyncio's future can't carry some exceptions, e.g. `StopIteration`.
+    try:
+        return context.run(func, **kwargs), None
+    except BaseException as err:
+        return None, err
 
 
 class _MCPToolClient(Protocol):
@@ -324,9 +333,12 @@ class Tool(Type):
             # A plain `def` tool would block the event loop, and every other task on it, for its whole run. Run it in
             # DSPy's own tool threads (not asyncio's small default executor, which DSPy's async LM calls also use),
             # with the caller's context so `dspy.context` settings still apply.
-            context = contextvars.copy_context()
-            call = functools.partial(context.run, func, **parsed_kwargs)
-            result = await asyncio.get_running_loop().run_in_executor(_SYNC_TOOL_EXECUTOR, call)
+            result, error = await asyncio.get_running_loop().run_in_executor(
+                _SYNC_TOOL_EXECUTOR, _run_sync_tool, contextvars.copy_context(), func, parsed_kwargs
+            )
+            if error is not None:
+                # Raise it from here, as if the tool ran on this thread; the traceback starts at the tool's frame.
+                raise error.with_traceback(error.__traceback__.tb_next if error.__traceback__ else None)
         if asyncio.iscoroutine(result):
             return await result
         else:
