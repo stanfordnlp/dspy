@@ -732,6 +732,19 @@ def test_span_remapping_pydantic_constraints_and_reflection_parse_errors():
     assert once_gen.bumped.value == 11
     assert once_gen.positive.value == 5
 
+    # Generative extraction also enforces outer Field(gt=0) constraints (both Extracted and plain).
+    with (
+        dspy.context(lm=DummyLM([{"bumped": 10, "positive": -1}]), adapter=JSONAdapter()),
+        pytest.raises(AdapterParseError, match="Failed to validate extraction field"),
+    ):
+        dspy.Predict(OnceValidatorSig)(document="doc")
+
+    with (
+        dspy.context(lm=DummyLM([{"count": -1, "tags": ["ok"]}]), adapter=JSONAdapter()),
+        pytest.raises(AdapterParseError, match="Failed to validate extraction field"),
+    ):
+        dspy.Predict(ConstrainedSig)(document="doc")
+
     # 3. Generative AdapterParseError restores original signature and wraps parsed_result for reflection.
     class ReflectionSig(dspy.Signature):
         document: str = dspy.InputField()

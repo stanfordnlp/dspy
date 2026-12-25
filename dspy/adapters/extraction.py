@@ -78,6 +78,7 @@ class _FieldSpec:
     duration_unit: str | None = None
     validation_type: Any = None
     validator: TypeAdapter[Any] | None = None
+    outer_validator: TypeAdapter[Any] | None = None
 
 
 def _annotate(tp: Any, metas: tuple[Any, ...]) -> Any:
@@ -318,17 +319,18 @@ def _resolve_field(
         wire_spec["instructions"] = instructions
 
     core_type = types.GenericAlias(list, (_annotate(item_type, item_metas),)) if base is list and item_type else base
+    plain_core = types.GenericAlias(list, (item_type,)) if base is list and item_type else base
     all_extra = inspected.inner_extra_metas + inspected.outer_extra_metas
     validation_type = _annotate(core_type, all_extra)
+    outer_validator = (
+        TypeAdapter(_annotate(plain_core, inspected.outer_extra_metas)) if inspected.outer_extra_metas else None
+    )
     if inspected.wrapper_cls is None:
         validator = TypeAdapter(validation_type) if (all_extra or item_metas) else None
     else:
         # wrapper_cls(value=...) already validates inner_extra_metas and list item constraints once;
         # only validate constraints attached outside Extracted[...] here so validators never run twice.
-        plain_core = types.GenericAlias(list, (item_type,)) if base is list and item_type else base
-        validator = (
-            TypeAdapter(_annotate(plain_core, inspected.outer_extra_metas)) if inspected.outer_extra_metas else None
-        )
+        validator = outer_validator
 
     return _FieldSpec(
         name=name,
@@ -343,6 +345,7 @@ def _resolve_field(
         duration_unit=duration_unit,
         validation_type=validation_type,
         validator=validator,
+        outer_validator=outer_validator,
     )
 
 
@@ -608,13 +611,17 @@ def _build_extracted(
 
 
 def _generative_type_for(spec: _FieldSpec) -> Any:
-    base = (
-        spec.validation_type
-        if spec.validation_type is not None
-        else (
+    if spec.wrapper_cls is not None:
+        # wrapper_cls(value=...) validates inner and list-item constraints once in _decode_generative.
+        base = (
             types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
         )
-    )
+    elif spec.validation_type is not None:
+        base = spec.validation_type
+    else:
+        base = (
+            types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
+        )
     return base | None if spec.nullable else base
 
 
@@ -836,16 +843,38 @@ class ExtractionAdapter:
     def _decode_generative(
         self,
         completions: list[dict[str, Any]],
+        signature: Any,
         fields: dict[str, _FieldSpec],
     ) -> list[dict[str, Any]]:
         decoded: list[dict[str, Any]] = []
         for comp in completions:
             row = dict(comp)
             for name, spec in fields.items():
-                if name not in row or spec.wrapper_cls is None:
+                if name not in row:
                     continue
                 val = row[name]
-                row[name] = None if (val is None and spec.outer_nullable) else spec.wrapper_cls(value=val)
+                try:
+                    if spec.wrapper_cls is None:
+                        if val is not None and spec.outer_validator is not None:
+                            row[name] = spec.outer_validator.validate_python(val)
+                        continue
+                    if val is None and spec.outer_nullable:
+                        row[name] = None
+                        continue
+                    extracted = spec.wrapper_cls(value=val)
+                    if extracted.value is not None and spec.outer_validator is not None:
+                        validated = spec.outer_validator.validate_python(extracted.value)
+                        if validated != extracted.value or type(validated) is not type(extracted.value):
+                            extracted = extracted.model_copy(update={"value": validated})
+                    row[name] = extracted
+                except ValidationError as exc:
+                    raise AdapterParseError(
+                        adapter_name="ExtractionAdapter",
+                        signature=signature,
+                        lm_response=json.dumps(comp, default=str),
+                        message=f"Failed to validate extraction field {name!r}: {exc}",
+                        parsed_result=cast(Any, row),
+                    ) from exc
             decoded.append(row)
         return decoded
 
@@ -893,7 +922,7 @@ class ExtractionAdapter:
             completions = self.adapter(lm, **prepared)
         except AdapterParseError as exc:
             raise self._restore_parse_error(exc, signature, fields) from exc
-        return self._decode_generative(completions, fields)
+        return self._decode_generative(completions, signature, fields)
 
     async def acall(
         self,
@@ -913,4 +942,4 @@ class ExtractionAdapter:
             completions = await self.adapter.acall(lm, **prepared)
         except AdapterParseError as exc:
             raise self._restore_parse_error(exc, signature, fields) from exc
-        return self._decode_generative(completions, fields)
+        return self._decode_generative(completions, signature, fields)
