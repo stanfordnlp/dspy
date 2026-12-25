@@ -1,8 +1,25 @@
+import contextvars
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from dspy.primitives.module import Module
+
+
+def _run_in_thread(function: Callable[[], Any]) -> Future[Any]:
+    outcome = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(function())
+        except BaseException as exc:
+            outcome.set_exception(exc)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+    return outcome
 
 
 def run_async(coro):
@@ -15,11 +32,7 @@ def run_async(coro):
         loop = None
 
     if loop and loop.is_running():
-        # If we're in a running event loop (e.g., Jupyter), use asyncio.create_task and run until done
-        import nest_asyncio
-
-        nest_asyncio.apply()
-        return asyncio.get_event_loop().run_until_complete(coro)
+        return _run_in_thread(lambda: asyncio.run(coro)).result()
     else:
         return asyncio.run(coro)
 
