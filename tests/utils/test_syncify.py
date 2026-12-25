@@ -1,6 +1,18 @@
 import asyncio
+from typing import get_type_hints
+
+import pytest
 
 import dspy
+from dspy.utils.syncify import run_async
+
+
+def test_run_async_returns_coroutine_result():
+    async def compute(value: int) -> int:
+        await asyncio.sleep(0)
+        return value * 2
+
+    assert run_async(compute(21)) == 42
 
 
 def test_syncify_in_place():
@@ -55,3 +67,17 @@ def test_syncify_works_with_optimizers():
     sync_program = dspy.syncify(async_program, in_place=False)
     optimized_program = optimizer.compile(sync_program, trainset=dataset)
     assert len(optimized_program.predictors()[0].demos) == 2
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_syncify_forward_supports_get_type_hints_and_tool(in_place):
+    class MyProgram(dspy.Module):
+        async def aforward(self, x: int) -> int:
+            return x + 1
+
+    sync_program = dspy.syncify(MyProgram(), in_place=in_place)
+    hints = get_type_hints(sync_program.forward)
+    assert "self" not in hints
+
+    tool = dspy.Tool(sync_program.forward)
+    assert tool.func == sync_program.forward
