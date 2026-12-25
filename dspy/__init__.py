@@ -67,7 +67,7 @@ __all__, _resolve, __dir__ = _exports(
         "dspy.retrievers": "Embeddings EmbeddingsWithScores Retrieve",
         "dspy.signatures": signatures.__all__,
         "dspy.teleprompt": (
-            "AvatarOptimizer BetterTogether BootstrapFewShot BootstrapFinetune COPRO Ensemble GEPA KNNFewShot MIPROv2 "
+            "BetterTogether BootstrapFewShot BootstrapFinetune COPRO Ensemble GEPA KNNFewShot MIPROv2 "
             "BootstrapFewShotWithRandomSearch BootstrapFewShotWithOptuna LabeledFewShot InferRules SIMBA bootstrap_trace_data"
         ),
         "dspy.evaluate": "Evaluate",

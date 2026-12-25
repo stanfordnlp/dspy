@@ -23,7 +23,6 @@ import typing
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import pydantic
@@ -277,22 +276,6 @@ def _strip_code_fences(code: str) -> str:
         return remainder.strip()
 
     return remainder[:block_end].strip()
-
-
-@dataclass
-class _IntermediateExecution:
-    repl_entry: REPLEntry
-
-
-@dataclass
-class _FinalExecution:
-    repl_entry: REPLEntry
-    final_outputs: dict[str, Any]
-
-
-@dataclass
-class _FinalExecutionWithError:
-    repl_entry: REPLEntry
 
 
 class RLM(Module):
