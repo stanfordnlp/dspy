@@ -33,12 +33,15 @@ def test_refine_feedback_preserves_reasoning(native, reasoning_type):
 
     cot = dspy.ChainOfThought("question -> answer", rationale_field_type=reasoning_type)
     lm = dspy.LM("custom/refine", engine=Engine(), cache=False)
-    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False)):
+    trace = []
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False), trace=trace):
         result = dspy.Refine(cot, N=2, reward_fn=lambda _, p: float(p.answer == "correct"), threshold=1)(
             question="Divide 21 by 3"
         )
     assert result.answer == "correct"
     assert len(feedback) == 1
+    assert len(trace) == 1
+    assert trace[0][2] is result
     # Both the trace and final program output must retain the failed reasoning.
     assert feedback[0].count("used-seven-instead-of-three") == 2
 

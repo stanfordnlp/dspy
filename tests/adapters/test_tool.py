@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 from collections import defaultdict
 from copy import deepcopy
@@ -692,12 +693,13 @@ async def test_async_concurrent_calls():
     assert results == [f"hello{i} {i}" for i in range(5)]
 
 
-@pytest.mark.filterwarnings("ignore::RuntimeWarning")
-def test_async_tool_call_in_sync_mode():
+def test_async_tool_call_in_sync_mode(recwarn):
     tool = Tool(async_dummy_function)
     with dspy.context(allow_tool_async_sync_conversion=False):
         with pytest.raises(ValueError, match=r".*acall.*allow_tool_async_sync_conversion.*"):
-            result = tool(x=1, y="hello")
+            tool(x=1, y="hello")
+        gc.collect()
+        assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
 
     with dspy.context(allow_tool_async_sync_conversion=True):
         result = tool(x=1, y="hello")

@@ -40,12 +40,17 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Breaking Changes
 
+- Removed `dspy.clients.databricks` (`DatabricksProvider` and `TrainingJobDatabricks`). Databricks Foundation Model Fine-tuning has reached end of life, and `LM.finetune()` has rejected `DatabricksProvider` since it was added in DSPy 2.5.29, because `Provider.__init__` marks every instance as not finetunable. Calling Databricks models through `dspy.LM("databricks/...")` and retrieving with `dspy.retrievers.DatabricksRM` are unaffected.
+- Removed four undocumented helpers from `dspy.clients.utils_finetune`: `validate_data_format`, `find_data_errors_completion`, `find_data_error_chat`, and `find_data_error_chat_message`. If you called them directly, validate rows against your provider's schema before fine-tuning. DSPy's provider checks are unchanged.
 - Removed `dspy.predict.avatar.Avatar` and `dspy.AvatarOptimizer`. Neither could be constructed since DSPy 2.6 because both required the removed `dspy.TypedPredictor`. Replace `Avatar(signature, tools)` with `dspy.ReAct(signature, tools)` using callable tools, and use `dspy.GEPA` or `dspy.MIPROv2` for optimization.
 - Removed undocumented `dspy.dsp` helpers: `timestamp`, `file_tqdm`, `create_directory`, `batch`, `dotdict_lax`, `flatten`, `zipstar`, `zip_first`, `int_or_float`, `groupby_first_item`, `process_grouped_by_first_item`, `grouper`, `lengths2offsets`, `NullContextManager`, `load_batch_backgrounds`, `locate_answers`, `strip_accents`, unused `Tokens` annotation and slicing methods, `Tokenizer.shutdown`, `ColBERTv2RetrieverLocal`, `ColBERTv2RerankerLocal`, and `colbertv2_{get,post}_request_v2_wrapped`. For hosted retrieval, use `dspy.ColBERTv2(url)(query, k=k)` instead of the request wrappers, with `post_requests=True` for POST-only endpoints.
 - Removed the deprecated `dspy.teleprompt.signature_opt` module. Replace `from dspy.teleprompt.signature_opt import SignatureOptimizer` with `from dspy.teleprompt import COPRO` and `SignatureOptimizer(...).compile(student, devset=data, ...)` with `COPRO(...).compile(student, trainset=data, ...)`.
+- Removed `dspy.TwoStepAdapter` (deprecated in 3.5). Replace `dspy.TwoStepAdapter(extraction_lm)` with `dspy.JSONAdapter()` for models supporting structured outputs or `dspy.XMLAdapter()` otherwise. Re-evaluate prompts that relied on a separate extraction LM.
 
 ### Changed Defaults & Behavior
 
+- `dspy.BestOfN` and `dspy.Refine` now respect `trace=None` and `max_trace_size` when publishing the winning attempt. `Refine` no longer includes internal feedback calls in the caller's trace.
+- `JSONAdapter` now returns the declared `Literal` member when a JSON value compares equal but has a different type. For example, `true` and `1.0` now parse as the integer `1` for `Literal[1]`.
 - With an explicit validation set and `report_train_scores=True`, `GRPO` now logs both scores as percentages (e.g., `50.0` instead of `0.5`), matching `Evaluate` and validation-only reporting.
 - Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
 - `dspy.SIMBA` now includes the text of `dspy.Reasoning` values in feedback prompts instead of `<non-serializable: Reasoning>`.
@@ -54,6 +59,13 @@ Add entries under the subsections below, creating a subsection if needed:
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
 - `dspy.syncify` now runs coroutines in a separate thread with the caller's context when an event loop is already running, such as in Jupyter. It no longer requires `nest_asyncio` or patches the caller's loop.
+- `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
+- `dspy.BestOfN` and `dspy.Refine` now count failures separately for each call, raise immediately for `fail_count=0`, and raise the last error instead of returning `None` when every attempt fails.
+- `dspy.SIMBA` now records each evaluated winner's `train_score` in `trial_logs` under its original batch index, not its position among sampled winners.
+- `DataLoader.from_huggingface` now propagates `AttributeError` raised while reading a split instead of retrying the split names as rows and raising a misleading `TypeError`.
+- OpenAI fine-tuning status checks and cancellation now propagate SDK errors instead of reporting transport failures as missing jobs or files. Polling no longer sleeps after observing a terminal status.
+- `Predict` and `Evaluate` now export nested examples and Pydantic models with fields such as `HttpUrl` to JSON instead of raising `TypeError`.
+- `dspy.LM` now matches OpenAI Chat compatibility overrides against the resolved model, not the provider prefix. For example, `gateway/reasoner` uses the reasoning settings for `reasoner`, just as capability checks do.
 
 ### Deprecations
 
