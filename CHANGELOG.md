@@ -54,6 +54,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
 - `dspy.syncify` now runs coroutines in a separate thread with the caller's context when an event loop is already running, such as in Jupyter. It no longer requires `nest_asyncio` or patches the caller's loop.
+- `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
 
 ### Deprecations
 
