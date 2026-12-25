@@ -20,6 +20,8 @@ DEFAULT_CONFIG = dotdict(
     trace=[],
     callbacks=[],
     async_max_workers=8,
+    # Candidate requests of one call (n > 1) that may run at once; 1 sends them one after another.
+    max_concurrent_candidates=1,
     send_stream=None,
     disable_history=False,
     track_usage=False,
