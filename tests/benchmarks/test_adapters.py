@@ -76,10 +76,19 @@ class PlanTrip(dspy.Signature):
     itinerary: Itinerary = dspy.OutputField()
 
 
-@pytest.mark.parametrize("adapter_cls", [dspy.JSONAdapter, BAMLAdapter], ids=lambda cls: cls.__name__)
+@pytest.mark.parametrize("adapter_cls", [*ADAPTERS, BAMLAdapter], ids=lambda cls: cls.__name__)
 def test_format_nested_output_schema(benchmark, adapter_cls):
     prompt = benchmark(adapter_cls().format, PlanTrip, [], {"request": "Three days in Paris."})
-    assert "amenities" in str(prompt.system)
+    assert "amenities" in str(prompt)
+
+
+@pytest.mark.parametrize("adapter_cls", ADAPTERS, ids=lambda cls: cls.__name__)
+def test_parse_nested_output(benchmark, adapter_cls):
+    adapter = adapter_cls()
+    itinerary = Itinerary(city="Paris", days=[{"morning": "Louvre"}, {"evening": "Seine cruise"}])
+    completion = adapter.format_assistant_message_content(PlanTrip, {"itinerary": itinerary})
+    parsed = benchmark(adapter.parse, PlanTrip, completion)
+    assert parsed["itinerary"] == itinerary
 
 
 COMPLETIONS = {

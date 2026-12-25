@@ -2,7 +2,9 @@ import ast
 import enum
 import inspect
 import json
+import threading
 import types
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 
@@ -75,14 +77,103 @@ def _annotation_is_subclass(annotation: Any, expected_base: type) -> bool:
         return False
 
 
+_ADAPTER_CACHE_SIZE = 128
+_adapter_cache: OrderedDict[Any, "_CachedAdapter"] = OrderedDict()
+_adapter_cache_lock = threading.Lock()
+
+
+def _annotation_key(annotation):
+    # Union and Literal equality ignore argument order (and Literal[1] == Literal[True] inside a
+    # tuple), but schemas show both, so the key keeps every argument with its type, in order.
+    return annotation, type(annotation), tuple(map(_annotation_key, get_args(annotation)))
+
+
+def _class_state(cls):
+    # JSON schema generation reads these from the class, and a rebuild replaces its core schema.
+    config = getattr(cls, "model_config", None)
+    return cls.__name__, cls.__doc__, dict(config) if isinstance(config, dict) else config
+
+
+class _CachedAdapter:
+    """A TypeAdapter and its JSON schemas, with the state of the classes they were built from."""
+
+    def __init__(self, annotation):
+        self.adapter = TypeAdapter(annotation)
+        self.schemas = {}
+        self.classes = []
+
+    def track_classes(self):
+        nodes = [self.adapter.core_schema]
+        classes = set()
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, dict):
+                if isinstance(node.get("cls"), type):
+                    classes.add(node["cls"])
+                nodes.extend(node.values())
+            elif isinstance(node, list):
+                nodes.extend(node)
+        self.classes = [(cls, cls.__dict__.get("__pydantic_core_schema__"), _class_state(cls)) for cls in classes]
+
+    def is_current(self):
+        return all(
+            cls.__dict__.get("__pydantic_core_schema__") is core and _class_state(cls) == state
+            for cls, core, state in self.classes
+        )
+
+    def json_schema(self, by_alias=True):
+        """The cached schema itself; callers must not mutate it."""
+        if by_alias not in self.schemas:
+            self.schemas[by_alias] = self.adapter.json_schema(by_alias=by_alias)
+        return self.schemas[by_alias]
+
+
+def _cached_adapter(annotation) -> _CachedAdapter:
+    """Reuse one TypeAdapter per annotation. Unhashable or not fully defined annotations aren't cached,
+    and an entry is rebuilt when a model it uses is rebuilt or its docstring, name, or config changes."""
+    key = _annotation_key(annotation)
+    try:
+        hash(key)
+    except TypeError:  # e.g. unhashable Annotated metadata
+        return _CachedAdapter(annotation)
+    with _adapter_cache_lock:
+        entry = _adapter_cache.get(key)
+        if entry is not None:
+            _adapter_cache.move_to_end(key)
+    if entry is not None and entry.is_current():
+        return entry
+    entry = _CachedAdapter(annotation)
+    if entry.adapter.pydantic_complete:
+        entry.track_classes()
+        with _adapter_cache_lock:
+            _adapter_cache[key] = entry
+            if len(_adapter_cache) > _ADAPTER_CACHE_SIZE:
+                _adapter_cache.popitem(last=False)
+    return entry
+
+
 _BUILTIN_ADAPTERS = {cls: TypeAdapter(cls) for cls in (list, dict, int, float, bool)}
 
 
-def _type_adapter(annotation):
-    # Custom classes can be rebuilt, and Annotated metadata need not be hashable.
+def _type_adapter(annotation) -> TypeAdapter:
+    # Skip the cache's key and staleness checks on the hot serialize_for_json path.
     if type(annotation) is type and annotation in _BUILTIN_ADAPTERS:
         return _BUILTIN_ADAPTERS[annotation]
-    return TypeAdapter(annotation)
+    return _cached_adapter(annotation).adapter
+
+
+def _copy_containers(value):
+    # JSON schemas hold JSON values, so copying dicts and lists copies everything mutable (3x faster than deepcopy).
+    if isinstance(value, dict):
+        return {k: _copy_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_containers(v) for v in value]
+    return value
+
+
+def _json_schema(annotation, by_alias=True) -> dict[str, Any]:
+    """A copy of `TypeAdapter(annotation).json_schema(by_alias=by_alias)`, generated once per annotation."""
+    return _copy_containers(_cached_adapter(annotation).json_schema(by_alias))
 
 
 def serialize_for_json(value: Any) -> Any:
@@ -169,9 +260,8 @@ def _get_json_schema(field_type):
             return [move_type_to_front(item) for item in d]
         return d
 
-    schema = pydantic.TypeAdapter(field_type).json_schema()
-    schema = move_type_to_front(schema)
-    return schema
+    # move_type_to_front builds new containers, so the cached schema is never handed out.
+    return move_type_to_front(_cached_adapter(field_type).json_schema())
 
 
 def translate_field_type(field_name, field_info):
@@ -262,7 +352,7 @@ def parse_value(value, annotation):
 
     if origin in (Union, types.UnionType) and type(None) in get_args(annotation) and str in get_args(annotation):
         # Handle union annotations, e.g., `str | None`, `Optional[str]`, `Union[str, int, None]`, etc.
-        return TypeAdapter(annotation).validate_python(value)
+        return _type_adapter(annotation).validate_python(value)
 
     candidate = json_repair.loads(value)  # json_repair.loads returns "" on failure.
     if candidate == "" and value != "":
@@ -277,7 +367,7 @@ def parse_value(value, annotation):
         if _annotation_is_subclass(annotation, DspyType):
             try:
                 # For dspy.Type, try parsing from the original value in case it has a custom parser
-                return TypeAdapter(annotation).validate_python(value)
+                return _type_adapter(annotation).validate_python(value)
             except pydantic.ValidationError:
                 raise e
         raise
