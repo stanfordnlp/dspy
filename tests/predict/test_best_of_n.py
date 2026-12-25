@@ -78,3 +78,20 @@ def test_refine_module_custom_fail_count():
     assert module_call_count[0] == 2, (
         "Module should have been called exactly 2 times, but was called %d times" % module_call_count[0]
     )
+
+
+@pytest.mark.parametrize("wrapper", [BestOfN, dspy.Refine])
+@pytest.mark.parametrize("fail_count, attempts", [(0, 1), (None, 2)])
+def test_failure_budget_per_call(wrapper, fail_count, attempts):
+    calls = 0
+
+    def reward_fn(kwargs, pred):
+        nonlocal calls
+        calls += 1
+        raise ValueError(f"failure {calls}")
+
+    program = wrapper(Predict("question -> answer"), N=2, reward_fn=reward_fn, threshold=1, fail_count=fail_count)
+    with dspy.context(lm=DummyLM([{"answer": "Brussels"}] * 4)):
+        for call in (1, 2):
+            with pytest.raises(ValueError, match=f"failure {call * attempts}"):
+                program(question="What is the capital of Belgium?")
