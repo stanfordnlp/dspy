@@ -26,6 +26,25 @@ def test_simba_feedback_preserves_reasoning():
     assert recursive_mask(output) == {"reasoning": "because"}
 
 
+def test_simba_logs_subsampled_winner_under_original_batch():
+    class Program(dspy.Module):
+        step = 0
+
+        def __init__(self):
+            self.predict = dspy.Predict("x -> y")
+
+        def forward(self, x):
+            return self.step
+
+    steps = iter([1, 2, 3])
+    optimizer = dspy.SIMBA(metric=lambda example, pred: pred, bsize=1, num_candidates=1, max_steps=3, num_threads=1)
+    optimizer.strategies = [lambda bucket, program, **kwargs: setattr(program, "step", next(steps))]
+    with dspy.context(lm=DummyLM([])):
+        result = optimizer.compile(Program(), trainset=[dspy.Example(x=1).with_inputs("x")])
+
+    assert result.trial_logs == {0: {}, 1: {}, 2: {"train_score": 3.0}}
+
+
 class DummyModule(dspy.Module):
     def __init__(self):
         super().__init__()
