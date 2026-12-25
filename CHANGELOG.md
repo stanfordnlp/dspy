@@ -46,6 +46,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Changed Defaults & Behavior
 
+- `LM.finetune()` now works with `dspy.LM(..., provider=DatabricksProvider())` and preserves the caller's `train_kwargs`. Read `finetunable` and `TrainingJob` from the provider instance instead of the class, and use `job.finetuning_run` instead of `job.run`. Calling `kill()` on an unlaunched local LM no longer requires SGLang.
 - With an explicit validation set and `report_train_scores=True`, `GRPO` now logs both scores as percentages (e.g., `50.0` instead of `0.5`), matching `Evaluate` and validation-only reporting.
 - Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
 - `dspy.SIMBA` now includes the text of `dspy.Reasoning` values in feedback prompts instead of `<non-serializable: Reasoning>`.
