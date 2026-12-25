@@ -873,21 +873,27 @@ class PythonInterpreter:
 
     def _inject_large_var(self, name: str, value: str, loader: str) -> bool:
         """Load a large variable into the sandbox's ``_SENT_VARS`` through its file system, parsed by ``loader``.
-        Returns whether it loaded; a failure leaves the session as it was."""
-        if self._send_request("inject_var", {"name": name, "value": value}, f"injecting variable '{name}'", True) is None:
+        Returns whether it loaded; a failure leaves the session as it was. A variable over LARGE_VAR_THRESHOLD always
+        went through this file, which stays, so failing to write it still ends the session rather than leaving an
+        older file for the fallback to read."""
+        literal = loader == "__import__('builtins').eval"
+        context = f"injecting variable '{name}'"
+        if self._send_request("inject_var", {"name": name, "value": value}, context, literal) is None:
             return False
         path = f"/tmp/dspy_vars/{name}.json"
+        sent = "vars(__import__('sys')).setdefault('__dspy_vars', {})"
         code = (
+            f"{sent}.pop({name!r}, None)\n"
             "try:\n"
-            f"    vars(__import__('sys')).setdefault('__dspy_vars', {{}})[{name!r}] = "
-            f"{loader}(__import__('builtins').open({path!r}).read())\n"
+            f"    {sent}[{name!r}] = {loader}(__import__('builtins').open({path!r}).read())\n"
             "except Exception:\n"
-            "    print('failed')\n"
+            "    pass\n"
         )
-        if loader == "__import__('builtins').eval":  # the file of a variable over LARGE_VAR_THRESHOLD always stayed
+        if literal:
             code += f"with __import__('contextlib').suppress(OSError):\n    __import__('os').remove({path!r})\n"
+        code += f"{name!r} in {sent}"
         response = self._send_request("execute", {"code": code}, f"loading variable '{name}'", True)
-        return response is not None and response["result"].get("output") == ""
+        return response is not None and response["result"].get("output") is True
 
     @with_callbacks
     def execute(
@@ -910,6 +916,7 @@ class PythonInterpreter:
             if self._inject_large_var(name, value, loader):
                 self._sent_vars[name] = serialized
             else:
+                self._sent_vars.pop(name, None)  # the sandbox no longer holds the earlier value either
                 unsent.add(name)
         if unsent:
             code = self._inject_variables(source, variables, frozenset(unsent))
