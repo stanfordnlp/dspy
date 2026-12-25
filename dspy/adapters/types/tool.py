@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import inspect
 import json
 from decimal import Decimal
@@ -62,6 +63,49 @@ def _json_schema_instance(value: Any, bytes_mode: Literal["utf8", "base64", "hex
     if bytes_mode is not None and not isinstance(value, Number):
         return _json_field_value(value, bytes_mode)
     return value
+
+
+_CACHE_SIZE = 1024
+_schema_validators: dict[str, Any] = {}
+_wrapper_models: dict[int, tuple[Any, type[BaseModel]]] = {}
+
+
+def _validate_json_schema(instance: Any, schema: dict[str, Any]) -> None:
+    """``jsonschema.validate``, reusing the checked validator of a schema seen before instead of rebuilding it."""
+    import jsonschema
+
+    try:
+        key = json.dumps(schema)
+    except (TypeError, ValueError):
+        jsonschema.validate(instance=instance, schema=schema)
+        return
+    # The text tells 1 from True and the equality tells a list from a tuple, so a hit is the same schema.
+    validator = _schema_validators.get(key)
+    if validator is None or validator.schema != schema:
+        # Build from a copy: callers can edit a tool's schema in place, which must not change a cached validator.
+        schema = copy.deepcopy(schema)
+        cls = jsonschema.validators.validator_for(schema)
+        cls.check_schema(schema)
+        validator = cls(schema)
+        if len(_schema_validators) >= _CACHE_SIZE:
+            _schema_validators.clear()
+        _schema_validators[key] = validator
+    error = jsonschema.exceptions.best_match(validator.iter_errors(instance))
+    if error is not None:
+        raise error
+
+
+def _wrapper_model(annotation: Any) -> type[BaseModel]:
+    """A pydantic model with one required field, `value`, of type ``annotation``, built once per annotation object."""
+    cached = _wrapper_models.get(id(annotation))
+    if cached is not None and cached[0] is annotation:
+        return cached[1]
+    model = create_model("Wrapper", value=(annotation, ...))
+    if len(_wrapper_models) >= _CACHE_SIZE:
+        _wrapper_models.clear()
+    # Keeping the annotation alive keeps its id from being reused while cached.
+    _wrapper_models[id(annotation)] = (annotation, model)
+    return model
 
 
 def _is_json(value: Any) -> bool:
@@ -211,10 +255,10 @@ class Tool(Type):
             ):
                 continue
             if type_str is not None and type_str != "Any":
-                from jsonschema import ValidationError, validate
+                from jsonschema import ValidationError
 
                 try:
-                    validate(instance=_json_schema_instance(v), schema=schema)
+                    _validate_json_schema(_json_schema_instance(v), schema)
                 except ValidationError as e:
                     raise ValueError(f"Arg {k} is invalid: {e.message}")
             to_parse.append(k)
@@ -225,7 +269,7 @@ class Tool(Type):
             if k in self.arg_types and self.arg_types[k] != Any:
                 # Create a pydantic model wrapper with a dummy field `value` to parse the arg to the correct type.
                 # This is specifically useful for handling nested Pydantic models like `list[list[MyPydanticModel]]`
-                pydantic_wrapper = create_model("Wrapper", value=(self.arg_types[k], ...))
+                pydantic_wrapper = _wrapper_model(self.arg_types[k])
                 if type(v) in (dict, list) and _is_json(v):
                     # JSON data, as an LM or a sandbox sends: read as JSON, where a strict model's tuple is a list.
                     parsed = pydantic_wrapper.model_validate_json(json.dumps({"value": v}))

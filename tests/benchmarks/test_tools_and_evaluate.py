@@ -32,6 +32,14 @@ def test_call_scalar_tool(benchmark):
     assert benchmark(dspy.Tool(convert), amount=15.0, rate=1.25, digits=2) == 18.75
 
 
+def test_call_structured_tool(benchmark):
+    # A model and a list argument go through JSON-schema validation and pydantic parsing on every call.
+    tool = dspy.Tool(book_trip)
+    args = {"destination": {"street": "1 Main", "city": "Paris"}, "nights": 2, "travelers": ["Ann", "Bo"]}
+    tool(**args)
+    assert benchmark(tool, **args) == "Booked 2 nights in Paris."
+
+
 def test_tool_as_function_schema(benchmark):
     tool = dspy.Tool(book_trip)
     assert benchmark(tool.as_function_tool) is not None

@@ -490,6 +490,24 @@ def test_tool_honors_updated_scalar_constraints():
         tool(x=2)
 
 
+def test_tool_honors_schema_edits_after_calls():
+    def tag(items: list[int]) -> int:
+        return len(items)
+
+    tool, other = Tool(tag), Tool(tag)
+    assert tool(items=[1, 2]) == other(items=[1, 2]) == 2
+    tool.args["items"]["maxItems"] = 1
+    with pytest.raises(ValueError, match="Arg items is invalid"):
+        tool(items=[1, 2])
+    # An equal schema on another tool keeps its own constraints.
+    assert other(items=[1, 2]) == 2
+    tool.args["items"] = {"type": "array"}
+    tool.arg_types["items"] = list[str]
+    with pytest.raises(ValueError, match="valid string"):
+        tool(items=[1])
+    assert tool(items=["a", "b"]) == 2
+
+
 def test_parameter_desc():
     tool = Tool(dummy_function, arg_desc={"x": "The x parameter"})
     assert tool.args["x"]["description"] == "The x parameter"
