@@ -939,6 +939,31 @@ def test_ignores_parent_package_json_and_node_modules(monkeypatch, tmp_path):
 # =============================================================================
 
 
+def test_tool_added_after_execution(configure_pooled_interpreter):
+    sandbox = configure_pooled_interpreter(tools={"first": lambda: "one"})
+    assert sandbox.execute("first()") == "one"
+    sandbox.tools["second"] = lambda: "two"
+    assert sandbox.execute("second()") == "two"
+
+
+def test_last_tool_removed_after_execution(configure_pooled_interpreter):
+    sandbox = configure_pooled_interpreter(tools={"first": lambda: "one"})
+    assert sandbox.execute("first()") == "one"
+    sandbox.tools.clear()
+    with pytest.raises(CodeExecutionError, match=r"NameError:.*first"):
+        sandbox.execute("first()")
+
+
+def test_submit_tracks_output_field_changes(configure_pooled_interpreter):
+    fields = [{"name": "answer"}]
+    sandbox = configure_pooled_interpreter(output_fields=fields)
+    assert sandbox.execute("SUBMIT(1)") == FinalOutput({"answer": 1})
+    fields[0]["name"] = "score"
+    assert sandbox.execute("SUBMIT(2)") == FinalOutput({"score": 2})
+    sandbox.output_fields = None
+    assert sandbox.execute("SUBMIT(3)") == FinalOutput({"output": 3})
+
+
 def test_tool_with_typed_signature(configure_pooled_interpreter):
     """Test that tools get proper typed signatures from inspect."""
 

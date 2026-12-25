@@ -340,8 +340,6 @@ class _NestedInterpreter:
         })
         if hasattr(interpreter, "output_fields"):
             interpreter.output_fields = output_fields
-        if hasattr(interpreter, "_tools_registered"):
-            interpreter._tools_registered = False  # register the tools anew, as RLM does for its interpreters
         self._busy = True
         self._thread.submit(contextvars.copy_context().run, self._run, code, variables)
         return self._next()

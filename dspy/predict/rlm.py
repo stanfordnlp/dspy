@@ -875,9 +875,6 @@ class RLM(Module):
         interpreter.tools.update(execution_tools)
         if hasattr(interpreter, "output_fields"):
             interpreter.output_fields = self._get_output_fields_info()
-        # Reset registration flag to force re-registration with fresh tools
-        if hasattr(interpreter, "_tools_registered"):
-            interpreter._tools_registered = False
 
     @contextmanager
     def _interpreter_context(

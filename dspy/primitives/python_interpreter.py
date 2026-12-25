@@ -230,6 +230,8 @@ class PythonInterpreter:
         ```
     """
 
+    _last_registration = "{}"  # A fresh sandbox has no tools and the default SUBMIT.
+
     def __init__(
         self,
         deno_command: list[str] | None = None,
@@ -293,7 +295,6 @@ class PythonInterpreter:
         if isinstance(sandbox_packages, str):
             raise TypeError(f"sandbox_packages must be a list of package names, like [{sandbox_packages!r}]")
         self.sandbox_packages = tuple(sandbox_packages)
-        self._tools_registered = False
         # TODO later on add enable_run (--allow-run) by proxying subprocess.run through Deno.run() to fix 'emscripten does not support processes' error
 
         self._uses_default_deno_command = not deno_command
@@ -553,32 +554,20 @@ class PythonInterpreter:
         return params
 
     def _register_tools(self) -> None:
-        """Register tools and output fields with the sandbox."""
-        if self._tools_registered:
-            return
-
-        # Build registration params with typed tool signatures
+        """Refresh sandbox wrappers only when their signatures change."""
         params = {}
-
         if self.tools:
-            tools_info = []
-            for name, fn in self.tools.items():
-                tools_info.append({
-                    "name": name,
-                    "parameters": self._extract_parameters(fn)
-                })
-            params["tools"] = tools_info
-
+            params["tools"] = [
+                {"name": name, "parameters": self._extract_parameters(fn)} for name, fn in self.tools.items()
+            ]
         if self.output_fields is not None:
             params["outputs"] = self.output_fields
 
-        # Skip if nothing to register
-        if not params:
-            self._tools_registered = True
-            return
-
-        self._send_request("register", params, "registering tools/outputs")
-        self._tools_registered = True
+        # Snapshot the wire values so in-place edits to output fields or defaults are visible.
+        registration = json.dumps(params)
+        if registration != self._last_registration:
+            self._send_request("register", params, "registering tools/outputs")
+            self._last_registration = registration
 
     def _handle_tool_call(self, request: dict) -> None:
         """Handle a tool call request from the sandbox."""

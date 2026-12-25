@@ -137,10 +137,8 @@ def _interpreter_pool() -> Iterator[dict[str, Any]]:
 def pooled_interpreter(_interpreter_pool: dict[str, Any]):
     """A shared PythonInterpreter with per-test namespace restoration.
 
-    Per-test tools and output_fields may be set by mutating ``.tools`` /
-    ``.output_fields`` and clearing ``_tools_registered`` (the same protocol
-    RLM uses for caller-owned interpreters); teardown restores both along
-    with the sandbox's global namespace.
+    Tests may mutate ``.tools`` and ``.output_fields``. Teardown restores
+    both along with the sandbox's global namespace.
     """
     from dspy.primitives.code_interpreter import CodeInterpreterError
     from dspy.primitives.python_interpreter import PythonInterpreter
@@ -156,7 +154,6 @@ def pooled_interpreter(_interpreter_pool: dict[str, Any]):
     try:
         interpreter.tools.clear()
         interpreter.output_fields = None
-        interpreter._tools_registered = False
         interpreter.execute("_pool_reset()")
     except CodeInterpreterError:
         # The test that just ran killed the session. Surface that loudly on
@@ -175,7 +172,6 @@ def configure_pooled_interpreter(pooled_interpreter):
             pooled_interpreter.tools.update(tools)
         if output_fields is not None:
             pooled_interpreter.output_fields = output_fields
-        pooled_interpreter._tools_registered = False
         return pooled_interpreter
 
     return configure
