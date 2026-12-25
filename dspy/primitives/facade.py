@@ -401,9 +401,14 @@ def _entrypoint(tool: Any) -> Callable[..., Any]:
     if not isinstance(tool, Tool):
         return tool
 
+    is_async = inspect.iscoroutinefunction(tool.func) or inspect.iscoroutinefunction(tool.func.__call__)
+
     @functools.wraps(tool.func)
-    def entrypoint(**kwargs: Any) -> Any:
-        return tool(**kwargs)
+    def entrypoint(*args: Any, **kwargs: Any) -> Any:
+        positional = inspect.signature(tool.func).bind_partial(*args).arguments if args else {}
+        if is_async:
+            return run_async(tool.acall(**positional, **kwargs))
+        return tool(**positional, **kwargs)
 
     return entrypoint
 
