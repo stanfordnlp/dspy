@@ -1,4 +1,6 @@
+import hashlib
 import os
+import pickle
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -77,18 +79,12 @@ def write_lines(file_path, data):
 def save_data(
     data: list[dict[str, Any]],
 ) -> str:
-    from dspy.utils.hasher import Hasher
-
-    # Assign a unique name to the file based on the data hash
-    hash = Hasher.hash(data)
-    file_name = f"{hash}.jsonl"
+    file_name = f"{hashlib.sha256(pickle.dumps(data)).hexdigest()}.jsonl"
 
     finetune_dir = get_finetune_directory()
     file_path = os.path.join(finetune_dir, file_name)
     file_path = os.path.abspath(file_path)
-    with open(file_path, "wb") as f:
-        for item in data:
-            f.write(dumps(item).encode() + b"\n")
+    write_lines(file_path, data)
     return file_path
 
 
