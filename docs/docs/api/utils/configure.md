@@ -23,7 +23,7 @@ Every DSPy module will use these defaults unless you override them with
 | `adapter` | `None` | Formats prompts and parses LM responses. When `None`, modules use [`dspy.XMLAdapter(use_native_function_calling=True)`](../adapters/XMLAdapter.md): native tool calling when the LM supports it, text otherwise. |
 | `callbacks` | `[]` | Observability and logging hooks. See [Observability](../../tutorials/observability/index.md). |
 | `track_usage` | `False` | Record token counts for every LM call. |
-| `async_max_workers` | `8` | Maximum concurrent workers for async operations. |
+| `async_max_workers` | `64` | Maximum concurrent workers for async operations. |
 | `num_threads` | `8` | Thread count for [`dspy.Parallel`](../modules/Parallel.md). |
 | `max_errors` | `10` | Stop parallel execution after this many errors. |
 | `disable_history` | `False` | Stop recording LM call history. |

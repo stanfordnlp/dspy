@@ -52,6 +52,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
+- The default `async_max_workers` is now 64 instead of 8, so `dspy.asyncify` and `dspy.streamify` on a sync program run up to 64 calls at once and can send up to 64 concurrent LM requests. To keep the old limit, call `dspy.configure(async_max_workers=8)`.
 
 ### Deprecations
 

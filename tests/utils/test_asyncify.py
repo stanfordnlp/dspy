@@ -11,7 +11,7 @@ from dspy.utils.asyncify import get_limiter
 @pytest.mark.anyio
 async def test_async_limiter():
     limiter = get_limiter()
-    assert limiter.total_tokens == 8, "Default async capacity should be 8"
+    assert limiter.total_tokens == 64, "Default async capacity should be 64"
     assert get_limiter() == limiter, "AsyncLimiter should be a singleton"
 
     with dspy.context(async_max_workers=16):
