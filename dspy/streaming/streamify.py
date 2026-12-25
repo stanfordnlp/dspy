@@ -188,7 +188,7 @@ def streamify(
     status_streaming_callback = StatusStreamingCallback(status_message_provider)
 
     async def generator(args, kwargs, stream: "MemoryObjectSendStream"):
-        callbacks = list(settings.callbacks)
+        callbacks = list(settings.callbacks or [])
         if not any(isinstance(c, StatusStreamingCallback) for c in callbacks):
             callbacks.append(status_streaming_callback)
 

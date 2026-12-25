@@ -30,6 +30,9 @@ def test_streamify_uses_callbacks_from_each_call():
     first.on_lm_start.assert_called_once()
     second.on_lm_start.assert_called_once()
 
+    with dspy.context(lm=lm, callbacks=None):
+        assert isinstance(list(program(question="Name a color"))[-1], dspy.Prediction)
+
 
 @pytest.mark.anyio
 async def test_streamify_yields_expected_response_chunks(openai_test_server):
