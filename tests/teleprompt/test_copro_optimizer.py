@@ -1,3 +1,5 @@
+import pytest
+
 import dspy
 from dspy import Example
 from dspy.teleprompt import COPRO
@@ -176,3 +178,25 @@ def test_statistics_tracking_during_optimization():
     ), "Optimizer did not properly populate the latest results statistics"
 
     # Additional detailed checks can be added here to verify the contents of the tracked statistics
+
+
+def test_num_threads_reaches_evaluate(monkeypatch):
+    import dspy.teleprompt.copro_optimizer as copro_module
+
+    class StopEvaluateError(Exception):
+        pass
+
+    seen = []
+
+    def spy_evaluate(**kwargs):
+        seen.append(kwargs.get("num_threads"))
+        raise StopEvaluateError
+
+    monkeypatch.setattr(copro_module, "Evaluate", spy_evaluate)
+    optimizer = COPRO(metric=simple_metric, breadth=2, depth=1, num_threads=3)
+
+    for eval_kwargs in (None, {"num_threads": 1}):
+        with pytest.raises(StopEvaluateError):
+            optimizer.compile(SimpleModule("input -> output"), trainset=trainset, eval_kwargs=eval_kwargs)
+
+    assert seen == [3, 1]
