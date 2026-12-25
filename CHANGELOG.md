@@ -60,6 +60,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.BestOfN` and `dspy.Refine` now count failures separately for each call, raise immediately for `fail_count=0`, and raise the last error instead of returning `None` when every attempt fails.
 - `dspy.SIMBA` now records each evaluated winner's `train_score` in `trial_logs` under its original batch index, not its position among sampled winners.
 - `DataLoader.from_huggingface` now propagates `AttributeError` raised while reading a split instead of retrying the split names as rows and raising a misleading `TypeError`.
+- OpenAI fine-tuning status checks and cancellation now propagate SDK errors instead of reporting transport failures as missing jobs or files. Polling no longer sleeps after observing a terminal status.
 
 ### Deprecations
 
