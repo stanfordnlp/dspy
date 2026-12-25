@@ -42,6 +42,12 @@ Add entries under the subsections below, creating a subsection if needed:
 
 - Removed `dspy.predict.avatar.Avatar` and `dspy.AvatarOptimizer`. Neither could be constructed since DSPy 2.6 because both required the removed `dspy.TypedPredictor`. Replace `Avatar(signature, tools)` with `dspy.ReAct(signature, tools)` using callable tools, and use `dspy.GEPA` or `dspy.MIPROv2` for optimization.
 
+### Changed Defaults & Behavior
+
+- Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
+- `dspy.SIMBA` now includes the text of `dspy.Reasoning` values in feedback prompts instead of `<non-serializable: Reasoning>`.
+- `dspy.streamify` now uses the callbacks active when each stream starts, so later `dspy.configure(callbacks=...)` and `dspy.context(callbacks=...)` changes apply to existing wrappers.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
