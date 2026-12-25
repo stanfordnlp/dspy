@@ -40,10 +40,8 @@ class TrainingJobDatabricks(TrainingJob):
 
 
 class DatabricksProvider(Provider):
-    def __init__(self):
-        super().__init__()
-        self.finetunable = True
-        self.TrainingJob = TrainingJobDatabricks
+    finetunable = True
+    TrainingJob = TrainingJobDatabricks
 
     @staticmethod
     def is_provider_model(model: str) -> bool:
@@ -185,7 +183,6 @@ class DatabricksProvider(Provider):
                     f"String `train_data_format` must be one of 'chat' or 'completion', but received: {train_data_format}."
                 )
 
-        train_kwargs = dict(train_kwargs or {})
         if "train_data_path" not in train_kwargs:
             raise ValueError("The `train_data_path` must be provided to finetune on Databricks.")
         # Add the file name to the directory path.
@@ -212,19 +209,23 @@ class DatabricksProvider(Provider):
         deploy_timeout = train_kwargs.pop("deploy_timeout", 900)
 
         logger.info("Starting finetuning on Databricks... this might take a few minutes to finish.")
-        job.finetuning_run = fm.create(model=model, **train_kwargs)
+        finetuning_run = fm.create(
+            model=model,
+            **train_kwargs,
+        )
+
+        job.run = finetuning_run
 
         # Wait for the finetuning run to be ready.
         while True:
-            job.finetuning_run = fm.get(job.finetuning_run)
-            status = job.finetuning_run.status.display_name
-            if status == "Completed":
+            job.run = fm.get(job.run)
+            if job.run.status.display_name == "Completed":
                 logger.info("Finetuning run completed successfully!")
                 break
-            elif status == "Failed":
+            elif job.run.status.display_name == "Failed":
                 raise ValueError(
-                    f"Finetuning run failed with status: {status}. Please check the Databricks "
-                    f"workspace for more details. Finetuning job's metadata: {job.finetuning_run}."
+                    f"Finetuning run failed with status: {job.run.status.display_name}. Please check the Databricks "
+                    f"workspace for more details. Finetuning job's metadata: {job.run}."
                 )
             else:
                 time.sleep(60)
