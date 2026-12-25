@@ -54,7 +54,7 @@ class UsageTracker:
         result = dict(usage_entry1)
         for k, v in usage_entry2.items():
             current_v = result.get(k)
-            if isinstance(v, dict) or isinstance(current_v, dict):
+            if isinstance(v, dict) and isinstance(current_v, dict):
                 result[k] = self._merge_usage_entries(current_v, v)
             elif current_v is None:
                 if v is not None:
