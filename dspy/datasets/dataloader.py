@@ -13,7 +13,12 @@ def _to_examples(rows, fields, input_keys) -> list[dspy.Example]:
     examples = []
     for row in rows:
         keys = row.keys() if fields is None else fields
-        examples.append(dspy.Example({key: row[key] for key in keys}).with_inputs(*input_keys))
+        example = dspy.Example({key: row[key] for key in keys})
+        if input_keys:
+            example = example.with_inputs(*input_keys)
+        else:
+            example._input_keys = set()
+        examples.append(example)
     return examples
 
 
