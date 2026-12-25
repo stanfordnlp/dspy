@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
