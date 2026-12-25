@@ -506,6 +506,24 @@ async def test_react_replays_submit_when_output_is_named_tool_calls(use_async, m
     ]
 
 
+@pytest.mark.parametrize("thought", [None, "Paris fits the request."])
+def test_react_keeps_submitted_next_thought_separate_from_model_reasoning(thought):
+    outputs = {"answer": "Paris", "next_thought": "Book a train."}
+    lm = recording_lm([make_response(thinking=thought, tool_calls=[("s", "submit", outputs)])])
+
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_native_function_calling=True)):
+        pred = dspy.ReAct("question -> answer, next_thought", tools=[])(question="Where should I go?")
+
+    event = pred.history.messages[0]
+    assert pred.next_thought == outputs["next_thought"]
+    assert event["answer"] == outputs["answer"]
+    assert event["tool_calls"].tool_call_results.tool_call_results[0].value == outputs
+    if thought is None:
+        assert "next_thought" not in event
+    else:
+        assert event["next_thought"] == thought
+
+
 @pytest.mark.parametrize("reserved", ["history", "termination_reason"])
 def test_react_rejects_reserved_output_field_names(reserved):
     with pytest.raises(ValueError, match=reserved):
