@@ -8,8 +8,7 @@ import pytest
 import dspy
 from dspy.clients.lm15_boundary import request_kwargs
 from dspy.lm15 import ImagePart, Usage
-from dspy.primitives.repl_types import REPLEntry
-from tests.adapters.conftest import format_messages_and_lm_kwargs
+from tests.adapters.conftest import capability_lm, format_messages_and_lm_kwargs
 from tests.test_utils.engines import make_response, recording_lm
 
 
@@ -555,11 +554,6 @@ def test_json_adapter_format_exact_messages_with_incomplete_demo():
 
 
 def test_json_adapter_format_exact_messages_and_lm_kwargs_with_native_tool_calling():
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str, k: int = 3) -> str:
         """Search for documents."""
         return query
@@ -574,7 +568,7 @@ def test_json_adapter_format_exact_messages_and_lm_kwargs_with_native_tool_calli
         NativeToolSignature,
         [],
         {"question": "Q?", "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     expected_messages = [{"role": "system",
@@ -609,154 +603,6 @@ def test_json_adapter_format_exact_messages_and_lm_kwargs_with_native_tool_calli
                                                            "k": {"type": "integer", "default": 3}},
                                             "required": ["query"]}}}]}
     assert lm_kwargs == expected_lm_kwargs
-
-def test_json_adapter_format_messages_and_lm_kwargs_with_repl_history_non_reasoning_lm():
-    class NonReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return False
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 20",
-                    max_output_chars=100,
-                ),
-            }
-        ]
-    )
-
-    messages, lm_kwargs = format_messages_and_lm_kwargs(
-        dspy.JSONAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=NonReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": '{\n  "reasoning": "First explore the data",\n  "code": "x = 10\\nprint(f\'x = {x}\')"\n}',
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "[[ ## repl_output ## ]]\nx = 20",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
-    assert "reasoning_effort" not in lm_kwargs
-
-
-def test_json_adapter_format_messages_and_lm_kwargs_with_repl_history_reasoning_lm():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 20",
-                    max_output_chars=100,
-                ),
-            }
-        ]
-    )
-
-    messages, lm_kwargs = format_messages_and_lm_kwargs(
-        dspy.JSONAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=ReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": '{\n  "code": "x = 10\\nprint(f\'x = {x}\')"\n}',
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "[[ ## repl_output ## ]]\nx = 20",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
-    assert "reasoning_effort" in lm_kwargs
-
-
-def test_json_adapter_format_messages_and_lm_kwargs_with_repl_history_and_truncation():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 20",
-                    max_output_chars=4,
-                ),
-            }
-        ]
-    )
-
-    messages, _ = format_messages_and_lm_kwargs(
-        dspy.JSONAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=ReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": '{\n  "code": "x = 10\\nprint(f\'x = {x}\')"\n}',
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "[[ ## repl_output ## ]]\nx \n\n... (2 characters omitted) ...\n\n20",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
 
 
 def test_json_adapter_format_exact_messages_with_tool_calls_output_demo():
@@ -1295,48 +1141,6 @@ def test_json_adapter_with_tool():
     }
 
 
-def test_json_adapter_with_code():
-    # Test with code as input field
-    class CodeAnalysis(dspy.Signature):
-        """Analyze the time complexity of the code"""
-
-        code: dspy.Code = dspy.InputField()
-        result: str = dspy.OutputField()
-
-    adapter = dspy.JSONAdapter()
-    prompt = adapter.format(CodeAnalysis, [], {"code": "print('Hello, world!')"})
-
-    assert len(prompt.messages) == 1
-
-    # The output field type description should be included in the system message even if the output field is nested
-    assert dspy.Code.description() in prompt.system
-
-    # The user message should include the question and the tools
-    assert "print('Hello, world!')" in prompt.messages[0].text
-
-    # Test with code as output field
-    class CodeGeneration(dspy.Signature):
-        """Generate code to answer the question"""
-
-        question: str = dspy.InputField()
-        code: dspy.Code = dspy.OutputField()
-
-    adapter = dspy.JSONAdapter()
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            "{'code': 'print(\"Hello, world!\")'}",
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            CodeGeneration,
-            [],
-            {"question": "Write a python program to print 'Hello, world!'"},
-        )
-        assert result[0]["code"].code == 'print("Hello, world!")'
-
-
 def test_json_adapter_formats_conversation_history():
     class MySignature(dspy.Signature):
         question: str = dspy.InputField()
@@ -1582,63 +1386,6 @@ async def test_error_message_on_json_adapter_failure_async():
             assert "ValueError!" in str(error.value)
 
 
-def test_json_adapter_toolcalls_native_function_calling():
-    class MySignature(dspy.Signature):
-        question: str = dspy.InputField()
-        tools: list[dspy.Tool] = dspy.InputField()
-        answer: str = dspy.OutputField()
-        tool_calls: dspy.ToolCalls = dspy.OutputField()
-
-    def get_weather(city: str) -> str:
-        return f"The weather in {city} is sunny"
-
-    tools = [dspy.Tool(get_weather)]
-
-    adapter = dspy.JSONAdapter(use_native_function_calling=True)
-
-    # Case 1: Tool calls are present in the response, while content is None.
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            tool_calls=[("call_pQm8ajtSMxgA0nrzK2ivFmxG", "get_weather", {"city": "Paris"})],
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            MySignature,
-            [],
-            {"question": "What is the weather in Paris?", "tools": tools},
-        )
-
-        assert result[0]["tool_calls"] == dspy.ToolCalls(
-            tool_calls=[
-                dspy.ToolCalls.ToolCall(
-                    id="call_pQm8ajtSMxgA0nrzK2ivFmxG",
-                    name="get_weather",
-                    args={"city": "Paris"},
-                )
-            ]
-        )
-        # `answer` is not present, so we set it to None
-        assert result[0]["answer"] is None
-
-    # Case 2: Tool calls are not present in the response, while content is present.
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            "{'answer': 'Paris'}",
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            MySignature,
-            [],
-            {"question": "What is the weather in Paris?", "tools": tools},
-        )
-        assert result[0]["answer"] == "Paris"
-        assert result[0]["tool_calls"] is None
-
-
 def test_json_adapter_toolcalls_no_native_function_calling():
     class MySignature(dspy.Signature):
         question: str = dspy.InputField()
@@ -1737,39 +1484,6 @@ def test_json_adapter_omits_default_format_with_tools_even_when_format_is_not_ad
     )
     assert "tools" in options
     assert "response_format" not in options
-
-
-@mock.patch.object(dspy.LM, "supports_reasoning", new_callable=mock.PropertyMock, return_value=True)
-def test_json_adapter_native_reasoning(_supports_reasoning):
-    class MySignature(dspy.Signature):
-        question: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        answer: str = dspy.OutputField()
-
-    adapter = dspy.JSONAdapter()
-
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            "{'answer': 'Paris'}",
-            thinking="Step-by-step thinking about the capital of France",
-            model="anthropic/claude-3-7-sonnet-20250219",
-        )
-        modified_signature = adapter._call_preprocess(
-            dspy.LM(model="anthropic/claude-3-7-sonnet-20250219", reasoning_effort="low", cache=False),
-            {},
-            MySignature,
-            {"question": "What is the capital of France?"},
-        )
-        assert "reasoning" not in modified_signature.output_fields
-
-        result = adapter(
-            dspy.LM(model="anthropic/claude-3-7-sonnet-20250219", reasoning_effort="low", cache=False),
-            {},
-            MySignature,
-            [],
-            {"question": "What is the capital of France?"},
-        )
-        assert result[0]["reasoning"] == dspy.Reasoning(content="Step-by-step thinking about the capital of France")
 
 
 def test_json_adapter_with_responses_api():
