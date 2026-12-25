@@ -22,6 +22,7 @@ HOST_CONFIG = (
     json.dumps(
         {
             "framework": None,
+            "installCommand": "",
             "buildCommand": "true",
             "outputDirectory": ".",
             "redirects": [

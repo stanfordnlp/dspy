@@ -84,6 +84,49 @@ def test_save_and_load_with_json(tmp_path):
     assert new_model.predict.demos[1] == model.predict.demos[1].toDict()
 
 
+def test_save_json_serializes_non_json_types_and_keeps_format(tmp_path):
+    import dataclasses
+    import datetime
+    import enum
+    import uuid
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    @dataclasses.dataclass
+    class Point:
+        x: int
+        at: datetime.datetime
+
+    model = dspy.Predict("q -> a")
+    model.demos = [
+        dspy.Example(
+            q="Café ✓",
+            a=datetime.date(2024, 1, 2),
+            color=Color.RED,
+            point=Point(1, datetime.datetime(2024, 1, 2, 3, 4, 5, 6, tzinfo=datetime.timezone.utc)),
+            id=uuid.UUID(int=5),
+        ).with_inputs("q")
+    ]
+    save_path = tmp_path / "model.json"
+    model.save(save_path)
+
+    text = save_path.read_bytes().decode("utf-8")
+    assert text.startswith('{\n  "traces": [],\n')
+    assert text.endswith("}\n")
+    assert '"q": "Café ✓"' in text
+
+    new_model = dspy.Predict("q -> a")
+    new_model.load(save_path)
+    assert new_model.demos[0] == {
+        "q": "Café ✓",
+        "a": "2024-01-02",
+        "color": "red",
+        "point": {"x": 1, "at": "2024-01-02T03:04:05.000006+00:00"},
+        "id": "00000000-0000-0000-0000-000000000005",
+    }
+
+
 @pytest.mark.extra
 def test_save_and_load_with_pkl(tmp_path):
     import datetime

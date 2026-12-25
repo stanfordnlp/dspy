@@ -33,12 +33,15 @@ def test_refine_feedback_preserves_reasoning(native, reasoning_type):
 
     cot = dspy.ChainOfThought("question -> answer", rationale_field_type=reasoning_type)
     lm = dspy.LM("custom/refine", engine=Engine(), cache=False)
-    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False)):
+    trace = []
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False), trace=trace):
         result = dspy.Refine(cot, N=2, reward_fn=lambda _, p: float(p.answer == "correct"), threshold=1)(
             question="Divide 21 by 3"
         )
     assert result.answer == "correct"
     assert len(feedback) == 1
+    assert len(trace) == 1
+    assert trace[0][2] is result
     # Both the trace and final program output must retain the failed reasoning.
     assert feedback[0].count("used-seven-instead-of-three") == 2
 
@@ -114,3 +117,17 @@ def test_refine_module_custom_fail_count():
     assert module_call_count[0] == 2, (
         "Module should have been called exactly 2 times, but was called %d times" % module_call_count[0]
     )
+
+
+def test_refine_reads_source_of_notebook_defined_module():
+    # Notebook cells are compiled from cached source, and their module has no file.
+    import linecache
+
+    source = "import dspy\n\nclass CellModule(dspy.Module):\n    def forward(self, question):\n        return question\n"
+    filename = "<ipython-input-1-cell>"
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    namespace = {"__name__": "__notebook_cell__"}
+    exec(compile(source, filename, "exec"), namespace)
+
+    refine = dspy.Refine(namespace["CellModule"](), N=1, reward_fn=lambda args, pred: 1.0, threshold=1.0)
+    assert refine.module_code.startswith("class CellModule(dspy.Module):")

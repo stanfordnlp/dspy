@@ -29,7 +29,7 @@ For a first beta, normally use the preceding stable release as the baseline. For
 
 Read two or three published releases, including a comparable minor or patch release and a prerelease when relevant. Useful style references are [3.3.0](https://github.com/stanfordnlp/dspy/releases/tag/3.3.0), [3.3.1](https://github.com/stanfordnlp/dspy/releases/tag/3.3.1), and [3.2.0](https://github.com/stanfordnlp/dspy/releases/tag/3.2.0). Prefer newer comparable releases as conventions evolve.
 
-Read `.github/.internal_dspyai/internals/release-checklist.md` for required release notices. This is a notes-writing task: report outstanding release prerequisites, but do not execute tagging, metadata refresh, publishing, or other release steps merely because the checklist mentions them.
+Read `CHANGELOG.md` (the target version's section if already rolled, otherwise `## Unreleased`, plus `## Scheduled Removals`) and `.github/.internal_dspyai/internals/release-checklist.md`. Use those changelog entries as the starting point for `## API and Compatibility Changes`, then verify them against the exact Git range so undocumented behavior changes are caught and reverted entries are excluded. Flag any `Scheduled Removals` cutoffs due in the target version. This is a notes-writing task: report outstanding release prerequisites, but do not edit `CHANGELOG.md` or execute tagging, metadata refresh, publishing, or other release steps unless the maintainer asks for them.
 
 Use Git and GitHub CLI, or equivalent read-only tools:
 
@@ -124,7 +124,7 @@ Keep the prose focused on consequences and adoption, not implementation inventor
 
 Before delivering:
 
-1. Compare the full-list PR IDs with the inventory from the exact Git range. Check for omissions, extras, and duplicates; account for direct commits and reverts.
+1. Compare the full-list PR IDs and the relevant `CHANGELOG.md` section with the inventory from the exact Git range. Check for omissions, extras, and duplicates; account for direct commits and reverts, and call out any upgrade-impacting PR missing from `CHANGELOG.md`.
 2. Check author credits against GitHub and ensure the contributor list covers the credited human authors.
 3. Verify version strings, baseline, comparison target, links, code fences, and example syntax. Distinguish lockfile updates from changed supported dependency ranges.
 4. Re-read the draft for misleading defaults, missing migration actions, and claims stronger than the evidence.

@@ -18,7 +18,20 @@ buf_stdout, buf_stderr = io.StringIO(), io.StringIO()
 sys.stdout, sys.stderr = buf_stdout, buf_stderr
 
 def last_exception_args():
-    return json.dumps(sys.last_exc.args) if sys.last_exc else None
+    if not sys.last_exc:
+        return None
+    args = sys.last_exc.args
+    # Raising here would crash the sandbox, so fall back until encoding succeeds.
+    try:
+        return json.dumps(args, default=repr)
+    except Exception:
+        pass
+    try:
+        # Non-string dict keys and circular references bypass default=repr.
+        return json.dumps([repr(arg) for arg in args])
+    except Exception:
+        # A user-defined __repr__ can raise; object.__repr__ cannot.
+        return json.dumps([object.__repr__(arg) for arg in args])
 
 class _DSPyFinalOutput(BaseException):
     # Control-flow exception to signal completion (like StopIteration)
@@ -378,6 +391,7 @@ os.environ[${JSON.stringify(key)}] = ${JSON.stringify(val)}
 }
 
 // Main loop using shared stdin reader
+let registeredToolNames = [];
 while (true) {
   const { value: line, done } = await stdinReader.next();
   if (done) break;
@@ -457,10 +471,13 @@ while (true) {
       }
     }
 
-    // Register SUBMIT with output signature
-    if (params.outputs) {
-      pyodide.runPython(makeSubmitWrapper(params.outputs));
+    for (const name of registeredToolNames) {
+      if (!toolNames.includes(name) && pyodide.globals.has(name)) pyodide.globals.delete(name);
     }
+    registeredToolNames = toolNames;
+
+    // Omitted outputs restore the default SUBMIT after a typed registration.
+    pyodide.runPython(makeSubmitWrapper(params.outputs));
 
     console.log(jsonrpcResult({
       tools: toolNames,
@@ -516,7 +533,9 @@ while (true) {
 
       // Get error args for other exception types
       let errorArgs = [];
-      if (errorType !== "SyntaxError") {
+      // JS errors (e.g. JSON.stringify failing on a BigInt result) have no error.type;
+      // sys.last_exc would be unset or belong to an earlier execution.
+      if (error.type && errorType !== "SyntaxError") {
         // Only python exceptions have args.
         const last_exception_args = pyodide.globals.get("last_exception_args");
         // Regarding https://pyodide.org/en/stable/usage/type-conversions.html#type-translations-errors,

@@ -1,4 +1,5 @@
 import pickle
+from collections import UserDict
 from types import UnionType
 from typing import Any, Literal, Optional, Union
 
@@ -8,6 +9,7 @@ import pytest
 
 import dspy
 from dspy import InputField, OutputField, Signature, infer_prefix
+from dspy.signatures.utils import get_dspy_field_type
 from dspy.utils.dummies import DummyLM
 
 
@@ -25,6 +27,42 @@ def test_field_types_and_custom_attributes():
     assert TestSignature.input_fields["input2"].annotation == int
     assert TestSignature.output_fields["output1"].annotation == list[str]
     assert TestSignature.output_fields["output2"].annotation == str
+
+
+def test_signature_fields_follow_model_rebuild():
+    class Search(Signature):
+        query: "Query" = InputField()
+        answer: str = OutputField()
+
+    class Query(pydantic.BaseModel):
+        text: str
+
+    Search.model_rebuild(_types_namespace={"Query": Query})
+    assert Search.input_fields["query"].annotation is Query
+    assert Search.fields["query"] is Search.model_fields["query"]
+
+
+def test_dspy_field_type_requires_input_or_output_metadata():
+    assert get_dspy_field_type(InputField()) == "input"
+    assert get_dspy_field_type(OutputField()) == "output"
+
+    class Role(str):
+        pass
+
+    class CallableMetadata(UserDict):
+        def __call__(self, schema):
+            pass
+
+    class EqualToInput:
+        def __eq__(self, other):
+            return other == "input"
+
+    assert get_dspy_field_type(pydantic.Field(json_schema_extra={"__dspy_field_type": Role("input")})) == "input"
+    assert get_dspy_field_type(pydantic.Field(json_schema_extra=CallableMetadata(__dspy_field_type="input"))) == "input"
+
+    for extra in (None, {"__dspy_field_type": "other"}, {"__dspy_field_type": EqualToInput()}, lambda schema: None):
+        with pytest.raises(ValueError, match="does not have a __dspy_field_type"):
+            get_dspy_field_type(pydantic.Field(json_schema_extra=extra))
 
 
 def test_no_input_output():
@@ -55,6 +93,11 @@ def test_signature_parsing():
     assert "input1" in signature.input_fields
     assert "input2" in signature.input_fields
     assert "output" in signature.output_fields
+
+    signature.input_fields.clear()
+    signature.output_fields.clear()
+    signature.fields.clear()
+    assert list(signature.fields) == ["input1", "input2", "output"]
 
 
 def test_duplicate_input_output_field_names_raise():
@@ -631,6 +674,18 @@ def test_signature_cloudpickle_roundtrip():
     assert list(loaded.input_fields.keys()) == ["context", "question"]
     assert list(loaded.output_fields.keys()) == ["answer"]
     assert loaded.instructions == "Answer the question."
+
+
+def test_load_predict_saved_before_field_caching(tmp_path):
+    predict = dspy.Predict("question -> answer: int")
+    # Older programs saved Pydantic's fields without DSPy's derived field groups.
+    del predict.signature.__dspy_field_groups__
+    predict.save(tmp_path, save_program=True)
+
+    loaded = dspy.load(tmp_path, allow_pickle=True)
+    assert loaded.signature.signature == "question -> answer"
+    with dspy.context(lm=DummyLM({"six times seven": {"answer": "42"}})):
+        assert loaded(question="six times seven").answer == 42
 
 
 def test_predict_cloudpickle_roundtrip():

@@ -8,7 +8,9 @@ import time
 import traceback
 from collections.abc import Callable, Collection, Generator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from enum import Enum
+from itertools import islice
 from types import FrameType
 from typing import Any, TypeVar, cast
 
@@ -20,14 +22,6 @@ from dspy.utils.callback_context import _bind_active_call_id
 T = TypeVar("T")
 R = TypeVar("R")
 
-
-class _Cancelled(Enum):
-    # Marks an input the worker gate skipped; no task result can be this object.
-    CANCELLED = "cancelled"
-
-
-_WorkerResult = tuple[int, R | Exception | _Cancelled | None]
-
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +31,18 @@ class _ResultState(Enum):
 
 
 _UNSET = _ResultState.UNSET
+
+
+class _Cancelled(Enum):
+    # Marks an input the worker gate skipped; no task result can be this object.
+    CANCELLED = "cancelled"
+
+
+@dataclass
+class _Progress:
+    completed: int = 0
+    scored: int = 0
+    score: float = 0
 
 
 class ParallelExecutor:
@@ -117,7 +123,7 @@ class ParallelExecutor:
         """Execute items sequentially on the main thread."""
         safe_function = self._wrap_function(function)
         results: list[R | _ResultState | None] = [_UNSET] * len(data)
-
+        progress = _Progress()
         pbar = tqdm.tqdm(
             total=len(data),
             dynamic_ncols=True,
@@ -131,10 +137,10 @@ class ParallelExecutor:
                     break
 
                 outcome = safe_function(item)
-                self._process_outcome(results, idx, outcome)
+                self._process_outcome(results, idx, outcome, progress)
                 if isinstance(outcome, Exception):
                     self._record_error(idx, item, outcome)
-                self._report_progress(pbar, results, len(data))
+                self._report_progress(pbar, progress, len(data))
         except KeyboardInterrupt:
             self.interrupted.set()
             self.cancel_jobs.set()
@@ -152,28 +158,26 @@ class ParallelExecutor:
     def _execute_parallel(self, function: Callable[[T], R], data: Collection[T]) -> list[R | None]:
         safe_function = self._wrap_function(function)
         results: list[R | _ResultState | None] = [_UNSET] * len(data)
-        job_cancelled = _Cancelled.CANCELLED
+        progress = _Progress()
 
-        # We resubmit at most once per logical index.
+        # We resubmit at most once per item.
         start_time_map: dict[int, float] = {}
         start_time_lock = threading.Lock()
         resubmitted: set[int] = set()
         skipped: list[tuple[int, T]] = []
 
         # This is the worker function each thread will run.
-        def worker(
-            parent_overrides: dict[str, Any], submission_id: int, index: int, item: T
-        ) -> _WorkerResult[R]:
+        def worker(index: int, item: T) -> R | Exception | _Cancelled | None:
             if self.cancel_jobs.is_set():
                 if self.interrupted.is_set() or not self._charged.get(index):
-                    return index, job_cancelled
+                    return _Cancelled.CANCELLED
             # Record actual start time
             with start_time_lock:
-                start_time_map[submission_id] = time.time()
+                start_time_map[index] = time.monotonic()
 
             # Apply parent's thread-local overrides
             original = thread_local_overrides.get()
-            new_overrides = {**original, **parent_overrides.copy()}
+            new_overrides = {**original, **parent_overrides}
             if new_overrides.get("usage_tracker"):
                 # Usage tracker needs to be deep copied across threads so that each thread tracks its own usage
                 new_overrides["usage_tracker"] = copy.deepcopy(new_overrides["usage_tracker"])
@@ -185,7 +189,7 @@ class ParallelExecutor:
                     # Charged here, not when the main thread collects it, so the error budget
                     # cancels queued work before this worker starts its next input.
                     self._record_error(index, item, outcome)
-                return index, outcome
+                return outcome
             finally:
                 thread_local_overrides.reset(token)
 
@@ -220,15 +224,11 @@ class ParallelExecutor:
             with interrupt_manager():
                 parent_overrides = thread_local_overrides.get().copy()
 
-                futures_map: dict[Future[_WorkerResult[R]], tuple[int, int, T]] = {}
-                futures_set: set[Future[_WorkerResult[R]]] = set()
-                submission_counter = 0
-
-                for idx, item in enumerate(data):
-                    f = executor.submit(worker, parent_overrides, submission_counter, idx, item)
-                    futures_map[f] = (submission_counter, idx, item)
-                    futures_set.add(f)
-                    submission_counter += 1
+                pending: dict[Future[R | Exception | _Cancelled | None], tuple[int, T]] = {}
+                items = enumerate(data)
+                submitted = 0
+                # Keep the workers fed without retaining a Future for every example.
+                window = 2 * self.num_threads
 
                 pbar = tqdm.tqdm(
                     total=len(data),
@@ -236,23 +236,6 @@ class ParallelExecutor:
                     disable=self.disable_progress_bar,
                     file=sys.stdout,
                 )
-
-                def all_done() -> bool:
-                    return all(result is not _UNSET for result in results)
-
-                def submit(idx, item):
-                    nonlocal submission_counter
-                    try:
-                        nf = executor.submit(worker, parent_overrides, submission_counter, idx, item)
-                    except RuntimeError:
-                        # The pool is shutting down (e.g. interpreter teardown on long evals).
-                        # Resubmission is best-effort: skip it rather than crash the whole
-                        # evaluation with "cannot schedule new futures after shutdown".
-                        return False
-                    futures_map[nf] = (submission_counter, idx, item)
-                    futures_set.add(nf)
-                    submission_counter += 1
-                    return True
 
                 recovery_grace = None
 
@@ -267,74 +250,83 @@ class ParallelExecutor:
                         return True
                     if self.interrupted.is_set():
                         return False
-                    recoverable = [f for f in futures_set if self._charged.get(futures_map[f][1])]
+                    recoverable = [f for f, (idx, _) in pending.items() if self._charged.get(idx)]
                     if not recoverable:
                         return False
-                    recovery_grace = recovery_grace or time.time() + max(self.timeout, 1.0)
-                    if time.time() < recovery_grace:
+                    recovery_grace = recovery_grace or time.monotonic() + max(self.timeout, 1.0)
+                    if time.monotonic() < recovery_grace:
                         return True
                     for f in recoverable:
-                        futures_set.discard(f)
+                        _, item = pending.pop(f)
                         logger.warning(
-                            f"Abandoning in-flight retry for {futures_map[f][2]} after the "
+                            f"Abandoning in-flight retry for {item} after the "
                             "cancellation grace period; its recorded failure stands. The retry "
                             "cannot be killed and keeps running on its pool thread until it "
                             "finishes; if it blocks indefinitely it may delay interpreter exit."
                         )
                     return False
 
-                while futures_set and keep_running():
-                    if all_done():
+                while progress.completed < len(results) and keep_running():
+                    # While cancelled, only in-flight work may still finish; take no new inputs.
+                    capacity = 0 if self.cancel_jobs.is_set() else max(0, window - len(pending))
+                    for idx, item in islice(items, capacity):
+                        pending[executor.submit(worker, idx, item)] = (idx, item)
+                        submitted += 1
+                    if not pending:
                         break
-                    done, not_done = wait(futures_set, timeout=1, return_when=FIRST_COMPLETED)
+                    done, not_done = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
                     for f in done:
-                        futures_set.remove(f)
+                        index, item = pending.pop(f)
+                        with start_time_lock:
+                            start_time_map.pop(index, None)
                         try:
-                            index, outcome = f.result()
+                            outcome = f.result()
                         except Exception as e:
                             # A harness-internal failure (e.g. copying thread-local overrides), not a
-                            # user-function exception — record it the same way so it isn't silently dropped.
-                            _, idx, item = futures_map[f]
-                            if self._should_finalize(idx, e, results):
-                                self._process_outcome(results, idx, e)
-                                self._record_error(idx, item, e)
-                            self._report_progress(pbar, results, len(data))
+                            # user-function exception. Record it the same way so it isn't silently dropped.
+                            if self._should_finalize(index, e, results):
+                                self._process_outcome(results, index, e, progress)
+                                self._record_error(index, item, e)
+                                self._report_progress(pbar, progress, len(data))
                         else:
-                            if outcome is job_cancelled:
-                                skipped.append((index, futures_map[f][2]))
+                            if outcome is _Cancelled.CANCELLED:
+                                skipped.append((index, item))
                             elif self._should_finalize(index, outcome, results):
                                 # Restore R after excluding the cancellation marker; ty otherwise
                                 # infers a narrower R incompatible with the invariant results list.
-                                self._process_outcome(results, index, cast(R | Exception | None, outcome))
+                                self._process_outcome(results, index, cast(R | Exception | None, outcome), progress)
                                 if not isinstance(outcome, Exception):
-                                    # The retry (or the original, if this is the retry) recovered after
-                                    # the other future for this index failed -- a success always wins,
-                                    # so drop the stale failure record instead of reporting both.
+                                    # The other attempt for this index may have failed first; a success
+                                    # always wins, so drop that stale failure.
                                     self._clear_stale_failure(index)
+                                self._report_progress(pbar, progress, len(data))
 
-                            self._report_progress(pbar, results, len(data))
+                    # A nearly empty window is only the tail once every input has been submitted.
+                    if 0 < self.timeout and submitted == len(results) and len(not_done) <= self.straggler_limit:
+                        now = time.monotonic()
+                        for f in not_done:
+                            idx, item = pending[f]
+                            if idx in resubmitted:
+                                continue
+                            with start_time_lock:
+                                st = start_time_map.get(idx)
+                            if st and now - st >= self.timeout:
+                                resubmitted.add(idx)
+                                try:
+                                    pending[executor.submit(worker, idx, item)] = (idx, item)
+                                except RuntimeError:
+                                    # Resubmission is best-effort during interpreter shutdown.
+                                    continue
 
-                    if all_done():
-                        break
-
-                    # Check stragglers if few remain
-                    if 0 < self.timeout and len(not_done) <= self.straggler_limit:
-                        now = time.time()
-                        for f in list(not_done):
-                            sid, idx, item = futures_map[f]
-                            if idx not in resubmitted:
-                                with start_time_lock:
-                                    st = start_time_map.get(sid, None)
-                                if st and (now - st) >= self.timeout:
-                                    resubmitted.add(idx)
-                                    submit(idx, item)
-
-                    # Items skipped by the worker gate during a since-revoked cancellation
-                    # would otherwise end as silent Nones -- resubmit them.
+                    # Inputs skipped by the worker gate during a since-revoked cancellation
+                    # would otherwise end as silent Nones, so resubmit them.
                     if skipped and not self.cancel_jobs.is_set():
                         for idx, item in skipped:
                             if results[idx] is _UNSET and idx not in self.exceptions_map:
-                                submit(idx, item)
+                                try:
+                                    pending[executor.submit(worker, idx, item)] = (idx, item)
+                                except RuntimeError:
+                                    continue
                         skipped.clear()
 
                 pbar.close()
@@ -351,7 +343,7 @@ class ParallelExecutor:
         return [None if result is _UNSET else result for result in results]
 
     def _process_outcome(
-        self, results: list[R | _ResultState | None], idx: int, outcome: R | Exception | None
+        self, results: list[R | _ResultState | None], idx: int, outcome: R | Exception | None, progress: _Progress
     ) -> None:
         """Store a single outcome and track errors."""
         if isinstance(outcome, Exception):
@@ -360,6 +352,11 @@ class ParallelExecutor:
                 self.exceptions_map[idx] = outcome
         else:
             results[idx] = outcome
+            progress.completed += 1
+            if self.compare_results and outcome is not None:
+                scored: Any = outcome
+                progress.score = progress.score + scored[-1]
+                progress.scored += 1
 
     def _should_finalize(self, idx: int, outcome: object, results: list[Any]) -> bool:
         """Whether this future's outcome should be recorded for idx, given what the other
@@ -396,19 +393,15 @@ class ParallelExecutor:
             if idx in self.failed_indices:
                 self.failed_indices.remove(idx)
 
-    def _report_progress(self, pbar: tqdm.tqdm, results: Collection[Any], total: int) -> None:
-        """Compute progress; compare_results opts into dynamically shaped, score-bearing results."""
+    def _report_progress(self, pbar: tqdm.tqdm, progress: _Progress, total: int) -> None:
         if self.compare_results:
-            vals = [result[-1] for result in results if result is not _UNSET and result is not None]
-            self._update_progress(pbar, sum(vals), len(vals))
+            self._update_progress(pbar, progress.score, progress.scored)
         else:
-            self._update_progress(
-                pbar,
-                len([result for result in results if result is not _UNSET]),
-                total,
-            )
+            self._update_progress(pbar, progress.completed, total)
 
     def _update_progress(self, pbar: tqdm.tqdm, nresults: float, ntotal: int) -> None:
+        if self.disable_progress_bar:
+            return
         if self.compare_results:
             pct = round(100 * nresults / ntotal, 1) if ntotal else 0
             pbar.set_description(f"Average Metric: {nresults:.2f} / {ntotal} ({pct}%)")

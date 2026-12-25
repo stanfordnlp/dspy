@@ -23,20 +23,18 @@ import typing
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import pydantic
 
 import dspy
-from dspy._vendor.lm15.types import Part, TextPart
 from dspy.adapters.base import Prompt, _tool_result_content
 from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import parse_value, translate_field_type
 from dspy.clients.requests import build_request
-from dspy.lm15 import Message
+from dspy.lm15 import Message, TextPart
 from dspy.primitives.code_interpreter import (
     SIMPLE_TYPES,
     CodeExecutionError,
@@ -67,6 +65,7 @@ from dspy.signatures.signature import ensure_signature
 from dspy.utils.exceptions import format_error_for_lm
 
 if TYPE_CHECKING:
+    from dspy._vendor.lm15.types import Part
     from dspy.signatures.signature import Signature
 
 logger = logging.getLogger(__name__)
@@ -277,22 +276,6 @@ def _strip_code_fences(code: str) -> str:
         return remainder.strip()
 
     return remainder[:block_end].strip()
-
-
-@dataclass
-class _IntermediateExecution:
-    repl_entry: REPLEntry
-
-
-@dataclass
-class _FinalExecution:
-    repl_entry: REPLEntry
-    final_outputs: dict[str, Any]
-
-
-@dataclass
-class _FinalExecutionWithError:
-    repl_entry: REPLEntry
 
 
 class RLM(Module):
@@ -875,9 +858,6 @@ class RLM(Module):
         interpreter.tools.update(execution_tools)
         if hasattr(interpreter, "output_fields"):
             interpreter.output_fields = self._get_output_fields_info()
-        # Reset registration flag to force re-registration with fresh tools
-        if hasattr(interpreter, "_tools_registered"):
-            interpreter._tools_registered = False
 
     @contextmanager
     def _interpreter_context(
