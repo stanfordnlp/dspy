@@ -29,6 +29,18 @@ class FieldInfoWithName(NamedTuple):
     info: FieldInfo
 
 
+def _type_info(field: FieldInfo) -> str:
+    if field.annotation == ToolCalls:
+        return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
+    if field.annotation is str:
+        return ""
+    return f" (must be formatted as a valid Python {get_annotation_name(field.annotation)})"
+
+
+def _has_output_fields(fields: dict[FieldInfoWithName, Any]) -> bool:
+    return any((field.info.json_schema_extra or {}).get("__dspy_field_type") == "output" for field in fields)
+
+
 class ChatAdapter(Adapter):
     """Formats and parses fields using `[[ ## field_name ## ]]` markers.
 
@@ -186,16 +198,8 @@ class ChatAdapter(Adapter):
             for inline reminders within chat messages.
         """
 
-        def type_info(v):
-            if v.annotation == ToolCalls:
-                return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
-            if v.annotation is not str:
-                return f" (must be formatted as a valid Python {get_annotation_name(v.annotation)})"
-            else:
-                return ""
-
         message = "Respond with the corresponding output fields, starting with the field "
-        message += ", then ".join(f"`[[ ## {f} ## ]]`{type_info(v)}" for f, v in signature.output_fields.items())
+        message += ", then ".join(f"`[[ ## {f} ## ]]`{_type_info(v)}" for f, v in signature.output_fields.items())
         message += ", and then ending with the marker for `[[ ## completed ## ]]`."
         return message
 
