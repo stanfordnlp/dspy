@@ -41,6 +41,13 @@ def _has_output_fields(fields: dict[FieldInfoWithName, Any]) -> bool:
     return any((field.info.json_schema_extra or {}).get("__dspy_field_type") == "output" for field in fields)
 
 
+class _StreamBoundary(NamedTuple):
+    start_identifier: str
+    end_identifier: re.Pattern[str] | None
+    end_pattern_prefixes: tuple[str, ...]
+    end_pattern_contains: str
+
+
 class ChatAdapter(Adapter):
     """Formats and parses fields using `[[ ## field_name ## ]]` markers.
 
@@ -79,6 +86,16 @@ class ChatAdapter(Adapter):
             native_response_types=native_response_types,
         )
         self.use_json_adapter_fallback = use_json_adapter_fallback
+
+    @staticmethod
+    def _stream_boundary(field_name: str) -> _StreamBoundary:
+        # Streaming detection requires exact spacing, unlike field_header_pattern used when flushing.
+        return _StreamBoundary(
+            f"[[ ## {field_name} ## ]]",
+            re.compile(r"\[\[ ## (\w+) ## \]\]"),
+            ("[", "[[", "[[ ", "[[ #", "[[ ##"),
+            "[[ ##",
+        )
 
     def _make_json_adapter_fallback(self):
         from dspy.adapters.json_adapter import JSONAdapter
