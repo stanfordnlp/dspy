@@ -276,35 +276,37 @@ class Tool(Type):
         )
 
     def _run_async_in_sync(self, coroutine):
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # Run the coroutine outside of "except" block to avoid propagation
-            loop = None
+        if settings.allow_tool_async_sync_conversion:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                # Run the coroutine outside of "except" block to avoid propagation
+                loop = None
 
-        if loop is None:
-            return asyncio.run(coroutine)
+            if loop is None:
+                return asyncio.run(coroutine)
+
+            message = (
+                "You are calling `__call__` on an async tool from within a running event loop, which cannot be "
+                "converted to a sync call, even with `allow_tool_async_sync_conversion` enabled. Please use "
+                "`await tool.acall(...)` instead."
+            )
+        else:
+            message = (
+                "You are calling `__call__` on an async tool, please use `acall` instead or enable "
+                "async-to-sync conversion with `dspy.configure(allow_tool_async_sync_conversion=True)` "
+                "or `with dspy.context(allow_tool_async_sync_conversion=True):`."
+            )
 
         coroutine.close()
-        raise ValueError(
-            "You are calling `__call__` on an async tool from within a running event loop, which cannot be "
-            "converted to a sync call, even with `allow_tool_async_sync_conversion` enabled. Please use "
-            "`await tool.acall(...)` instead."
-        )
+        raise ValueError(message)
 
     @with_callbacks
     def __call__(self, **kwargs):
         parsed_kwargs = self._validate_and_parse_args(**kwargs)
         result = self.func(**parsed_kwargs)
         if asyncio.iscoroutine(result):
-            if settings.allow_tool_async_sync_conversion:
-                return self._run_async_in_sync(result)
-            else:
-                raise ValueError(
-                    "You are calling `__call__` on an async tool, please use `acall` instead or enable "
-                    "async-to-sync conversion with `dspy.configure(allow_tool_async_sync_conversion=True)` "
-                    "or `with dspy.context(allow_tool_async_sync_conversion=True):`."
-                )
+            return self._run_async_in_sync(result)
         return result
 
     @with_callbacks
