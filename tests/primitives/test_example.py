@@ -120,6 +120,40 @@ def test_example_with_inputs():
     assert example._input_keys == {"a"}
 
 
+def test_example_with_inputs_unknown_field_raises():
+    """with_inputs() raises ValueError when given unknown field names."""
+    example = Example(question="What is 2+2?", answer="4")
+
+    with pytest.raises(ValueError) as exc:
+        example.with_inputs("quesiton")  # typo
+
+    assert "with_inputs() got unknown field(s): ['quesiton']" in str(exc.value)
+    assert "Available fields: ['answer', 'question']" in str(exc.value)
+
+
+def test_example_with_inputs_empty_raises():
+    """with_inputs() raises ValueError when called with no arguments on a populated example."""
+    example = Example(question="What is 2+2?", answer="4")
+
+    with pytest.raises(ValueError) as exc:
+        example.with_inputs()
+
+    assert "with_inputs() requires at least one field name" in str(exc.value)
+    assert "Available fields: ['answer', 'question']" in str(exc.value)
+
+
+def test_example_with_inputs_empty_template_allowed():
+    """Empty-template pattern: Example().with_inputs('question') is allowed (no store to validate)."""
+    template = Example().with_inputs("question")
+    assert template._input_keys == {"question"}
+
+    # Filling it later via copy() should work
+    filled = template.copy(question="What is 2+2?", answer="4")
+    assert filled._input_keys == {"question"}
+    assert filled.inputs().toDict() == {"question": "What is 2+2?"}
+    assert filled.labels().toDict() == {"answer": "4"}
+
+
 def test_example_inputs_labels():
     example = Example(a=1, b=2).with_inputs("a")
     inputs = example.inputs()

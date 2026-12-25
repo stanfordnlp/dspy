@@ -240,6 +240,10 @@ class Example:
         Returns:
             A copy of this `Example` with the input keys set.
 
+        Raises:
+            ValueError: If no field names are provided, or if any field name
+                does not exist in the example's fields.
+
         Examples:
             >>> import dspy
             >>> ex = dspy.Example(question="Why?", answer="Because.").with_inputs("question")
@@ -248,6 +252,23 @@ class Example:
             >>> ex.labels().keys()
             ['answer']
         """
+        # Validate input keys against available fields (if any fields exist)
+        # Allow empty-template pattern: Example().with_inputs('question') works
+        # because there's no store to validate against yet.
+        visible_keys = [k for k in self._store if not k.startswith("dspy_")]
+        if visible_keys:
+            if not keys:
+                raise ValueError(
+                    "with_inputs() requires at least one field name. "
+                    f"Available fields: {sorted(visible_keys)}."
+                )
+            unknown = [k for k in keys if k not in self._store]
+            if unknown:
+                raise ValueError(
+                    f"with_inputs() got unknown field(s): {unknown}. "
+                    f"Available fields: {sorted(visible_keys)}."
+                )
+
         copied = self.copy()
         copied._input_keys = set(keys)
         return copied
