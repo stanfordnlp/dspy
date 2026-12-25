@@ -255,18 +255,18 @@ class Example:
         # Validate input keys against available fields (if any fields exist)
         # Allow empty-template pattern: Example().with_inputs('question') works
         # because there's no store to validate against yet.
-        visible_keys = [k for k in self._store if not k.startswith("dspy_")]
+        visible_keys = [k for k in self._store if not (isinstance(k, str) and k.startswith("dspy_"))]
         if visible_keys:
             if not keys:
                 raise ValueError(
                     "with_inputs() requires at least one field name. "
-                    f"Available fields: {sorted(visible_keys)}."
+                    f"Available fields: {sorted(visible_keys, key=str)}."
                 )
             unknown = [k for k in keys if k not in self._store]
             if unknown:
                 raise ValueError(
-                    f"with_inputs() got unknown field(s): {unknown}. "
-                    f"Available fields: {sorted(visible_keys)}."
+                    f"with_inputs() got unknown field(s): {unknown!r}. "
+                    f"Available fields: {sorted(visible_keys, key=str)!r}."
                 )
 
         copied = self.copy()
