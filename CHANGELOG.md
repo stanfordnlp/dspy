@@ -52,6 +52,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
+- Adapters now render `set` and `frozenset` values, including those nested in lists, dicts, and Pydantic models, in sorted order instead of hash order. Prompts and LM cache keys with sets are now the same in every process, so the disk cache hits on re-runs. Cached responses for prompts containing sets with more than one item are not reused after upgrading.
 
 ### Deprecations
 
