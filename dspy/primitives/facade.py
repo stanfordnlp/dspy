@@ -81,6 +81,7 @@ from dspy.primitives.sandbox_serializable import KEEP_IN_DUMP, SandboxSerializab
 from dspy.signatures.field import InputField, OutputField
 from dspy.signatures.signature import _split_signature, make_signature
 from dspy.utils.exceptions import LMError, LMNotConfiguredError
+from dspy.utils.syncify import run_async
 
 logger = logging.getLogger(__name__)
 
@@ -563,9 +564,7 @@ class SandboxSession:
             kwargs = {name: _as_declared(value, declared.get(name)) for name, value in kwargs.items()}
         result = function(**kwargs)
         if asyncio.iscoroutine(result):
-            from dspy.primitives.python_interpreter import _await_in_sync
-
-            result = _await_in_sync(result)
+            result = run_async(result)
         return self._values.encode(result)
 
     def _serve_trace(self, entry: dict[str, Any]) -> None:
