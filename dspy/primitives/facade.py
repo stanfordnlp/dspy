@@ -79,7 +79,7 @@ from dspy.primitives.sandbox_guest import (
 )
 from dspy.primitives.sandbox_serializable import KEEP_IN_DUMP, SandboxSerializable
 from dspy.signatures.field import InputField, OutputField
-from dspy.signatures.signature import _split_signature, make_signature
+from dspy.signatures.signature import _parse_signature, _split_signature, make_signature
 from dspy.utils.exceptions import LMError, LMNotConfiguredError
 from dspy.utils.syncify import run_async
 
@@ -152,21 +152,6 @@ def is_reserved_sandbox_name(name: str) -> bool:
     """Names the bridge owns in the sandbox namespace: ``dspy`` and the ``_dspy``/``__dspy`` prefixes of its
     internals and host-injected variables."""
     return name == "dspy" or name.startswith(("_dspy", "__dspy"))
-
-
-def _resolve_signature(signature: dict[str, Any], custom_types: dict[str, type] | None = None) -> Any:
-    """Rebuild a signature described as a string signature, instructions and each field's kwargs."""
-    sig = make_signature(signature["signature"], signature.get("instructions"), custom_types=custom_types)
-    fields = signature.get("fields")
-    if fields:
-        sig = make_signature(
-            {
-                name: (f.annotation, (InputField if name in sig.input_fields else OutputField)(**fields.get(name, {})))
-                for name, f in sig.fields.items()
-            },
-            sig.instructions,
-        )
-    return sig
 
 
 # Generation parameters sandboxed code may set per LM call; routing, credential, and transport options are not.
@@ -583,7 +568,6 @@ class SandboxSession:
         fields = {name: dict(kwargs) for name, kwargs in signature.get("fields", {}).items()}
         for name, value in signature.get("defaults", {}).items():
             fields.setdefault(name, {})["default"] = self._values.decode(value)
-        signature = {**signature, "fields": fields}
         try:
             names = {}
             for name, where in signature.get("types", {}).items():
@@ -591,13 +575,18 @@ class SandboxSession:
                     names[name] = self._custom_types[where["host"]] if "host" in where else _loaded_class(where["import"])
             # A type the host doesn't know, like one sandboxed code defined itself, leaves its field untyped: the host
             # builds no class from what the sandbox sends.
-            sig = _resolve_signature({**signature, "signature": _known_field_types(signature["signature"], names)}, names)
-            for name, extra in signature.get("extra", {}).items():
-                if name in sig.fields and isinstance(extra, dict):
-                    sig = sig.with_updated_fields(name, **{str(key): value for key, value in extra.items()})
-            return sig
+            source = _known_field_types(signature["signature"], names)
+            parsed = _parse_signature(source, {**vars(typing), **names} if names else None)
+            for name, (annotation, field) in parsed.items():
+                if fields:
+                    factory = InputField if field.json_schema_extra["__dspy_field_type"] == "input" else OutputField
+                    field = factory(**fields.get(name, {}))
+                    parsed[name] = (annotation, field)
+                extra = signature.get("extra", {}).get(name)
+                if isinstance(extra, dict):
+                    field.json_schema_extra.update(extra)
+            return make_signature(parsed, signature.get("instructions"))
         except Exception:  # a signature the host can't read at all keeps its fields, untyped
-            fields = signature.get("fields", {})
             return make_signature(
                 {
                     **{name: (str, InputField(**fields.get(name, {}))) for name in signature.get("inputs", ())},
