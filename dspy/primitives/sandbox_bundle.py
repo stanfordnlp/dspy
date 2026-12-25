@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dspy.primitives.deno_utils import deno_subprocess_env
@@ -74,6 +75,7 @@ _COMPILED = {".so", ".pyd", ".dylib"}
 _lock = threading.Lock()
 _failed: dict[tuple, tuple[str, float]] = {}
 _RETRY_AFTER = 60.0
+_DOWNLOADS = 8  # wheels downloaded at once, within requests' default 10 connections per host
 _refused: set[str] = set()  # snapshots a sandbox of this process could not restore
 
 
@@ -255,7 +257,17 @@ def _contents(root: Path, deno_dir: str | None, packages: tuple[str, ...]) -> tu
         _plan.cache_clear()
         lock, needed, files = _plan(deno_dir, packages)
         _planned_at[deno_dir] = _folder_times(files)
-    return [_fetch_wheel(root, lock[name], deno_dir) for name in needed], files
+    if all((root / lock[name]["file_name"]).exists() for name in needed):  # nothing to download
+        return [_fetch_wheel(root, lock[name], deno_dir) for name in needed], files
+    import requests
+
+    # On an empty cache this downloads a few dozen wheels: over one session's connections, several at a time.
+    with requests.Session() as session:
+        pool = ThreadPoolExecutor(_DOWNLOADS, thread_name_prefix="dspy-sandbox-wheel")
+        try:
+            return list(pool.map(lambda name: _fetch_wheel(root, lock[name], deno_dir, session), needed)), files
+        finally:
+            pool.shutdown(cancel_futures=True)  # after a failure, start no more downloads
 
 
 # The modification times of the folders each plan's files are in, when it was made.
@@ -433,12 +445,12 @@ def _npm_dir(deno_dir: str) -> Path:
     return Path(deno_dir) / "npm" / "registry.npmjs.org" / "pyodide" / PYODIDE_VERSION
 
 
-def _fetch_wheel(root: Path, info: dict, deno_dir: str | None) -> str:
+def _fetch_wheel(root: Path, info: dict, deno_dir: str | None, session=None) -> str:
     name = info["file_name"]
     target = root / name
     if not target.exists():
         cached = _npm_dir(deno_dir) / name if deno_dir else None
-        data = cached.read_bytes() if cached is not None and cached.exists() else _download(_CDN + name)
+        data = cached.read_bytes() if cached is not None and cached.exists() else _download(_CDN + name, session)
         if hashlib.sha256(data).hexdigest() != info["sha256"]:
             raise SandboxBundleError(f"{name} does not match the hash in Pyodide's lock file")
         temp = target.with_name(f"{name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -447,14 +459,14 @@ def _fetch_wheel(root: Path, info: dict, deno_dir: str | None) -> str:
     return name
 
 
-def _download(url: str) -> bytes:
+def _download(url: str, session=None) -> bytes:
     import requests
 
     # A transient connection failure should not poison the bundle's failure cache.
     # Retry only the download, before publishing any bytes or recording a failed build.
     for attempt in range(3):
         try:
-            with requests.get(url, timeout=60) as response:
+            with (session or requests).get(url, timeout=60) as response:
                 response.raise_for_status()
                 return response.content
         except (requests.ConnectionError, requests.Timeout):
