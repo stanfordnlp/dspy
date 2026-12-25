@@ -7,7 +7,7 @@ from pydantic.fields import FieldInfo
 from dspy.adapters.base import Adapter, prompt_to_openai_messages
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
     get_annotation_name,
     get_field_description_string,
@@ -27,6 +27,25 @@ line_ending_header_pattern = re.compile(field_header_pattern.pattern + r"\s*$")
 class FieldInfoWithName(NamedTuple):
     name: str
     info: FieldInfo
+
+
+def _type_info(field: FieldInfo) -> str:
+    if field.annotation == ToolCalls:
+        return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
+    if field.annotation is str:
+        return ""
+    return f" (must be formatted as a valid Python {get_annotation_name(field.annotation)})"
+
+
+def _has_output_fields(fields: dict[FieldInfoWithName, Any]) -> bool:
+    return any((field.info.json_schema_extra or {}).get("__dspy_field_type") == "output" for field in fields)
+
+
+class _StreamBoundary(NamedTuple):
+    start_identifier: str
+    end_identifier: re.Pattern[str] | None
+    end_pattern_prefixes: tuple[str, ...]
+    end_pattern_contains: str
 
 
 class ChatAdapter(Adapter):
@@ -67,6 +86,16 @@ class ChatAdapter(Adapter):
             native_response_types=native_response_types,
         )
         self.use_json_adapter_fallback = use_json_adapter_fallback
+
+    @staticmethod
+    def _stream_boundary(field_name: str) -> _StreamBoundary:
+        # Streaming detection requires exact spacing, unlike field_header_pattern used when flushing.
+        return _StreamBoundary(
+            f"[[ ## {field_name} ## ]]",
+            re.compile(r"\[\[ ## (\w+) ## \]\]"),
+            ("[", "[[", "[[ ", "[[ #", "[[ ##"),
+            "[[ ##",
+        )
 
     def _make_json_adapter_fallback(self):
         from dspy.adapters.json_adapter import JSONAdapter
@@ -186,16 +215,8 @@ class ChatAdapter(Adapter):
             for inline reminders within chat messages.
         """
 
-        def type_info(v):
-            if v.annotation == ToolCalls:
-                return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
-            if v.annotation is not str:
-                return f" (must be formatted as a valid Python {get_annotation_name(v.annotation)})"
-            else:
-                return ""
-
         message = "Respond with the corresponding output fields, starting with the field "
-        message += ", then ".join(f"`[[ ## {f} ## ]]`{type_info(v)}" for f, v in signature.output_fields.items())
+        message += ", then ".join(f"`[[ ## {f} ## ]]`{_type_info(v)}" for f, v in signature.output_fields.items())
         message += ", and then ending with the marker for `[[ ## completed ## ]]`."
         return message
 
@@ -215,7 +236,9 @@ class ChatAdapter(Adapter):
         return assistant_message_content
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
-        sections = [(None, [])]
+        outputs = signature.output_fields
+        sections = {}
+        current = None
 
         for line in completion.splitlines():
             match = field_header_pattern.match(line.strip())
@@ -223,34 +246,36 @@ class ChatAdapter(Adapter):
                 # A header that ends a line after content (`...}[[ ## completed ## ]]`) starts a line of its own, where
                 # it names an output field or the completion marker. A header in the middle of a line stays in the value.
                 found = line_ending_header_pattern.search(line)
-                if found and (found.group(1) in signature.output_fields or found.group(1) == "completed"):
-                    sections[-1][1].append(line[: found.start()])
+                if found and (found.group(1) in outputs or found.group(1) == "completed"):
+                    if current is not None:
+                        current.append(line[: found.start()])
                     line = line[found.start() :]
                     match = field_header_pattern.match(line.strip())
             if match:
-                # If the header pattern is found, split the rest of the line as content
+                # Keep only the first occurrence of each declared output.
                 header = match.group(1)
-                remaining_content = line[match.end() :].strip()
-                sections.append((header, [remaining_content] if remaining_content else []))
-            else:
-                sections[-1][1].append(line)
-
-        sections = [(k, "\n".join(v).strip()) for k, v in sections]
+                current = None
+                if header in outputs and header not in sections:
+                    current = sections[header] = []
+                    if remaining := line[match.end() :].strip():
+                        current.append(remaining)
+            elif current is not None:
+                current.append(line)
 
         fields = {}
-        for k, v in sections:
-            if (k not in fields) and (k in signature.output_fields):
-                try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as e:
-                    raise AdapterParseError(
-                        adapter_name="ChatAdapter",
-                        signature=signature,
-                        lm_response=completion,
-                        message=f"Failed to parse field {k} with value {v} from the LM response. Error message: {e}",
-                    )
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        for k, lines in sections.items():
+            v = "\n".join(lines).strip()
+            try:
+                fields[k] = parse_value(v, outputs[k].annotation)
+            except ValueError as e:
+                raise AdapterParseError(
+                    adapter_name="ChatAdapter",
+                    signature=signature,
+                    lm_response=completion,
+                    message=f"Failed to parse field {k} with value {v} from the LM response. Error message: {e}",
+                )
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="ChatAdapter",
                 signature=signature,

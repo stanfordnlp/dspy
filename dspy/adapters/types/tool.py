@@ -189,26 +189,39 @@ class Tool(Type):
         self.has_kwargs = any(param.kind == param.VAR_KEYWORD for param in sig.parameters.values())
 
     def _validate_and_parse_args(self, **kwargs):
-        from jsonschema import ValidationError, validate
-
-        # Validate the args value comply to the json schema.
+        # Validate all schemas before running any user-defined Pydantic validators.
+        to_parse = []
         for k, v in kwargs.items():
             if k not in self.args:
                 if self.has_kwargs:
+                    to_parse.append(k)
                     continue
-                else:
-                    raise ValueError(f"Arg {k} is not in the tool's args.")
-            try:
-                instance = _json_schema_instance(v)
-                type_str = self.args[k].get("type")
-                if type_str is not None and type_str != "Any":
-                    validate(instance=instance, schema=self.args[k])
-            except ValidationError as e:
-                raise ValueError(f"Arg {k} is invalid: {e.message}")
+                raise ValueError(f"Arg {k} is not in the tool's args.")
+            schema = self.args[k]
+            type_str = schema.get("type")
+            # An exact scalar satisfies its Python annotation and an unconstrained schema.
+            # Check the live schema: callers can add constraints after constructing the tool.
+            if (
+                type(v) in (str, int, float, bool)
+                and self.arg_types.get(k) is type(v)
+                and isinstance(type_str, str)
+                and _TYPE_MAPPING.get(type_str) is type(v)
+                and schema.keys() <= {"type", "default", "description"}
+                and isinstance(schema.get("description", ""), str)
+            ):
+                continue
+            if type_str is not None and type_str != "Any":
+                from jsonschema import ValidationError, validate
+
+                try:
+                    validate(instance=_json_schema_instance(v), schema=schema)
+                except ValidationError as e:
+                    raise ValueError(f"Arg {k} is invalid: {e.message}")
+            to_parse.append(k)
 
         # Parse the args to the correct type.
-        parsed_kwargs = {}
-        for k, v in kwargs.items():
+        for k in to_parse:
+            v = kwargs[k]
             if k in self.arg_types and self.arg_types[k] != Any:
                 # Create a pydantic model wrapper with a dummy field `value` to parse the arg to the correct type.
                 # This is specifically useful for handling nested Pydantic models like `list[list[MyPydanticModel]]`
@@ -218,10 +231,8 @@ class Tool(Type):
                     parsed = pydantic_wrapper.model_validate_json(json.dumps({"value": v}))
                 else:
                     parsed = pydantic_wrapper.model_validate({"value": v})
-                parsed_kwargs[k] = parsed.value
-            else:
-                parsed_kwargs[k] = v
-        return parsed_kwargs
+                kwargs[k] = parsed.value
+        return kwargs
 
     def format(self):
         return str(self)
@@ -265,35 +276,37 @@ class Tool(Type):
         )
 
     def _run_async_in_sync(self, coroutine):
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # Run the coroutine outside of "except" block to avoid propagation
-            loop = None
+        if settings.allow_tool_async_sync_conversion:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                # Run the coroutine outside of "except" block to avoid propagation
+                loop = None
 
-        if loop is None:
-            return asyncio.run(coroutine)
+            if loop is None:
+                return asyncio.run(coroutine)
+
+            message = (
+                "You are calling `__call__` on an async tool from within a running event loop, which cannot be "
+                "converted to a sync call, even with `allow_tool_async_sync_conversion` enabled. Please use "
+                "`await tool.acall(...)` instead."
+            )
+        else:
+            message = (
+                "You are calling `__call__` on an async tool, please use `acall` instead or enable "
+                "async-to-sync conversion with `dspy.configure(allow_tool_async_sync_conversion=True)` "
+                "or `with dspy.context(allow_tool_async_sync_conversion=True):`."
+            )
 
         coroutine.close()
-        raise ValueError(
-            "You are calling `__call__` on an async tool from within a running event loop, which cannot be "
-            "converted to a sync call, even with `allow_tool_async_sync_conversion` enabled. Please use "
-            "`await tool.acall(...)` instead."
-        )
+        raise ValueError(message)
 
     @with_callbacks
     def __call__(self, **kwargs):
         parsed_kwargs = self._validate_and_parse_args(**kwargs)
         result = self.func(**parsed_kwargs)
         if asyncio.iscoroutine(result):
-            if settings.allow_tool_async_sync_conversion:
-                return self._run_async_in_sync(result)
-            else:
-                raise ValueError(
-                    "You are calling `__call__` on an async tool, please use `acall` instead or enable "
-                    "async-to-sync conversion with `dspy.configure(allow_tool_async_sync_conversion=True)` "
-                    "or `with dspy.context(allow_tool_async_sync_conversion=True):`."
-                )
+            return self._run_async_in_sync(result)
         return result
 
     @with_callbacks

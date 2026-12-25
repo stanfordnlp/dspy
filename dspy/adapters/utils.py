@@ -53,8 +53,12 @@ def apply_output_field_defaults(signature: "type[Signature]", fields: dict[str, 
     An output field is optional when it declares a default, a default factory, or an annotation
     that allows None; a missing optional field takes that fallback (in that order of precedence).
     """
+    return _complete_fields(signature.output_fields, fields)
+
+
+def _complete_fields(outputs: dict[str, FieldInfo], fields: dict[str, Any]) -> dict[str, Any]:
     completed = {}
-    for name, field_info in signature.output_fields.items():
+    for name, field_info in outputs.items():
         if name in fields:
             completed[name] = fields[name]
         elif not field_info.is_required():
@@ -69,6 +73,16 @@ def _annotation_is_subclass(annotation: Any, expected_base: type) -> bool:
         return inspect.isclass(annotation) and issubclass(annotation, expected_base)
     except TypeError:
         return False
+
+
+_BUILTIN_ADAPTERS = {cls: TypeAdapter(cls) for cls in (list, dict, int, float, bool)}
+
+
+def _type_adapter(annotation):
+    # Custom classes can be rebuilt, and Annotated metadata need not be hashable.
+    if type(annotation) is type and annotation in _BUILTIN_ADAPTERS:
+        return _BUILTIN_ADAPTERS[annotation]
+    return TypeAdapter(annotation)
 
 
 def serialize_for_json(value: Any) -> Any:
@@ -87,7 +101,7 @@ def serialize_for_json(value: Any) -> Any:
     # serialize (e.g. a numpy scalar) becomes its string form without affecting its siblings; the
     # whole value falls back to its string form only if pydantic can't handle it at all.
     try:
-        return TypeAdapter(type(value)).dump_python(value, mode="json", fallback=str)
+        return _type_adapter(type(value)).dump_python(value, mode="json", fallback=str)
     except Exception as exc:
         from dspy.adapters.types.base_type import TypeFormatError
 
@@ -225,32 +239,31 @@ def parse_value(value, annotation):
 
     origin = get_origin(annotation)
 
-    if origin is Literal:
+    if origin is Literal and isinstance(value, str):
         allowed = get_args(annotation)
         if value in allowed:
             return value
 
-        if isinstance(value, str):
-            v = value.strip()
-            if v.startswith(("Literal[", "str[")) and v.endswith("]"):
-                v = v[v.find("[") + 1 : -1]
-            if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
-                try:
-                    parsed = ast.literal_eval(v)
-                except (ValueError, SyntaxError):
-                    parsed = None
-                if isinstance(parsed, str) and parsed in allowed:
-                    return parsed
-                v = v[1:-1]
+        v = value.strip()
+        if v.startswith(("Literal[", "str[")) and v.endswith("]"):
+            v = v[v.find("[") + 1 : -1]
+        if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+            try:
+                parsed = ast.literal_eval(v)
+            except (ValueError, SyntaxError):
+                parsed = None
+            if isinstance(parsed, str) and parsed in allowed:
+                return parsed
+            v = v[1:-1]
 
-            if v in allowed:
-                return v
+        if v in allowed:
+            return v
 
-            # Coerce string forms of non-string members (e.g. "2" for Literal[1, 2, 3]) below.
-            value = v
+        # Coerce string forms of non-string members (e.g. "2" for Literal[1, 2, 3]) below.
+        value = v
 
     if not isinstance(value, str):
-        return TypeAdapter(annotation).validate_python(value)
+        return _type_adapter(annotation).validate_python(value)
 
     if origin in (Union, types.UnionType) and type(None) in get_args(annotation) and str in get_args(annotation):
         # Handle union annotations, e.g., `str | None`, `Optional[str]`, `Union[str, int, None]`, etc.
@@ -264,7 +277,7 @@ def parse_value(value, annotation):
             candidate = value
 
     try:
-        return TypeAdapter(annotation).validate_python(candidate)
+        return _type_adapter(annotation).validate_python(candidate)
     except pydantic.ValidationError as e:
         if _annotation_is_subclass(annotation, DspyType):
             try:
