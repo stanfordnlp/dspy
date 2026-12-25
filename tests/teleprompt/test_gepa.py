@@ -111,6 +111,23 @@ def test_gepa_adapter_disables_logging_on_minibatch_eval(monkeypatch, reflection
     assert captured_kwargs["callback_metadata"] == expected_callback_metadata
 
 
+@pytest.mark.parametrize("capture_traces", [False, True])
+def test_gepa_adapter_scores_metric_with_five_required_arguments(capture_traces):
+    from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
+
+    class Echo(dspy.Module):
+        def forward(self, x):
+            return dspy.Prediction(answer=x)
+
+    def metric(gold, pred, trace, pred_name, pred_trace):
+        assert trace is pred_name is pred_trace is None
+        return float(gold.x == pred.answer)
+
+    adapter = DspyAdapter(Echo(), metric, {}, num_threads=1)
+    result = adapter.evaluate([Example(x=1).with_inputs("x")], {}, capture_traces=capture_traces)
+    assert result.scores == [1.0]
+
+
 def test_gepa_adapter_evaluate_keeps_outputs_aligned_when_program_crashes(monkeypatch):
     from dspy.teleprompt.gepa import gepa_utils
 

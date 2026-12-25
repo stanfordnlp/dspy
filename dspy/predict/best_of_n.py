@@ -1,6 +1,7 @@
 from typing import Callable
 
 import dspy
+from dspy.dsp.utils.settings import _extend_trace
 from dspy.predict.predict import Module, Prediction
 
 
@@ -80,5 +81,5 @@ class BestOfN(Module):
                     raise
 
         if best_trace:
-            dspy.settings.trace.extend(best_trace)
+            _extend_trace(best_trace)
         return best_pred
