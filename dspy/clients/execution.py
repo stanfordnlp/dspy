@@ -487,7 +487,7 @@ async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results):
 
 def _candidate_workers(count):
     # Streaming sends one listener stream at a time, so it keeps the sequential path.
-    if settings.send_stream is not None:
+    if count <= 1 or settings.send_stream is not None:
         return 1
     return max(1, min(count, int(settings.max_concurrent_candidates or 1)))
 
