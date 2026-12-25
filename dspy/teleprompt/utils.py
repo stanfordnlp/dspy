@@ -52,7 +52,7 @@ def eval_candidate_program(batch_size, trainset, candidate_program, evaluate, rn
         return dspy.Prediction(score=0.0, results=[])
 
 
-def get_program_with_highest_avg_score(param_score_dict, fully_evaled_param_combos):
+def get_program_with_highest_avg_score(param_score_dict, fully_evaled_param_combos: set[str]):
     """Used as a helper function for bayesian + minibatching optimizers. Returns the program with the highest average score from the batches evaluated so far."""
 
     # Calculate the mean for each combination of categorical parameters, based on past trials
