@@ -127,7 +127,9 @@ print(result)  # 10
 For more details on async tools, see the [Tools documentation](../../diving-deeper/tools.md#arguments-are-validated-before-execution).
 
 Note: When using `dspy.ReAct` with tools, calling `acall()` on the ReAct instance will automatically
-execute all tools asynchronously using their `acall()` methods.
+execute all tools asynchronously using their `acall()` methods. Plain `def` tools still run on the event loop's thread
+unless you set `dspy.configure(run_sync_tools_in_threads=True)`; see the
+[Tools documentation](../../diving-deeper/tools.md#arguments-are-validated-before-execution).
 
 ## Creating Custom Async DSPy Modules
 

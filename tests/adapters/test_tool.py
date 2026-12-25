@@ -694,8 +694,9 @@ async def test_async_concurrent_calls():
 
 
 @pytest.mark.asyncio
-async def test_async_calls_of_sync_tool_run_concurrently_with_caller_context():
-    """`acall` runs a sync tool off the event loop, so blocking calls overlap, and `dspy.context` still applies."""
+async def test_run_sync_tools_in_threads_overlaps_calls_with_caller_context():
+    """Opted in, `acall` runs sync tools in worker threads, so blocking calls overlap and `dspy.context` applies.
+    By default a sync tool still runs on the event loop's thread."""
     all_started = threading.Barrier(5)
 
     def wait_for_peers(x: int) -> str:
@@ -703,10 +704,14 @@ async def test_async_calls_of_sync_tool_run_concurrently_with_caller_context():
         return f"{x} {dspy.settings.max_errors}"
 
     tool = Tool(wait_for_peers)
-    with dspy.context(max_errors=7):
+    with dspy.context(run_sync_tools_in_threads=True, max_errors=7):
         results = await asyncio.gather(*[tool.acall(x=i) for i in range(5)])
-
     assert results == [f"{i} 7" for i in range(5)]
+
+    def thread_id() -> int:
+        return threading.get_ident()
+
+    assert await Tool(thread_id).acall() == threading.get_ident()
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")

@@ -32,6 +32,8 @@ DEFAULT_CONFIG = dotdict(
     max_errors=10,  # Maximum errors before halting operations.
     # If true, async tools can be called in sync mode by getting converted to sync.
     allow_tool_async_sync_conversion=False,
+    # If true, `Tool.acall` runs plain `def` tools in worker threads instead of on the event loop.
+    run_sync_tools_in_threads=False,
     max_history_size=10000,
     max_trace_size=10000,
     warn_on_type_mismatch=True,  # Whether to log warnings when a module's input type doesn't match the signature type.
