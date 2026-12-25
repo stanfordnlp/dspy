@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Breaking Changes
+
+- Removed `dspy.predict.avatar.Avatar` and `dspy.AvatarOptimizer`. Neither could be constructed since DSPy 2.6 because both required the removed `dspy.TypedPredictor`. Replace `Avatar(signature, tools)` with `dspy.ReAct(signature, tools)` using callable tools, and use `dspy.GEPA` or `dspy.MIPROv2` for optimization.
+
 ### Changed Defaults & Behavior
 
 - Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
