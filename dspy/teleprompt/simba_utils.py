@@ -1,4 +1,3 @@
-import inspect
 import logging
 import textwrap
 from typing import Callable
@@ -8,6 +7,7 @@ from dspy.adapters.utils import get_field_description_string
 from dspy.predict.refine import recursive_mask
 from dspy.signatures import InputField, OutputField
 from dspy.utils.json_utils import dumps
+from dspy.utils.source import getsource
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +141,7 @@ def append_a_rule(bucket, system, **kwargs):
     ]
 
     kwargs = {
-        "program_code": inspect.getsource(system.__class__),
+        "program_code": getsource(system.__class__),
         "modules_defn": inspect_modules(system),
         "program_inputs": {**example.inputs()},
         "oracle_metadata": {**example.labels()},
