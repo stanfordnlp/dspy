@@ -946,6 +946,15 @@ def test_tool_added_after_execution(configure_pooled_interpreter):
     assert sandbox.execute("second()") == "two"
 
 
+def test_tool_replacement_reuses_wrapper_until_signature_changes(configure_pooled_interpreter):
+    sandbox = configure_pooled_interpreter(tools={"lookup": lambda: "old"})
+    sandbox.execute("original = lookup")
+    sandbox.tools["lookup"] = lambda: "new"
+    assert sandbox.execute("lookup is original and lookup()") == "new"
+    sandbox.tools["lookup"] = lambda key: key
+    assert sandbox.execute("lookup(key='updated')") == "updated"
+
+
 def test_last_tool_removed_after_execution(configure_pooled_interpreter):
     sandbox = configure_pooled_interpreter(tools={"first": lambda: "one"})
     assert sandbox.execute("first()") == "one"

@@ -231,6 +231,8 @@ class PythonInterpreter:
     """
 
     _last_registration = "{}"  # A fresh sandbox has no tools and the default SUBMIT.
+    _last_tools: tuple[tuple[str, Callable], ...] = ()
+    _last_outputs: list[dict] | None = None
 
     def __init__(
         self,
@@ -555,6 +557,14 @@ class PythonInterpreter:
 
     def _register_tools(self) -> None:
         """Refresh sandbox wrappers only when their signatures change."""
+        # Avoid inspecting every tool on each iteration. Compare by identity, not callable equality.
+        if (
+            self.output_fields == self._last_outputs
+            and len(self.tools) == len(self._last_tools)
+            and all(self.tools.get(name) is fn for name, fn in self._last_tools)
+        ):
+            return
+
         params = {}
         if self.tools:
             params["tools"] = [
@@ -563,11 +573,13 @@ class PythonInterpreter:
         if self.output_fields is not None:
             params["outputs"] = self.output_fields
 
-        # Snapshot the wire values so in-place edits to output fields or defaults are visible.
+        # A replacement callable with the same signature can reuse the sandbox wrapper.
         registration = json.dumps(params)
         if registration != self._last_registration:
             self._send_request("register", params, "registering tools/outputs")
             self._last_registration = registration
+        self._last_tools = tuple(self.tools.items())
+        self._last_outputs = None if self.output_fields is None else [field.copy() for field in self.output_fields]
 
     def _handle_tool_call(self, request: dict) -> None:
         """Handle a tool call request from the sandbox."""

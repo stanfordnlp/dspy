@@ -52,7 +52,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
-- `dspy.PythonInterpreter` now picks up changes to `tools` and `output_fields` on the next `execute()` call. Calling a removed tool now raises `NameError` in the sandbox instead of reporting an unknown host tool.
+- `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
 
 ### Deprecations
 
