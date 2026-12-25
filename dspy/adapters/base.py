@@ -704,18 +704,17 @@ def _candidate_calls(lm: BaseLM, lm_kwargs: dict[str, Any], request: Request) ->
 def _cache_through_demos(request: Request, prompt: Prompt) -> Request:
     """Extend an opted-in ``prefix="stable"`` cache mark from the system prompt to the end of the demos.
 
-    Demos repeat on every call, but a mark on the system prompt alone leaves them to be written
-    to the provider cache again on every call. The mark goes on the last demo user message
-    that ends with text, where every provider can carry it. Other policies are left as they are.
+    Demos are the same on every call, but with a mark on the system prompt alone the provider
+    writes them to its cache again each time. The mark goes on the last demo user message
+    that ends with text, where every provider can carry it. Other policies are left as they are, and
+    so are requests without a system prompt, where ``prefix="stable"`` places no mark to move.
     """
     cache = request.config.cache
-    if cache is None or cache.prefix != "stable" or cache.resource is not None or not getattr(prompt, "demo_messages", 0):
+    if cache is None or cache.prefix != "stable" or cache.resource is not None or not request.system:
         return request
-    # The request may prepend messages (for example a developer-role system prompt).
-    offset = len(request.messages) - len(prompt.messages)
-    if offset < 0 or request.messages[offset:] != prompt.messages:
+    if not getattr(prompt, "demo_messages", 0) or request.messages != prompt.messages:
         return request
-    for index in range(offset + prompt.demo_messages - 1, offset - 1, -1):
+    for index in range(prompt.demo_messages - 1, -1, -1):
         message = request.messages[index]
         if message.role == "user" and message.parts and isinstance(message.parts[-1], TextPart):
             cache = replace(cache, prefix=None, prefix_until_index=index)
