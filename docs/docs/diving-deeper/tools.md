@@ -57,6 +57,16 @@ with dspy.context(allow_tool_async_sync_conversion=True):
 
 The conversion is explicit because driving an async tool from an existing event loop can deadlock in some environments.
 
+By default, `Tool.acall` runs an ordinary synchronous function on the event loop's thread, so a slow sync tool blocks every other task on the loop, such as concurrent `ReAct.acall` requests in an async server. If your sync tools are thread-safe, run them in DSPy worker threads instead:
+
+```python
+dspy.configure(run_sync_tools_in_threads=True)
+
+result = await agent.acall(question="What changed in DSPy 3.3?")
+```
+
+Each call then runs in a worker thread with the caller's `dspy.context` settings, and concurrent calls of the same tool overlap. Leave it off for tools that share state without locking or use thread-bound objects, such as a `sqlite3` connection opened with the default `check_same_thread=True`, or write them as `async def` tools.
+
 ### Adapters choose text or native formatting
 
 The tool itself is provider-neutral. An adapter decides whether to render its schema into text or send it through a provider's native function-calling API. For example:

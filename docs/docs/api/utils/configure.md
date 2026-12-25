@@ -29,6 +29,7 @@ Every DSPy module will use these defaults unless you override them with
 | `disable_history` | `False` | Stop recording LM call history. |
 | `max_history_size` | `10000` | Cap on stored history entries. |
 | `allow_tool_async_sync_conversion` | `False` | Let async tools run in synchronous code. See [Async](../../tutorials/async/index.md). |
+| `run_sync_tools_in_threads` | `False` | Run plain `def` tools in worker threads from `Tool.acall` (async `ReAct`), so they don't block the event loop. Enable only for thread-safe tools. See [Tools](../../diving-deeper/tools.md#arguments-are-validated-before-execution). |
 | `provide_traceback` | `False` | Include Python tracebacks in error logs. |
 | `warn_on_type_mismatch` | `True` | Warn when a module input type does not match the signature. |
 | `interpreter_factory` | `None` | Replaces the default `dspy.PythonInterpreter` factory for code-executing modules ([`dspy.RLM`](../modules/RLM.md), [`dspy.Flex`](../modules/Flex.md)). A module's own factory wins, unless it is `PythonInterpreter`. Modules fall back to [`dspy.PythonInterpreter`](../../diving-deeper/rlm.md) when nothing is configured. |

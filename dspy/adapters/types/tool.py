@@ -1,6 +1,10 @@
 import asyncio
+import contextvars
 import inspect
 import json
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from numbers import Number
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, get_origin, get_type_hints
@@ -20,7 +24,39 @@ if TYPE_CHECKING:
     import mcp
     from langchain.tools import BaseTool
 
+logger = logging.getLogger(__name__)
+
 _TYPE_MAPPING = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list, "object": dict}
+
+# Runs sync tool functions for `Tool.acall` when `run_sync_tools_in_threads` is set. Tools usually wait on I/O, so this
+# allows many more threads than asyncio's default executor; threads start only when needed.
+_SYNC_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=128, thread_name_prefix="dspy-tool")
+# asyncio's debug mode reports callbacks that hold the event loop this long (`loop.slow_callback_duration`).
+_SLOW_SYNC_TOOL_SECONDS = 0.1
+_warned_slow_sync_tool = False
+
+
+def _warn_once_if_loop_blocked(name: str | None, seconds: float) -> None:
+    global _warned_slow_sync_tool
+    if seconds < _SLOW_SYNC_TOOL_SECONDS or _warned_slow_sync_tool:
+        return
+    _warned_slow_sync_tool = True
+    logger.warning(
+        f"Sync tool {name!r} blocked the event loop for {seconds:.2f}s in `Tool.acall`, so no other async task (such as "
+        "another `ReAct.acall` request) could run meanwhile. If your sync tools are thread-safe, set "
+        "`dspy.configure(run_sync_tools_in_threads=True)` to run them in worker threads, or define the tool with "
+        "`async def`. This warning is shown once."
+    )
+
+
+def _run_sync_tool(
+    context: contextvars.Context, func: Callable, kwargs: dict[str, Any]
+) -> tuple[Any, BaseException | None]:
+    # Return the error rather than raise it: asyncio's future can't carry some exceptions, e.g. `StopIteration`.
+    try:
+        return context.run(func, **kwargs), None
+    except BaseException as err:
+        return None, err
 
 
 class _MCPToolClient(Protocol):
@@ -309,8 +345,31 @@ class Tool(Type):
 
     @with_callbacks
     async def acall(self, **kwargs):
+        """Validate the arguments and run the tool from async code.
+
+        An `async def` tool is awaited. A plain `def` tool runs on the event loop's thread, which blocks every other
+        task on the loop until it returns. With `dspy.configure(run_sync_tools_in_threads=True)` (or `dspy.context`),
+        it runs in a DSPy worker thread with the caller's DSPy settings instead, so concurrent calls overlap; enable
+        it only when your sync tools are thread-safe.
+        """
         parsed_kwargs = self._validate_and_parse_args(**kwargs)
-        result = self.func(**parsed_kwargs)
+        func = self.func
+        if settings.run_sync_tools_in_threads and not (
+            inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(type(func).__call__)
+        ):
+            # Use DSPy's own tool threads, not asyncio's small default executor, which DSPy's async LM calls also use.
+            # The caller's context is copied so `dspy.context` settings still apply.
+            result, error = await asyncio.get_running_loop().run_in_executor(
+                _SYNC_TOOL_EXECUTOR, _run_sync_tool, contextvars.copy_context(), func, parsed_kwargs
+            )
+            if error is not None:
+                # Raise it from here, as if the tool ran on this thread; the traceback starts at the tool's frame.
+                raise error.with_traceback(error.__traceback__.tb_next if error.__traceback__ else None)
+        else:
+            start = time.perf_counter()
+            result = func(**parsed_kwargs)
+            # Only a sync function takes long to return here; an async one returns its coroutine at once.
+            _warn_once_if_loop_blocked(self.name, time.perf_counter() - start)
         if asyncio.iscoroutine(result):
             return await result
         else:

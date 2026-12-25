@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from collections import defaultdict
 from copy import deepcopy
 from decimal import Decimal
@@ -690,6 +691,27 @@ async def test_async_concurrent_calls():
 
     # Verify results, `asyncio.gather` returns results in the order of the tasks
     assert results == [f"hello{i} {i}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_run_sync_tools_in_threads_overlaps_calls_with_caller_context():
+    """Opted in, `acall` runs sync tools in worker threads, so blocking calls overlap and `dspy.context` applies.
+    By default a sync tool still runs on the event loop's thread."""
+    all_started = threading.Barrier(5)
+
+    def wait_for_peers(x: int) -> str:
+        all_started.wait(timeout=10)  # Raises if the calls ran one at a time.
+        return f"{x} {dspy.settings.max_errors}"
+
+    tool = Tool(wait_for_peers)
+    with dspy.context(run_sync_tools_in_threads=True, max_errors=7):
+        results = await asyncio.gather(*[tool.acall(x=i) for i in range(5)])
+    assert results == [f"{i} 7" for i in range(5)]
+
+    def thread_id() -> int:
+        return threading.get_ident()
+
+    assert await Tool(thread_id).acall() == threading.get_ident()
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")

@@ -85,6 +85,7 @@ Standard keys (defined in `DEFAULT_CONFIG`):
 | `max_history_size` / `max_trace_size` | `10000` each | Trim limits for module history and per-call trace. |
 | `stream_listeners` / `send_stream` | `[]` / `None` | Streaming wiring. |
 | `allow_tool_async_sync_conversion` | `False` | Permit running async tools inside sync code. |
+| `run_sync_tools_in_threads` | `False` | Run plain `def` tools in worker threads from `Tool.acall` (async `ReAct`), so they don't block the event loop. Enable only for thread-safe tools. |
 | `branch_idx` | `0` | Rollout / branch index used by some optimizers. |
 | `interpreter_factory` | `None` (uses `PythonInterpreter`) | Replaces the default `PythonInterpreter` factory for code-executing modules. A module's own factory wins, unless it is `PythonInterpreter`. |
 
