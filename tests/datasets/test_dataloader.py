@@ -129,3 +129,32 @@ def test_from_pandas_explicit_empty_input_keys():
 
     # labels() should return all fields
     assert ex.labels().toDict() == {"question": "What is 2+2?", "answer": "4"}
+
+
+def test_from_pandas_selects_single_column_index_and_empty_index():
+    """Regression test for pandas Index truthiness ambiguity (GH#11121).
+
+    A pandas Index passed as input_keys must not raise ValueError on bool().
+    An empty Index behaves like the default empty input_keys tuple.
+    """
+    import pandas as pd
+
+    df = pd.DataFrame(
+        {"question": ["What is 2+2?"], "answer": ["4"], "context": ["math"]}
+    )
+
+    # A pandas Index selection (one column) must load without raising.
+    examples = DataLoader().from_pandas(df, input_keys=df.columns[:1])
+    assert len(examples) == 1
+    assert examples[0].inputs().toDict() == {"question": "What is 2+2?"}
+    assert examples[0].labels().toDict() == {"answer": "4", "context": "math"}
+
+    # An empty Index selection behaves like the default empty input_keys tuple.
+    examples = DataLoader().from_pandas(df, input_keys=df.columns[:0])
+    assert len(examples) == 1
+    assert examples[0].inputs().toDict() == {}
+    assert examples[0].labels().toDict() == {
+        "question": "What is 2+2?",
+        "answer": "4",
+        "context": "math",
+    }
