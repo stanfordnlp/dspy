@@ -42,6 +42,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 - Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
 - `dspy.SIMBA` now includes the text of `dspy.Reasoning` values in feedback prompts instead of `<non-serializable: Reasoning>`.
+- `dspy.streamify` now uses the callbacks active when each stream starts, so later `dspy.configure(callbacks=...)` and `dspy.context(callbacks=...)` changes apply to existing wrappers.
 
 ### Deprecations
 
