@@ -1,12 +1,13 @@
-import inspect
 import logging
 import textwrap
 from typing import Callable
 
 import dspy
 from dspy.adapters.utils import get_field_description_string
+from dspy.predict.refine import recursive_mask
 from dspy.signatures import InputField, OutputField
 from dspy.utils.json_utils import dumps
+from dspy.utils.source import getsource
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ def append_a_rule(bucket, system, **kwargs):
     ]
 
     kwargs = {
-        "program_code": inspect.getsource(system.__class__),
+        "program_code": getsource(system.__class__),
         "modules_defn": inspect_modules(system),
         "program_inputs": {**example.inputs()},
         "oracle_metadata": {**example.labels()},
@@ -228,25 +229,3 @@ def inspect_modules(program):
         output.append(separator)
 
     return "\n".join([o.strip("\n") for o in output])
-
-
-def recursive_mask(o):
-    # If the object is already serializable, return it.
-    try:
-        dumps(o)
-        return o
-    except (TypeError, ValueError):
-        pass
-
-    # If it's a dictionary, apply recursively to its values.
-    if isinstance(o, dict):
-        return {k: recursive_mask(v) for k, v in o.items()}
-    # If it's a list, apply recursively.
-    elif isinstance(o, list):
-        return [recursive_mask(v) for v in o]
-    # If it's a tuple, apply recursively.
-    elif isinstance(o, tuple):
-        return tuple(recursive_mask(v) for v in o)
-    # Otherwise, replace it with a placeholder string (or use repr(o)).
-    else:
-        return f"<non-serializable: {type(o).__name__}>"
