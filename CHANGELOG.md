@@ -41,6 +41,7 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Breaking Changes
 
 - Removed `dspy.predict.avatar.Avatar` and `dspy.AvatarOptimizer`. Neither could be constructed since DSPy 2.6 because both required the removed `dspy.TypedPredictor`. Replace `Avatar(signature, tools)` with `dspy.ReAct(signature, tools)` using callable tools, and use `dspy.GEPA` or `dspy.MIPROv2` for optimization.
+- Removed undocumented `dspy.dsp` helpers: `timestamp`, `file_tqdm`, `create_directory`, `batch`, `dotdict_lax`, `flatten`, `zipstar`, `zip_first`, `int_or_float`, `groupby_first_item`, `process_grouped_by_first_item`, `grouper`, `lengths2offsets`, `NullContextManager`, `load_batch_backgrounds`, `locate_answers`, `strip_accents`, unused `Tokens` annotation and slicing methods, `Tokenizer.shutdown`, `ColBERTv2RetrieverLocal`, `ColBERTv2RerankerLocal`, and `colbertv2_{get,post}_request_v2_wrapped`. For hosted retrieval, use `dspy.ColBERTv2(url)(query, k=k)` instead of the request wrappers, with `post_requests=True` for POST-only endpoints.
 
 ### Changed Defaults & Behavior
 
