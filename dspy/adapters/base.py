@@ -3,6 +3,7 @@ import logging
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from functools import lru_cache
 from typing import Any, get_args, get_origin
 
@@ -89,6 +90,9 @@ class Prompt:
 
     messages: tuple[Message, ...]
     system: str | tuple | None = None
+    # How many leading messages are few-shot demos, the same on every call.
+    # With `CacheConfig(prefix="stable")` the prompt-cache mark moves to their end.
+    demo_messages: int = dataclass_field(default=0, repr=False, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "messages", tuple(self.messages))
@@ -344,7 +348,7 @@ class Adapter:
         """
         processed_signature = self._call_preprocess(lm, lm_kwargs, signature, inputs)
         prompt = self.format(processed_signature, demos, inputs)
-        request = _place_tool_result_media(build_request(lm, prompt, lm_kwargs), lm, lm_kwargs)
+        request = _place_tool_result_media(_cache_through_demos(build_request(lm, prompt, lm_kwargs), prompt), lm, lm_kwargs)
         if settings.send_stream and settings.stream_listeners:
             from dspy.streaming.messages import _StreamSignature, sync_send_to_stream
 
@@ -363,7 +367,7 @@ class Adapter:
     ) -> list[dict[str, Any]]:
         processed_signature = self._call_preprocess(lm, lm_kwargs, signature, inputs)
         prompt = self.format(processed_signature, demos, inputs)
-        request = _place_tool_result_media(build_request(lm, prompt, lm_kwargs), lm, lm_kwargs)
+        request = _place_tool_result_media(_cache_through_demos(build_request(lm, prompt, lm_kwargs), prompt), lm, lm_kwargs)
         if settings.send_stream and settings.stream_listeners:
             from dspy.streaming.messages import _StreamSignature
 
@@ -451,6 +455,7 @@ class Adapter:
             system_message, reminder = _prompt_instructions(type(self), signature, key)
             request_args = {"suffix": reminder}
         messages.extend(self.format_demos(signature, demos))
+        demo_messages = len(messages)
         content = self.format_user_message_content(
             signature_without_history if history_field_name else signature, inputs_copy, **request_args
         )
@@ -459,7 +464,7 @@ class Adapter:
         if content:
             messages.append(user_message(content))
 
-        return Prompt(system=system_message or None, messages=tuple(messages))
+        return Prompt(system=system_message or None, messages=tuple(messages), demo_messages=demo_messages)
 
     def format_system_message(self, signature: type[Signature]) -> str:
         """Format the system message for the LM call.
@@ -694,6 +699,28 @@ def _candidate_calls(lm: BaseLM, lm_kwargs: dict[str, Any], request: Request) ->
             if index and request.config.seed is not None:
                 candidate = replace(request, config=replace(request.config, seed=request.config.seed + index))
             yield candidate, {**options, "rollout_id": ("dspy.adapter.candidate", rollout_id, index)}
+
+
+def _cache_through_demos(request: Request, prompt: Prompt) -> Request:
+    """Extend an opted-in ``prefix="stable"`` cache mark from the system prompt to the end of the demos.
+
+    Demos repeat on every call, but a mark on the system prompt alone leaves them to be written
+    to the provider cache again on every call. The mark goes on the last demo user message
+    that ends with text, where every provider can carry it. Other policies are left as they are.
+    """
+    cache = request.config.cache
+    if cache is None or cache.prefix != "stable" or cache.resource is not None or not getattr(prompt, "demo_messages", 0):
+        return request
+    # The request may prepend messages (for example a developer-role system prompt).
+    offset = len(request.messages) - len(prompt.messages)
+    if offset < 0 or request.messages[offset:] != prompt.messages:
+        return request
+    for index in range(offset + prompt.demo_messages - 1, offset - 1, -1):
+        message = request.messages[index]
+        if message.role == "user" and message.parts and isinstance(message.parts[-1], TextPart):
+            cache = replace(cache, prefix=None, prefix_until_index=index)
+            return replace(request, config=replace(request.config, cache=cache))
+    return request
 
 
 def _place_tool_result_media(request: Request, lm: BaseLM, lm_kwargs: dict[str, Any]) -> Request:

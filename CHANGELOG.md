@@ -52,6 +52,11 @@ Add entries under the subsections below, creating a subsection if needed:
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
+- With `prompt_cache=dspy.lm15.CacheConfig(prefix="stable")`, adapters now place the prompt-cache mark at the end of the few-shot demos instead of only on the system prompt, so repeated calls read the demos from the provider cache. Calls without `prompt_cache`, or with another policy, send the same requests as before. On a 16-demo program with an OpenAI model, warm calls cost 7.6x to 11x less.
+
+### Saved State & Caches
+
+- DSPy answer-cache entries for `prefix="stable"` calls with demos get new keys, so they miss once after upgrading.
 
 ### Deprecations
 
