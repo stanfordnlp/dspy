@@ -1,10 +1,10 @@
-import ast
 import inspect
 import re
 
 import dspy
 from dspy.predict.parameter import Parameter
 from dspy.teleprompt.utils import get_signature
+from dspy.utils.source import getsource
 
 
 def strip_prefix(text):
@@ -82,20 +82,6 @@ def create_example_string(fields, example):
     return "\n".join(output)
 
 
-def _get_cell_source(cls):
-    # Notebook classes lack a module file, but their methods point to the cached cell.
-    for _, member in inspect.getmembers(cls, inspect.isfunction):
-        if member.__qualname__ != f"{cls.__qualname__}.{member.__name__}":
-            continue
-        lines, index = inspect.findsource(member)
-        for node in ast.walk(ast.parse("".join(lines))):
-            if not isinstance(node, ast.ClassDef) or node.name != cls.__name__:
-                continue
-            if node.end_lineno and node.lineno <= index + 1 <= node.end_lineno:
-                start = node.decorator_list[0] if node.decorator_list else node
-                return "".join(lines[start.lineno - 1 : node.end_lineno])
-    raise TypeError(f"Source for {cls!r} not found")
-
 
 def get_dspy_source_code(module):
     header = []
@@ -104,10 +90,7 @@ def get_dspy_source_code(module):
     # Don't get source code for Predict or ChainOfThought modules (NOTE we will need to extend this list as more DSPy.modules are added)
     # TODO: if type(module).__name__ not in ["Predict", "ChainOfThought", "ReAct"]:
     if not type(module).__name__ == "Predict" and not type(module).__name__ == "ChainOfThought":
-        try:
-            base_code = inspect.getsource(type(module))
-        except (TypeError, OSError):
-            base_code = _get_cell_source(type(module))
+        base_code = getsource(type(module))
 
     completed_set = set()
     for attribute in module.__dict__.keys():
