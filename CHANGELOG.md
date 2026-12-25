@@ -51,6 +51,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.streamify` now uses the callbacks active when each stream starts, so later `dspy.configure(callbacks=...)` and `dspy.context(callbacks=...)` changes apply to existing wrappers.
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
+- `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
 
 ### Deprecations
 
