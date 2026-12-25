@@ -9,7 +9,6 @@ from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
-from dspy.adapters.chat_adapter import _field_header
 from dspy.adapters.json_adapter import JSONAdapter
 from dspy.signatures.signature import Signature
 
@@ -233,7 +232,7 @@ class BAMLAdapter(JSONAdapter):
         # Add input structure section
         if signature.input_fields:
             for name in signature.input_fields.keys():
-                sections.append(_field_header(name))
+                sections.append(f"[[ ## {name} ## ]]")
                 sections.append(f"{{{name}}}")
                 sections.append("")  # Empty line after each input
 
@@ -241,7 +240,7 @@ class BAMLAdapter(JSONAdapter):
         if signature.output_fields:
             for name, field in signature.output_fields.items():
                 field_type = field.annotation
-                sections.append(_field_header(name))
+                sections.append(f"[[ ## {name} ## ]]")
                 sections.append(f"Output field `{name}` should be of type: {_render_type_str(field_type, indent=0)}\n")
 
         # Add completed section

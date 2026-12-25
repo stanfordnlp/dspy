@@ -40,7 +40,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Changed Defaults & Behavior
 
-- `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Chat and JSON input sections now preserve trailing whitespace until the full message is assembled. Built-in adapter prompts are unchanged.
+- `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
 
 ### Deprecations
 

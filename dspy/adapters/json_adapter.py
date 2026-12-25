@@ -7,7 +7,7 @@ import pydantic
 import regex
 from pydantic.fields import FieldInfo
 
-from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _has_output_fields, _output_fields, _type_info
+from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _has_output_fields, _type_info
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
@@ -113,7 +113,8 @@ class JSONAdapter(ChatAdapter):
         outputs: dict[str, Any],
         missing_field_message=None,
     ) -> str:
-        return self.format_field_with_value(_output_fields(signature, outputs, missing_field_message), role="assistant")
+        fields = {FieldInfoWithName(k, v): outputs.get(k, missing_field_message) for k, v in signature.output_fields.items()}
+        return self.format_field_with_value(fields, role="assistant")
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         fields = json_repair.loads(completion)

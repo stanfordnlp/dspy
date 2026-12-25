@@ -29,24 +29,16 @@ class FieldInfoWithName(NamedTuple):
     info: FieldInfo
 
 
-def _field_header(name: str) -> str:
-    return f"[[ ## {name} ## ]]"
-
-
-def _output_fields(signature: type[Signature], outputs: dict[str, Any], missing_field_message):
-    return {FieldInfoWithName(k, v): outputs.get(k, missing_field_message) for k, v in signature.output_fields.items()}
-
-
-def _has_output_fields(fields: dict[FieldInfoWithName, Any]) -> bool:
-    return any((field.info.json_schema_extra or {}).get("__dspy_field_type") == "output" for field in fields)
-
-
 def _type_info(field: FieldInfo) -> str:
     if field.annotation == ToolCalls:
         return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
     if field.annotation is str:
         return ""
     return f" (must be formatted as a valid Python {get_annotation_name(field.annotation)})"
+
+
+def _has_output_fields(fields: dict[FieldInfoWithName, Any]) -> bool:
+    return any((field.info.json_schema_extra or {}).get("__dspy_field_type") == "output" for field in fields)
 
 
 class ChatAdapter(Adapter):
@@ -173,17 +165,20 @@ class ChatAdapter(Adapter):
         suffix: str = "",
         main_request: bool = False,
     ) -> str:
-        fields = {
-            FieldInfoWithName(name=k, info=v): inputs[k] for k, v in signature.input_fields.items() if k in inputs
-        }
         messages = [prefix]
-        if fields:
-            messages.append(self.format_field_with_value(fields))
+        for k, v in signature.input_fields.items():
+            if k in inputs:
+                value = inputs.get(k)
+                formatted_field_value = format_field_value(field_info=v, value=value)
+                messages.append(f"[[ ## {k} ## ]]\n{formatted_field_value}")
+
         if main_request:
             output_requirements = self.user_message_output_requirements(signature)
             if output_requirements is not None:
                 messages.append(output_requirements)
-        return "\n\n".join((*messages, suffix)).strip()
+
+        messages.append(suffix)
+        return "\n\n".join(messages).strip()
 
     def user_message_output_requirements(self, signature: type[Signature]) -> str:
         """Returns a simplified format reminder for the language model.
@@ -204,7 +199,7 @@ class ChatAdapter(Adapter):
         """
 
         message = "Respond with the corresponding output fields, starting with the field "
-        message += ", then ".join(f"`{_field_header(f)}`{_type_info(v)}" for f, v in signature.output_fields.items())
+        message += ", then ".join(f"`[[ ## {f} ## ]]`{_type_info(v)}" for f, v in signature.output_fields.items())
         message += ", and then ending with the marker for `[[ ## completed ## ]]`."
         return message
 
@@ -214,8 +209,14 @@ class ChatAdapter(Adapter):
         outputs: dict[str, Any],
         missing_field_message=None,
     ) -> str:
-        fields = _output_fields(signature, outputs, missing_field_message)
-        return self.format_field_with_value(fields) + "\n\n[[ ## completed ## ]]\n"
+        assistant_message_content = self.format_field_with_value(
+            {
+                FieldInfoWithName(name=k, info=v): outputs.get(k, missing_field_message)
+                for k, v in signature.output_fields.items()
+            },
+        )
+        assistant_message_content += "\n\n[[ ## completed ## ]]\n"
+        return assistant_message_content
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         outputs = signature.output_fields
@@ -283,11 +284,9 @@ class ChatAdapter(Adapter):
         output = []
         for field, field_value in fields_with_values.items():
             formatted_field_value = format_field_value(field_info=field.info, value=field_value)
-            output.append(f"{_field_header(field.name)}\n{formatted_field_value}")
+            output.append(f"[[ ## {field.name} ## ]]\n{formatted_field_value}")
 
-        # Input whitespace before a format reminder is part of the user's value.
-        sections = "\n\n".join(output)
-        return sections.strip() if _has_output_fields(fields_with_values) else sections
+        return "\n\n".join(output).strip()
 
     def format_finetune_data(
         self,
