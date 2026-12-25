@@ -16,6 +16,16 @@ def test_syncify_in_place():
     assert sync_program(2) == 3
 
 
+def test_syncify_propagates_exception_without_running_loop():
+    class MyProgram(dspy.Module):
+        async def aforward(self):
+            raise ValueError(dspy.settings.request_id)
+
+    with dspy.context(request_id="request-123"), pytest.raises(ValueError, match="request-123") as exc:
+        dspy.syncify(MyProgram())()
+    assert exc.value.__context__ is None
+
+
 @pytest.mark.anyio
 async def test_syncify_preserves_context_inside_running_loop():
     class MyProgram(dspy.Module):

@@ -12,10 +12,24 @@ import dspy
 from dspy.adapters.types import Type
 from dspy.experimental import Citations, Document
 from dspy.streaming import StatusMessage, StatusMessageProvider, StreamResponse, streaming_response
+from dspy.streaming.messages import sync_send_to_stream
 from tests.test_utils.engines import patch_streaming
 
 # Recorded OpenAI-shaped fixtures are plain wire dictionaries, not SDK models.
 Delta = StreamingChoices = ModelResponseStream = dict
+
+
+@pytest.mark.anyio
+async def test_sync_send_preserves_context_inside_running_loop():
+    send, receive = anyio.create_memory_object_stream(1)
+
+    class TaggedStream:
+        async def send(self, message):
+            await send.send((dspy.settings.request_id, message))
+
+    with dspy.context(request_id="request-123"):
+        sync_send_to_stream(TaggedStream(), "hello")
+    assert receive.receive_nowait() == ("request-123", "hello")
 
 
 def test_streamify_uses_callbacks_from_each_call():

@@ -27,10 +27,14 @@ def run_async(coro):
     import asyncio
 
     try:
-        asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
     except RuntimeError:
+        loop = None
+
+    if loop and loop.is_running():
+        return _run_in_thread(lambda: asyncio.run(coro)).result()
+    else:
         return asyncio.run(coro)
-    return _run_in_thread(lambda: asyncio.run(coro)).result()
 
 
 def syncify(program: "Module", in_place: bool = True) -> "Module":

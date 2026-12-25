@@ -39,11 +39,14 @@ class StatusMessage:
 def sync_send_to_stream(stream, message):
     """Send message to stream in a sync context, regardless of event loop state."""
 
+    async def _send():
+        await stream.send(message)
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return anyio.from_thread.run(stream.send, message)
-    return run_async(stream.send(message))
+        return anyio.from_thread.run(_send)
+    return run_async(_send())
 
 
 class StatusMessageProvider:
