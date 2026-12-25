@@ -420,6 +420,7 @@ async def test_streaming_handles_space_correctly():
         (["[[ ## answer ## ]]\n", "A [[wiki]] link", "\n[[ ## completed ## ]]"], "A [[wiki]] link"),
         (["[[ ## answer ## ]]\n", "[[1, 2], [3, 4]]"], "[[1, 2], [3, 4]]"),
         (["[[ ## answer ## ]]\n", "A [", "[wiki]] link\n[", "[ ## completed ## ]]"], "A [[wiki]] link"),
+        (["[[ ## answer ## ]]\n", "hello", "[[ ## completed ##]]"], "hello"),
     ],
 )
 async def test_streaming_strips_boundary_whitespace_regardless_of_chunking(parts, expected):

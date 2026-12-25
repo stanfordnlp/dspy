@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 from pydantic_core import from_json
 
-from dspy.adapters.chat_adapter import ChatAdapter
+from dspy.adapters.chat_adapter import ChatAdapter, field_header_pattern
 from dspy.adapters.json_adapter import JSONAdapter
 from dspy.adapters.types import Type
 from dspy.adapters.types.reasoning import Reasoning
@@ -422,8 +422,13 @@ class StreamListener:
         if isinstance(adapter, JSONAdapter):
             return last_tokens
         elif isinstance(adapter, ChatAdapter):
-            adapter_name = "XMLAdapter" if isinstance(adapter, XMLAdapter) else "ChatAdapter"
-            boundary = self.adapter_identifiers[adapter_name]["end_identifier"].search(last_tokens)
+            # Cut where ChatAdapter.parse would see the next header, so the two agree on header spacing.
+            pattern = (
+                self.adapter_identifiers["XMLAdapter"]["end_identifier"]
+                if isinstance(adapter, XMLAdapter)
+                else field_header_pattern
+            )
+            boundary = pattern.search(last_tokens)
             return last_tokens[: boundary.start()] if boundary else last_tokens
         else:
             raise ValueError(
