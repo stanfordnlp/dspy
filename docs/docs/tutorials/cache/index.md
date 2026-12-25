@@ -72,7 +72,7 @@ second = program(question="What is the capital of Germany?")
 second.get_lm_usage()
 ```
 
-`prefix="stable"` asks lm15 to mark the reusable system/tool prefix where supported. Providers with automatic caching may need no marker. This does not select demonstrations automatically, and this short example may be below the provider's cache minimum. Savings require an eligible, identical prefix across requests; each changing input still gets a fresh answer.
+`prefix="stable"` asks lm15 to mark the reusable system/tool prefix where supported. When a DSPy adapter renders few-shot demos, it moves that mark to the end of the demos, so they are read from the provider cache instead of being written again on every call (Anthropic keeps its mark on the system prompt too). Providers with automatic caching may need no marker. This short example may be below the provider's cache minimum. Savings require an eligible, identical prefix across requests; each changing input still gets a fresh answer.
 
 For ordinary calls, a call-time value overrides the LM default:
 

@@ -151,3 +151,36 @@ def test_native_anthropic_marks_system_prefix(monkeypatch):
         assert lm.history[-1]["usage"]["prompt_tokens_details"]["cache_creation_tokens"] == 100
     finally:
         lm.close()
+
+
+def test_stable_prefix_extends_through_demos_on_native_anthropic(monkeypatch):
+    import dspy.clients.execution as execution
+    from dspy._vendor.lm15.testing import FakeResponse, FakeTransport
+    from dspy.lm15 import RouterConfig
+
+    answer = json.dumps({
+        "id": "answer", "model": "claude-haiku-4-5", "stop_reason": "end_turn",
+        "content": [{"type": "text", "text": "[[ ## answer ## ]]\nok\n\n[[ ## completed ## ]]"}],
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }).encode()
+    transport = FakeTransport([FakeResponse(status=200, body=answer) for _ in range(2)])
+    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(**kwargs, transport=transport))
+    program = dspy.Predict("history: dspy.History, question -> answer")
+    program.demos = [dspy.Example(question=f"q{i}", answer=f"a{i}") for i in range(2)]
+    history = dspy.History(messages=[{"question": "earlier", "answer": "reply"}])
+
+    def marked(prompt_cache):
+        lm = dspy.LM("anthropic/claude-haiku-4-5", engine="lm15", api_key="fake", cache=False, prompt_cache=prompt_cache)
+        try:
+            with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+                assert program(history=history, question="now").answer == "ok"
+        finally:
+            lm.close()
+        payload = json.loads(transport.requests[-1].body)
+        blocks = [payload["system"]] if isinstance(payload["system"], str) else payload["system"]
+        blocks += [block for message in payload["messages"] for block in message["content"]]
+        return [i for i, block in enumerate(blocks) if isinstance(block, dict) and "cache_control" in block]
+
+    # Messages: demo user, demo assistant, demo user (marked), demo assistant, history pair, current input.
+    assert marked(CacheConfig(prefix="stable")) == [0, 3]
+    assert marked(None) == []
