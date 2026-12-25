@@ -29,9 +29,9 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from dspy.primitives.code_interpreter import SIMPLE_TYPES, CodeExecutionError, CodeInterpreterError, FinalOutput
 from dspy.primitives.deno_utils import deno_subprocess_env
-from dspy.primitives.local_interpreter import _await_in_sync
 from dspy.primitives.sandbox_bundle import bundle_root, sandbox_cache_env_enabled
 from dspy.utils.callback import BaseCallback, with_callbacks
+from dspy.utils.syncify import run_async
 
 __all__ = ["PythonInterpreter", "FinalOutput", "CodeExecutionError", "CodeInterpreterError"]
 
@@ -230,6 +230,10 @@ class PythonInterpreter:
         ```
     """
 
+    _last_registration = "{}"  # A fresh sandbox has no tools and the default SUBMIT.
+    _last_tools: tuple[tuple[str, Callable], ...] = ()
+    _last_outputs: list[dict] | None = None
+
     def __init__(
         self,
         deno_command: list[str] | None = None,
@@ -293,7 +297,6 @@ class PythonInterpreter:
         if isinstance(sandbox_packages, str):
             raise TypeError(f"sandbox_packages must be a list of package names, like [{sandbox_packages!r}]")
         self.sandbox_packages = tuple(sandbox_packages)
-        self._tools_registered = False
         # TODO later on add enable_run (--allow-run) by proxying subprocess.run through Deno.run() to fix 'emscripten does not support processes' error
 
         self._uses_default_deno_command = not deno_command
@@ -553,32 +556,30 @@ class PythonInterpreter:
         return params
 
     def _register_tools(self) -> None:
-        """Register tools and output fields with the sandbox."""
-        if self._tools_registered:
+        """Refresh sandbox wrappers only when their signatures change."""
+        # Avoid inspecting every tool on each iteration. Compare by identity, not callable equality.
+        if (
+            self.output_fields == self._last_outputs
+            and len(self.tools) == len(self._last_tools)
+            and all(self.tools.get(name) is fn for name, fn in self._last_tools)
+        ):
             return
 
-        # Build registration params with typed tool signatures
         params = {}
-
         if self.tools:
-            tools_info = []
-            for name, fn in self.tools.items():
-                tools_info.append({
-                    "name": name,
-                    "parameters": self._extract_parameters(fn)
-                })
-            params["tools"] = tools_info
-
+            params["tools"] = [
+                {"name": name, "parameters": self._extract_parameters(fn)} for name, fn in self.tools.items()
+            ]
         if self.output_fields is not None:
             params["outputs"] = self.output_fields
 
-        # Skip if nothing to register
-        if not params:
-            self._tools_registered = True
-            return
-
-        self._send_request("register", params, "registering tools/outputs")
-        self._tools_registered = True
+        # A replacement callable with the same signature can reuse the sandbox wrapper.
+        registration = json.dumps(params)
+        if registration != self._last_registration:
+            self._send_request("register", params, "registering tools/outputs")
+            self._last_registration = registration
+        self._last_tools = tuple(self.tools.items())
+        self._last_outputs = None if self.output_fields is None else [field.copy() for field in self.output_fields]
 
     def _handle_tool_call(self, request: dict) -> None:
         """Handle a tool call request from the sandbox."""
@@ -613,7 +614,7 @@ class PythonInterpreter:
         if tool_name not in self.tools:
             raise CodeInterpreterError(f"Unknown tool: {tool_name}")
         result = self.tools[tool_name](**kwargs)
-        return _await_in_sync(result) if asyncio.iscoroutine(result) else result
+        return run_async(result) if asyncio.iscoroutine(result) else result
 
     def _ensure_deno_process(self) -> None:
         self._check_session_active()

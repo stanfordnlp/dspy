@@ -46,12 +46,15 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Changed Defaults & Behavior
 
+- With an explicit validation set and `report_train_scores=True`, `GRPO` now logs both scores as percentages (e.g., `50.0` instead of `0.5`), matching `Evaluate` and validation-only reporting.
 - Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
 - `dspy.SIMBA` now includes the text of `dspy.Reasoning` values in feedback prompts instead of `<non-serializable: Reasoning>`.
 - `dspy.streamify` now uses the callbacks active when each stream starts, so later `dspy.configure(callbacks=...)` and `dspy.context(callbacks=...)` changes apply to existing wrappers.
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
+- `dspy.syncify` now runs coroutines in a separate thread with the caller's context when an event loop is already running, such as in Jupyter. It no longer requires `nest_asyncio` or patches the caller's loop.
+- `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
 
 ### Deprecations
 
