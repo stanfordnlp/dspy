@@ -11,7 +11,7 @@ if _TYPE_CHECKING:
     from dspy import lm15 as lm15
     from dspy.adapters import (
         Adapter, Audio, BoundingBox, ChatAdapter, Code, File, History, Image, JSONAdapter, Reasoning,
-        Tool, ToolCallResults, ToolCalls, TwoStepAdapter, Type, XMLAdapter,
+        Tool, ToolCallResults, ToolCalls, Type, XMLAdapter,
     )
     from dspy.clients import (
         BaseLM, Embedder, LM, Provider, TrainingJob, configure_cache, disable_litellm_logging,
@@ -75,7 +75,7 @@ __all__, _resolve, __dir__ = _exports(
             "BaseLM LM Provider TrainingJob inspect_history Embedder enable_litellm_logging disable_litellm_logging configure_cache"
         ),
         "dspy.adapters": (
-            "Adapter ChatAdapter JSONAdapter XMLAdapter TwoStepAdapter Image Audio BoundingBox File History Type Tool "
+            "Adapter ChatAdapter JSONAdapter XMLAdapter Image Audio BoundingBox File History Type Tool "
             "ToolCalls ToolCallResults Code Reasoning"
         ),
         "dspy.utils.exceptions": (
