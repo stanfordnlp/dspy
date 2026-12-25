@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import threading
 from typing import Any, Callable
 
 from pydantic import TypeAdapter
@@ -54,14 +55,16 @@ class _Budget:
     def __init__(self, limit: int | None) -> None:
         self._limit = limit
         self._count = 0
+        self._lock = threading.Lock()
 
     def reserve(self, n: int = 1) -> None:
-        self._count += n
-        if self._limit is not None and self._count > self._limit:
-            raise CodeInterpreterError(
-                f"Sandboxed forward exceeded its LM-call budget ({self._limit}). "
-                "Raise max_predictor_calls if this is expected."
-            )
+        with self._lock:
+            if self._limit is not None and self._count + n > self._limit:
+                raise CodeInterpreterError(
+                    f"Sandboxed forward exceeded its LM-call budget ({self._limit}). "
+                    "Raise max_predictor_calls if this is expected."
+                )
+            self._count += n
 
 
 class BridgeRuntime:
