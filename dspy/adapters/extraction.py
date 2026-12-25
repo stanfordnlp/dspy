@@ -76,9 +76,7 @@ class _FieldSpec:
     wire_spec: dict[str, Any]
     null_threshold: float | None
     duration_unit: str | None = None
-    validation_type: Any = None
     validator: TypeAdapter[Any] | None = None
-    outer_validator: TypeAdapter[Any] | None = None
 
 
 def _annotate(tp: Any, metas: tuple[Any, ...]) -> Any:
@@ -321,16 +319,14 @@ def _resolve_field(
     core_type = types.GenericAlias(list, (_annotate(item_type, item_metas),)) if base is list and item_type else base
     plain_core = types.GenericAlias(list, (item_type,)) if base is list and item_type else base
     all_extra = inspected.inner_extra_metas + inspected.outer_extra_metas
-    validation_type = _annotate(core_type, all_extra)
-    outer_validator = (
-        TypeAdapter(_annotate(plain_core, inspected.outer_extra_metas)) if inspected.outer_extra_metas else None
-    )
     if inspected.wrapper_cls is None:
-        validator = TypeAdapter(validation_type) if (all_extra or item_metas) else None
+        validator = TypeAdapter(_annotate(core_type, all_extra)) if (all_extra or item_metas) else None
     else:
         # wrapper_cls(value=...) already validates inner_extra_metas and list item constraints once;
         # only validate constraints attached outside Extracted[...] here so validators never run twice.
-        validator = outer_validator
+        validator = (
+            TypeAdapter(_annotate(plain_core, inspected.outer_extra_metas)) if inspected.outer_extra_metas else None
+        )
 
     return _FieldSpec(
         name=name,
@@ -343,9 +339,7 @@ def _resolve_field(
         wire_spec=wire_spec,
         null_threshold=null_threshold,
         duration_unit=duration_unit,
-        validation_type=validation_type,
         validator=validator,
-        outer_validator=outer_validator,
     )
 
 
@@ -611,17 +605,8 @@ def _build_extracted(
 
 
 def _generative_type_for(spec: _FieldSpec) -> Any:
-    if spec.wrapper_cls is not None:
-        # wrapper_cls(value=...) validates inner and list-item constraints once in _decode_generative.
-        base = (
-            types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
-        )
-    elif spec.validation_type is not None:
-        base = spec.validation_type
-    else:
-        base = (
-            types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
-        )
+    # Keep rewritten types unannotated so constraints/validators run once in _decode_generative.
+    base = types.GenericAlias(list, (spec.item_type,)) if spec.base_type is list and spec.item_type else spec.base_type
     return base | None if spec.nullable else base
 
 
@@ -848,22 +833,25 @@ class ExtractionAdapter:
     ) -> list[dict[str, Any]]:
         decoded: list[dict[str, Any]] = []
         for comp in completions:
-            row = dict(comp)
+            # Populate extraction fields only after validation so parse-failure traces
+            # do not award format credit for rejected or unchecked extraction outputs.
+            row = {k: v for k, v in comp.items() if k not in fields}
             for name, spec in fields.items():
-                if name not in row:
+                if name not in comp:
                     continue
-                val = row[name]
+                val = comp[name]
                 try:
                     if spec.wrapper_cls is None:
-                        if val is not None and spec.outer_validator is not None:
-                            row[name] = spec.outer_validator.validate_python(val)
+                        if val is not None and spec.validator is not None:
+                            val = spec.validator.validate_python(val)
+                        row[name] = val
                         continue
                     if val is None and spec.outer_nullable:
                         row[name] = None
                         continue
                     extracted = spec.wrapper_cls(value=val)
-                    if extracted.value is not None and spec.outer_validator is not None:
-                        validated = spec.outer_validator.validate_python(extracted.value)
+                    if extracted.value is not None and spec.validator is not None:
+                        validated = spec.validator.validate_python(extracted.value)
                         if validated != extracted.value or type(validated) is not type(extracted.value):
                             extracted = extracted.model_copy(update={"value": validated})
                     row[name] = extracted
