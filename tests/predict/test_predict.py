@@ -1030,6 +1030,17 @@ def test_dump_state_pydantic_non_primitive_types():
     assert demo_data["website_info"]["created_at"] == "2021-01-01T12:00:00"
 
 
+def test_nested_example_json_exports():
+    url = pydantic.RootModel[HttpUrl]("https://example.com")
+    example = dspy.Example(x=dspy.Example(urls=(url,)))
+    predictor = Predict("x -> y")
+    predictor.demos = [example, dict(example)]
+    expected = {"x": {"urls": ["https://example.com/"]}}
+    assert json.loads(json.dumps(predictor.dump_state()["demos"])) == [expected, expected]
+    rows = dspy.Evaluate._prepare_results_output([(example, dspy.Prediction(y=url), 1)], "m")
+    assert json.loads(json.dumps(rows)) == [expected | {"y": "https://example.com/", "m": 1}]
+
+
 def test_trace_size_limit():
     program = Predict("question -> answer")
     dspy.configure(lm=DummyLM([{"answer": "Paris"}]), max_trace_size=3)
