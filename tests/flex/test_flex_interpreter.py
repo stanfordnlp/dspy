@@ -230,6 +230,19 @@ def test_lm_call_budget_is_enforced_per_forward(factory) -> None:
         assert flex(value=2).result == 1  # each forward starts with a fresh budget
 
 
+def test_concurrent_reservations_leave_room_for_a_smaller_call() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    budget = bridge._Budget(5)
+    with ThreadPoolExecutor(4) as pool:
+        calls = [pool.submit(budget.reserve, 2) for _ in range(8)]
+    assert sum(call.exception() is None for call in calls) == 2
+    assert sum(isinstance(call.exception(), CodeInterpreterError) for call in calls) == 6
+    budget.reserve(1)
+    with pytest.raises(CodeInterpreterError, match=r"budget \(5\)"):
+        budget.reserve(1)
+
+
 def test_lm_call_budget_can_be_disabled() -> None:
     flex = Flex(Doubler, interpreter_factory=dspy.LocalInterpreter, max_predictor_calls=None)
     assert flex._bridge._max_predictor_calls is None
