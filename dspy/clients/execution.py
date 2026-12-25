@@ -46,17 +46,13 @@ class PreparedCall:
     cache: bool
     rollout_id: Any
     n: int
+    asynchronous: bool
 
-    def key(self, lm, *, asynchronous=False):
-        # Custom sync and async engines can produce different answers.
-        custom_async = asynchronous and not isinstance(lm.engine, str)
-        key = {
-            "_fn_identifier": "dspy.clients.lm15.complete.async" if custom_async else "dspy.clients.lm15.complete",
-            "request": request_to_dict(self.request),
-            "model_type": lm.model_type,
-            "rollout_id": self.rollout_id,
-            **{key: value for key, value in {**lm.kwargs, **self.options}.items() if key in CLIENT_KEYS},
-        }
+    def key(self, lm):
+        key = {"_fn_identifier": "dspy.clients.lm15.complete.async" if self.asynchronous else "dspy.clients.lm15.complete",
+               "request": request_to_dict(self.request),
+               "model_type": lm.model_type, "rollout_id": self.rollout_id,
+               **{key: value for key, value in {**lm.kwargs, **self.options}.items() if key in CLIENT_KEYS}}
         if lm.model_type == "auto" and isinstance(lm.engine, str):
             with error_boundary(lm.model):
                 route = select_backend(lm, self.options, request=self.request).resolution
@@ -95,7 +91,7 @@ def _check_encodable(value, where):
             _check_encodable(item, where)
 
 
-def prepare(lm, prompt, options, *, cache=None, rollout_id=None):
+def prepare(lm, prompt, options, *, cache=None, rollout_id=None, asynchronous=False):
     """Consume the private options dict created by BaseLM's public call."""
     if not isinstance(lm.engine, str):
         from dspy.clients.lm import _refuse_client_settings
@@ -120,7 +116,7 @@ def prepare(lm, prompt, options, *, cache=None, rollout_id=None):
             raise ValueError("Request.model must match LM.model")
         validate_request(prompt)
         _check_encodable(request_to_dict(prompt), "request")
-        return PreparedCall(snapshot_request(prompt), None, options, bool(use_cache), rollout_id, 1)
+        return PreparedCall(snapshot_request(prompt), None, options, bool(use_cache), rollout_id, 1, asynchronous)
     if not isinstance(prompt, str):
         raise TypeError("An LM call takes a dspy.lm15.Request or a prompt string")
     count = options.pop("n", options.pop("num_generations", None))
@@ -132,7 +128,7 @@ def prepare(lm, prompt, options, *, cache=None, rollout_id=None):
         lm._warn_zero_temp_rollout({**lm.kwargs, **options}.get("temperature"), rollout_id)
     _check_encodable(prompt, "prompt")
     request = snapshot_request(build_request(lm, prompt, options))
-    return PreparedCall(request, prompt, options, bool(use_cache), rollout_id, count)
+    return PreparedCall(request, prompt, options, bool(use_cache), rollout_id, count, asynchronous)
 
 
 _LITELLM_GENERIC_DOOR = {
@@ -521,7 +517,7 @@ def execute(lm, call):
 
 async def aexecute(lm, call):
     if call.cache:
-        key = await asyncio.to_thread(call.key, lm, asynchronous=True)
+        key = await asyncio.to_thread(call.key, lm)
         if result := await asyncio.to_thread(_cached, key):
             return result
     backend, provider = _engine(lm, call, True)

@@ -223,7 +223,8 @@ class BaseLM:
 
         # Canonical media snapshots may read local files. Context variables
         # propagate to the worker; callbacks/finalization stay on the caller.
-        call = await asyncio.to_thread(prepare, self, prompt, options, cache=cache, rollout_id=rollout_id)
+        call = await asyncio.to_thread(prepare, self, prompt, options, cache=cache, rollout_id=rollout_id,
+                                       asynchronous=True)
         return finalize(self, call, await aexecute(self, call))
 
     def dump_state(self) -> dict[str, Any]:
