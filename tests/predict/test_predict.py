@@ -152,6 +152,27 @@ def test_custom_lm_load_state_requires_trusted_opt_in():
     assert loaded_instance.lm.deployment == "prod"
 
 
+@pytest.mark.parametrize(
+    ("invalid_state", "error"),
+    [
+        ({"lm": {LM_CLASS_STATE_KEY: "custom.LM"}}, ValueError),
+        ({"extended_signature": {}}, NotImplementedError),
+    ],
+)
+def test_rejected_load_preserves_predictor_state(invalid_state, error):
+    predictor = Predict("input -> output")
+    original = predictor.dump_state()
+    state = predictor.dump_state()
+    state["signature"]["instructions"] = "New instructions"
+    state["demos"] = [{"input": "new"}]
+    state.update(invalid_state)
+
+    with pytest.raises(error):
+        predictor.load_state(state)
+
+    assert predictor.dump_state() == original
+
+
 def test_nested_custom_lm_class_path_loads_for_trusted_state():
     predict_instance = Predict("input -> output")
     predict_instance.lm = OuterLMContainer.InnerLM(model="nested-model")
