@@ -805,3 +805,85 @@ def test_span_remapping_pydantic_constraints_and_reflection_parse_errors():
         )
     assert len(traces) == 1
     assert isinstance(traces[0]["prediction"], FailedPrediction)
+
+
+def test_generative_chat_validation_failure_triggers_json_retry():
+    """ChatAdapter JSON fallback still runs when extraction validation rejects a parsed chat output."""
+    import asyncio
+
+    class TagSig(dspy.Signature):
+        document: str = dspy.InputField()
+        tags: Annotated[list[Annotated[str, Field(min_length=2)]], ExtractionField()] = dspy.OutputField()
+
+    class _ScriptedTextEngine:
+        def __init__(self, texts: list[str]):
+            self.texts = list(texts)
+            self.calls = 0
+
+        def complete(self, request: Request) -> Response:
+            text = self.texts[self.calls]
+            self.calls += 1
+            return Response(
+                id=f"chat-{self.calls}",
+                model=request.model,
+                message=Message(role="assistant", parts=(TextPart(text=text),)),
+                finish_reason="stop",
+                usage=Usage(input_tokens=10, output_tokens=5),
+            )
+
+    class _AsyncScriptedTextEngine(_ScriptedTextEngine):
+        async def complete(self, request: Request) -> Response:
+            return super().complete(request)
+
+    invalid_chat = '[[ ## tags ## ]]\n["x"]\n\n[[ ## completed ## ]]'
+    valid_json = '{"tags": ["ok"]}'
+    invalid_json = '{"tags": ["x"]}'
+
+    # Sync: chat returns ["x"] (fails min_length=2), JSON fallback returns ["ok"] and succeeds.
+    sync_engine = _ScriptedTextEngine([invalid_chat, valid_json])
+    sync_lm = dspy.LM("openai/gpt-4o-mini", engine=sync_engine, cache=False)
+    with dspy.context(lm=sync_lm, adapter=ChatAdapter()):
+        pred = dspy.Predict(TagSig)(document="doc")
+    assert pred.tags == ["ok"]
+    assert sync_engine.calls == 2
+
+    # Async: same JSON fallback path succeeds in acall.
+    async_engine = _AsyncScriptedTextEngine([invalid_chat, valid_json])
+    async_lm = dspy.LM("openai/gpt-4o-mini", engine=_ScriptedTextEngine([]), async_engine=async_engine, cache=False)
+    with dspy.context(lm=async_lm, adapter=ChatAdapter()):
+        pred_async = asyncio.run(dspy.Predict(TagSig).acall(document="doc"))
+    assert pred_async.tags == ["ok"]
+    assert async_engine.calls == 2
+
+    # Outer Field constraint on Extracted[int] also triggers JSON fallback.
+    class PositiveSig(dspy.Signature):
+        document: str = dspy.InputField()
+        count: Annotated[Extracted[int], Field(gt=0)] = dspy.OutputField()
+
+    xml_engine = _ScriptedTextEngine(["<count>-1</count>", '{"count": 5}'])
+    xml_lm = dspy.LM("openai/gpt-4o-mini", engine=xml_engine, cache=False)
+    with dspy.context(lm=xml_lm, adapter=XMLAdapter()):
+        pred_xml = dspy.Predict(PositiveSig)(document="doc")
+    assert isinstance(pred_xml.count, Extracted)
+    assert pred_xml.count.value == 5
+    assert xml_engine.calls == 2
+
+    # Opting out of JSON fallback raises after the first call.
+    no_fallback_engine = _ScriptedTextEngine([invalid_chat, valid_json])
+    no_fallback_lm = dspy.LM("openai/gpt-4o-mini", engine=no_fallback_engine, cache=False)
+    with (
+        dspy.context(lm=no_fallback_lm, adapter=ChatAdapter(use_json_adapter_fallback=False)),
+        pytest.raises(AdapterParseError, match="Failed to validate extraction field"),
+    ):
+        dspy.Predict(TagSig)(document="doc")
+    assert no_fallback_engine.calls == 1
+
+    # Structural chat failure followed by invalid JSON validation never retries JSON a second time.
+    once_engine = _ScriptedTextEngine(["not markers", invalid_json, valid_json])
+    once_lm = dspy.LM("openai/gpt-4o-mini", engine=once_engine, cache=False)
+    with (
+        dspy.context(lm=once_lm, adapter=ChatAdapter()),
+        pytest.raises(AdapterParseError, match="Failed to validate extraction field"),
+    ):
+        dspy.Predict(TagSig)(document="doc")
+    assert once_engine.calls == 2

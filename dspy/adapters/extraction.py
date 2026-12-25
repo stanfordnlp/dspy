@@ -879,6 +879,8 @@ class ExtractionAdapter:
                 if name not in wrapped or spec.wrapper_cls is None:
                     continue
                 val = wrapped[name]
+                if isinstance(val, Extracted):
+                    continue
                 try:
                     wrapped[name] = None if (val is None and spec.outer_nullable) else spec.wrapper_cls(value=val)
                 except (TypeError, ValueError, ValidationError):
@@ -891,6 +893,17 @@ class ExtractionAdapter:
             message=exc.message,
             parsed_result=cast(Any, parsed),
         )
+
+    def _can_fallback_to_json(self, *, is_async: bool) -> bool:
+        from dspy.adapters.chat_adapter import ChatAdapter
+        from dspy.adapters.json_adapter import JSONAdapter
+
+        if not isinstance(self.adapter, ChatAdapter) or isinstance(self.adapter, JSONAdapter):
+            return False
+        if not self.adapter.use_json_adapter_fallback:
+            return False
+        method = "acall" if is_async else "__call__"
+        return getattr(type(self.adapter), method) is getattr(ChatAdapter, method)
 
     def __call__(
         self,
@@ -906,11 +919,33 @@ class ExtractionAdapter:
             response = lm(request, **call_options)
             return self._decode_native(response, signature, fields, span_window=span_window)
         prepared = self._prepare_generative(signature, demos, inputs, lm_kwargs, fields)
-        try:
-            completions = self.adapter(lm, **prepared)
-        except AdapterParseError as exc:
-            raise self._restore_parse_error(exc, signature, fields) from exc
-        return self._decode_generative(completions, signature, fields)
+        if not self._can_fallback_to_json(is_async=False):
+            try:
+                completions = self.adapter(lm, **prepared)
+            except AdapterParseError as exc:
+                raise self._restore_parse_error(exc, signature, fields) from exc
+            return self._decode_generative(completions, signature, fields)
+
+        from dspy.adapters.base import Adapter
+        from dspy.clients.call_context import adapter_fallback_scope
+
+        fallback_kwargs = dict(prepared["lm_kwargs"])
+        with adapter_fallback_scope() as progress:
+            try:
+                try:
+                    completions = Adapter.__call__(self.adapter, lm, **prepared)
+                except AdapterParseError as exc:
+                    raise self._restore_parse_error(exc, signature, fields) from exc
+                return self._decode_generative(completions, signature, fields)
+            except AdapterParseError:
+                if progress.emitted:
+                    raise
+                fallback_prepared = {**prepared, "lm_kwargs": fallback_kwargs}
+                try:
+                    completions = self.adapter._make_json_adapter_fallback()(lm, **fallback_prepared)
+                except AdapterParseError as fallback_exc:
+                    raise self._restore_parse_error(fallback_exc, signature, fields) from fallback_exc
+                return self._decode_generative(completions, signature, fields)
 
     async def acall(
         self,
@@ -926,8 +961,30 @@ class ExtractionAdapter:
             response = await lm.acall(request, **call_options)
             return self._decode_native(response, signature, fields, span_window=span_window)
         prepared = self._prepare_generative(signature, demos, inputs, lm_kwargs, fields)
-        try:
-            completions = await self.adapter.acall(lm, **prepared)
-        except AdapterParseError as exc:
-            raise self._restore_parse_error(exc, signature, fields) from exc
-        return self._decode_generative(completions, signature, fields)
+        if not self._can_fallback_to_json(is_async=True):
+            try:
+                completions = await self.adapter.acall(lm, **prepared)
+            except AdapterParseError as exc:
+                raise self._restore_parse_error(exc, signature, fields) from exc
+            return self._decode_generative(completions, signature, fields)
+
+        from dspy.adapters.base import Adapter
+        from dspy.clients.call_context import adapter_fallback_scope
+
+        fallback_kwargs = dict(prepared["lm_kwargs"])
+        with adapter_fallback_scope() as progress:
+            try:
+                try:
+                    completions = await Adapter.acall(self.adapter, lm, **prepared)
+                except AdapterParseError as exc:
+                    raise self._restore_parse_error(exc, signature, fields) from exc
+                return self._decode_generative(completions, signature, fields)
+            except AdapterParseError:
+                if progress.emitted:
+                    raise
+                fallback_prepared = {**prepared, "lm_kwargs": fallback_kwargs}
+                try:
+                    completions = await self.adapter._make_json_adapter_fallback().acall(lm, **fallback_prepared)
+                except AdapterParseError as fallback_exc:
+                    raise self._restore_parse_error(fallback_exc, signature, fields) from fallback_exc
+                return self._decode_generative(completions, signature, fields)
