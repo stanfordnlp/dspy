@@ -1,4 +1,5 @@
 import warnings
+from functools import partial
 from typing import Any
 
 from dspy.adapters.base import Adapter, Prompt, response_text, user_message
@@ -6,6 +7,7 @@ from dspy.adapters.chat_adapter import ChatAdapter
 from dspy.adapters.types import ToolCalls
 from dspy.adapters.utils import get_field_description_string
 from dspy.clients.base_lm import BaseLM
+from dspy.clients.execution import arun_candidates
 from dspy.clients.requests import build_request
 from dspy.signatures.field import InputField
 from dspy.signatures.signature import Signature, make_signature
@@ -120,7 +122,8 @@ class TwoStepAdapter(Adapter):
         from dspy.adapters.base import _candidate_calls
 
         request = build_request(lm, self.format(signature, demos, inputs), lm_kwargs)
-        responses = [await lm.acall(candidate, **options) for candidate, options in _candidate_calls(lm, lm_kwargs, request)]
+        calls = [partial(lm.acall, c, **o) for c, o in _candidate_calls(lm, lm_kwargs, request)]
+        responses = await arun_candidates(calls)
         # The signature is supposed to be "text -> {original output fields}"
         extractor_signature = self._create_extractor_signature(signature)
 

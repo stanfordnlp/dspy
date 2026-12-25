@@ -9,6 +9,7 @@ import asyncio
 import os
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 from dspy._vendor.lm15.result import StreamAccumulator
@@ -484,34 +485,111 @@ async def _aattempt(lm, call, backend: AsyncEngine, provider, state, results):
         raise
 
 
+def _candidate_workers(count):
+    # Streaming sends one listener stream at a time, so it keeps the sequential path.
+    if count <= 1 or settings.send_stream is not None:
+        return 1
+    return max(1, min(count, int(settings.max_concurrent_candidates or 1)))
+
+
+def run_candidates(calls):
+    """Run candidate calls and return their results in candidate order.
+
+    Up to `settings.max_concurrent_candidates` run at once. As in the sequential
+    path, a failure stops candidates that have not started, completed ones keep
+    their effects, and the error of the first failing candidate is raised.
+    """
+    workers = _candidate_workers(len(calls))
+    if workers == 1:
+        return [call() for call in calls]
+    import contextvars
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    stop = threading.Event()
+
+    def run(call):
+        if stop.is_set():
+            return None
+        try:
+            return call()
+        except BaseException:
+            stop.set()
+            raise
+
+    # Candidates start in order, so a skipped one always follows a failed one.
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dspy-candidate") as pool:
+        futures = [pool.submit(contextvars.copy_context().run, run, call) for call in calls]
+        try:
+            return [future.result() for future in futures]
+        finally:
+            stop.set()
+
+
+async def arun_candidates(calls):
+    """Async equivalent of `run_candidates`; cancelling the caller cancels running candidates."""
+    workers = _candidate_workers(len(calls))
+    if workers == 1:
+        return [await call() for call in calls]
+    slots = asyncio.Semaphore(workers)
+    failed = False
+
+    async def run(call):
+        nonlocal failed
+        async with slots:
+            if failed:
+                return None
+            try:
+                return await call()
+            except BaseException:
+                failed = True
+                raise
+
+    tasks = [asyncio.ensure_future(run(call)) for call in calls]
+    try:
+        await asyncio.wait(tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return [task.result() for task in tasks]
+
+
 def execute(lm, call):
     if result := _cached(lm, call):
         return result
     backend, provider = _engine(lm, call, False)
-    results = []
-    # Candidates are separate sequential requests. Bounded parallelism is a
-    # follow-up: it must keep output order, per-candidate retry accounting and
-    # whole-call caching, and it does not remove per-request input-token charges.
+    # Candidates are separate requests (each pays its own input tokens), run
+    # one after another unless settings.max_concurrent_candidates allows more.
+    # Each keeps its own retries; results keep candidate order; the whole call
+    # is cached once.
+    candidates = list(call.candidates())
+    parts = [[] for _ in candidates]
+
+    def run(candidate, results):
+        for attempt in range(lm.num_retries + 1):
+            state = _Attempt()
+            try:
+                with error_boundary(lm.model, provider=provider, unexpected=True):
+                    _attempt(lm, candidate, backend, provider, state, results)
+                break
+            except Exception as exc:
+                if not _retryable(state, exc, attempt, lm.num_retries):
+                    raise
+                time.sleep(_delay(exc, attempt))
+        # Completion is irreversible. Advisory pricing and storage never
+        # run inside the retry region, even if custom code raises here.
+        _price_result(lm, state.result, provider, candidate.request)
+
     try:
-        for candidate in call.candidates():
-            for attempt in range(lm.num_retries + 1):
-                state = _Attempt()
-                try:
-                    with error_boundary(lm.model, provider=provider, unexpected=True):
-                        _attempt(lm, candidate, backend, provider, state, results)
-                    break
-                except Exception as exc:
-                    if not _retryable(state, exc, attempt, lm.num_retries):
-                        raise
-                    time.sleep(_delay(exc, attempt))
-            # Completion is irreversible. Advisory pricing and storage never
-            # run inside the retry region, even if custom code raises here.
-            _price_result(lm, state.result, provider, candidate.request)
+        run_candidates([partial(run, c, r) for c, r in zip(candidates, parts, strict=True)])
+        results = [result for part in parts for result in part]
         result = results[0] if len(results) == 1 else combine(results, model_type=lm.model_type)
         _store(lm, call, result)
         return result
     except BaseException as exc:
-        _account_failed_call(lm, results, exc)
+        _account_failed_call(lm, [result for part in parts for result in part], exc)
         raise
 
 
@@ -520,20 +598,25 @@ async def aexecute(lm, call):
         if result := await asyncio.to_thread(_cached, lm, call):
             return result
     backend, provider = _engine(lm, call, True)
-    results = []
+    candidates = list(call.candidates())
+    parts = [[] for _ in candidates]
+
+    async def run(candidate, results):
+        for attempt in range(lm.num_retries + 1):
+            state = _Attempt()
+            try:
+                with error_boundary(lm.model, provider=provider, unexpected=True):
+                    await _aattempt(lm, candidate, backend, provider, state, results)
+                break
+            except Exception as exc:
+                if not _retryable(state, exc, attempt, lm.num_retries):
+                    raise
+                await asyncio.sleep(_delay(exc, attempt))
+        await asyncio.to_thread(_price_result, lm, state.result, provider, candidate.request)
+
     try:
-        for candidate in call.candidates():
-            for attempt in range(lm.num_retries + 1):
-                state = _Attempt()
-                try:
-                    with error_boundary(lm.model, provider=provider, unexpected=True):
-                        await _aattempt(lm, candidate, backend, provider, state, results)
-                    break
-                except Exception as exc:
-                    if not _retryable(state, exc, attempt, lm.num_retries):
-                        raise
-                    await asyncio.sleep(_delay(exc, attempt))
-            await asyncio.to_thread(_price_result, lm, state.result, provider, candidate.request)
+        await arun_candidates([partial(run, c, r) for c, r in zip(candidates, parts, strict=True)])
+        results = [result for part in parts for result in part]
         result = results[0] if len(results) == 1 else combine(results, model_type=lm.model_type)
         if call.cache:
             # Cancellation may leave this worker writing a complete result,
@@ -541,7 +624,7 @@ async def aexecute(lm, call):
             await asyncio.to_thread(_store, lm, call, result)
         return result
     except BaseException as exc:
-        _account_failed_call(lm, results, exc)
+        _account_failed_call(lm, [result for part in parts for result in part], exc)
         raise
 
 

@@ -3,7 +3,7 @@ import logging
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, get_args, get_origin
 
 # Initialize lm15 before its submodules when clients and adapters load concurrently.
@@ -20,6 +20,7 @@ from dspy.adapters.utils import apply_output_field_defaults, serialize_for_json
 from dspy.clients.base_lm import BaseLM
 from dspy.clients.call_result import response_text
 from dspy.clients.capabilities import tool_result_media, with_capability_planning
+from dspy.clients.execution import arun_candidates, run_candidates
 from dspy.clients.requests import build_request
 from dspy.dsp.utils.settings import settings
 from dspy.signatures.signature import Signature
@@ -349,7 +350,7 @@ class Adapter:
             from dspy.streaming.messages import _StreamSignature, sync_send_to_stream
 
             sync_send_to_stream(settings.send_stream, _StreamSignature(id(settings.caller_predict), processed_signature))
-        responses = [lm(candidate, **options) for candidate, options in _candidate_calls(lm, lm_kwargs, request)]
+        responses = run_candidates([partial(lm, c, **o) for c, o in _candidate_calls(lm, lm_kwargs, request)])
         return self._call_postprocess(processed_signature, signature, responses)
 
     @with_capability_planning
@@ -368,7 +369,8 @@ class Adapter:
             from dspy.streaming.messages import _StreamSignature
 
             await settings.send_stream.send(_StreamSignature(id(settings.caller_predict), processed_signature))
-        responses = [await lm.acall(candidate, **options) for candidate, options in _candidate_calls(lm, lm_kwargs, request)]
+        calls = [partial(lm.acall, c, **o) for c, o in _candidate_calls(lm, lm_kwargs, request)]
+        responses = await arun_candidates(calls)
         return self._call_postprocess(processed_signature, signature, responses)
 
     def format(

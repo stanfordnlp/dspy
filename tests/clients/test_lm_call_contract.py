@@ -228,6 +228,38 @@ async def test_failed_candidate_preserves_completed_calls_and_their_cache(asynch
     assert usage.get_total_tokens()[lm.model]["total_tokens"] == 4
 
 
+def test_concurrent_candidates_keep_candidate_order_and_stop_after_a_failure():
+    import threading
+    import time
+
+    class Engine(RecordingEngine):
+        fail_seed = None
+
+        def complete(self, request):
+            self.requests.append(request)
+            together.wait()  # only passes when three candidates are in flight at once
+            if request.config.seed == self.fail_seed:
+                raise dspy.LMInvalidRequestError("bad candidate")
+            time.sleep(0.2 if self.fail_seed else 0)
+            return make_response(f'{{"answer":"{request.config.seed}"}}')
+
+    engine = Engine()
+    lm = dspy.LM("test/model", engine=engine, cache=False, num_retries=0, seed=0)
+    predictor = dspy.Predict("question -> answer", n=6)
+    with dspy.context(adapter=dspy.JSONAdapter(), max_concurrent_candidates=3):
+        together = threading.Barrier(3, timeout=5)
+        assert predictor(question="count", lm=lm).completions.answer == [str(seed) for seed in range(6)]
+
+        engine.requests.clear()
+        engine.fail_seed = 2
+        together = threading.Barrier(3, timeout=5)
+        with pytest.raises(dspy.LMInvalidRequestError, match="bad candidate"):
+            predictor(question="count", lm=lm)
+
+    # Candidates 0 and 1 were already running; 3 to 5 never start once candidate 2 fails.
+    assert sorted(r.config.seed for r in engine.requests) == [0, 1, 2]
+
+
 @pytest.mark.asyncio
 async def test_cancelled_prediction_keeps_completed_candidate_history_and_usage():
     import asyncio
