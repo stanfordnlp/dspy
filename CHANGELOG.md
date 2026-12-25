@@ -40,13 +40,14 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Breaking Changes
 
+- Removed four undocumented helpers from `dspy.clients.utils_finetune`: `validate_data_format`, `find_data_errors_completion`, `find_data_error_chat`, and `find_data_error_chat_message`. If you called them directly, validate rows against your provider's schema before fine-tuning. DSPy's provider checks are unchanged.
 - Removed `dspy.predict.avatar.Avatar` and `dspy.AvatarOptimizer`. Neither could be constructed since DSPy 2.6 because both required the removed `dspy.TypedPredictor`. Replace `Avatar(signature, tools)` with `dspy.ReAct(signature, tools)` using callable tools, and use `dspy.GEPA` or `dspy.MIPROv2` for optimization.
 - Removed undocumented `dspy.dsp` helpers: `timestamp`, `file_tqdm`, `create_directory`, `batch`, `dotdict_lax`, `flatten`, `zipstar`, `zip_first`, `int_or_float`, `groupby_first_item`, `process_grouped_by_first_item`, `grouper`, `lengths2offsets`, `NullContextManager`, `load_batch_backgrounds`, `locate_answers`, `strip_accents`, unused `Tokens` annotation and slicing methods, `Tokenizer.shutdown`, `ColBERTv2RetrieverLocal`, `ColBERTv2RerankerLocal`, and `colbertv2_{get,post}_request_v2_wrapped`. For hosted retrieval, use `dspy.ColBERTv2(url)(query, k=k)` instead of the request wrappers, with `post_requests=True` for POST-only endpoints.
 - Removed the deprecated `dspy.teleprompt.signature_opt` module. Replace `from dspy.teleprompt.signature_opt import SignatureOptimizer` with `from dspy.teleprompt import COPRO` and `SignatureOptimizer(...).compile(student, devset=data, ...)` with `COPRO(...).compile(student, trainset=data, ...)`.
 
 ### Changed Defaults & Behavior
 
-- `dspy.SIMBA` now records each evaluated winner's `train_score` in `trial_logs` under its original batch index, not its position among sampled winners.
+- `JSONAdapter` now returns the declared `Literal` member when a JSON value compares equal but has a different type. For example, `true` and `1.0` now parse as the integer `1` for `Literal[1]`.
 - With an explicit validation set and `report_train_scores=True`, `GRPO` now logs both scores as percentages (e.g., `50.0` instead of `0.5`), matching `Evaluate` and validation-only reporting.
 - Reusing `dspy.Parallel` now reports failures only for the current call. Instead of reading `parallel.failed_examples` and `parallel.exceptions`, set `return_failed_examples=True` and unpack `results, failed_examples, exceptions = parallel(exec_pairs)`. The unused `error_count`, `error_lock`, and `cancel_jobs` attributes were also removed.
 - `dspy.SIMBA` now includes the text of `dspy.Reasoning` values in feedback prompts instead of `<non-serializable: Reasoning>`.
@@ -55,6 +56,9 @@ Add entries under the subsections below, creating a subsection if needed:
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
 - `dspy.syncify` now runs coroutines in a separate thread with the caller's context when an event loop is already running, such as in Jupyter. It no longer requires `nest_asyncio` or patches the caller's loop.
+- `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
+- `dspy.BestOfN` and `dspy.Refine` now count failures separately for each call, raise immediately for `fail_count=0`, and raise the last error instead of returning `None` when every attempt fails.
+- `dspy.SIMBA` now records each evaluated winner's `train_score` in `trial_logs` under its original batch index, not its position among sampled winners.
 
 ### Deprecations
 
