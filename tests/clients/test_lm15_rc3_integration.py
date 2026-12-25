@@ -199,7 +199,7 @@ async def test_typesafe_image_judgments_preserve_media_and_cached_answers(asynch
         "usage": {"input_tokens": 42, "output_tokens": 3},
     }).encode())])
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: lm15.RouterConfig(
-        **{**kwargs, "max_connections": None, "transport": transport},
+        **{**kwargs, "transport": transport},
     ))
     model = "typesafe:jev-preview" if with_box else "typesafe:jev-latest"
     lm = dspy.LM(model, engine="lm15", api_key="fake", num_retries=0)
@@ -274,7 +274,7 @@ async def test_token_scored_judgments_preserve_generated_boxes_and_cache(asynchr
 
     transport = ScoringTransport()
     monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: lm15.RouterConfig(
-        **{**kwargs, "max_connections": None, "transport": transport},
+        **{**kwargs, "transport": transport},
     ))
     lm = dspy.LM("vllm:m", engine="lm15", api_base="http://scoring/v1", api_key="fake", num_retries=0)
     request = lm15.Request(model=lm.model, messages=(lm15.Message.user("a kitchen"),), config=lm15.Config(

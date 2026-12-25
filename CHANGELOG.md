@@ -40,7 +40,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Changed Defaults & Behavior
 
-- The native lm15 engine now keeps up to 1000 connections in flight per LM, and per event loop for async calls (half the process's open-file limit if that is lower, but at least 100), instead of lm15's 100. Evaluations and async batches wider than 100 no longer queue behind the 100th connection, so more requests reach the provider at once; lower `num_threads` or set `max_connections` if your provider rate-limits that concurrency. `dspy.LM(..., max_connections=N)` now sets the native pool size. Before, it moved calls to the LiteLLM engine and sent `max_connections` to the provider as a request parameter; LiteLLM now ignores it. A custom engine refuses it like other client settings, and it no longer affects response cache keys. ([#11210](https://github.com/stanfordnlp/dspy/pull/11210))
+- `dspy.LM(..., max_connections=N)` now sets the native engine's connection pool size (default 100, unchanged), so `Evaluate`, `Parallel` and async runs wider than 100 can keep more than 100 requests in flight. Before, it moved calls to the LiteLLM engine and sent `max_connections` to the provider as a request parameter. LiteLLM now ignores it, a custom engine refuses it like other client settings, and it does not change response cache keys. ([#11210](https://github.com/stanfordnlp/dspy/pull/11210))
 
 ### Deprecations
 

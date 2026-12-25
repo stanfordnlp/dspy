@@ -181,26 +181,6 @@ def _declared_fallback(lm, binding, resolution, clients):
     return f"{door}/{resolution.model}", options
 
 
-def _default_max_connections():
-    """The native pool size when the LM sets none.
-
-    lm15's own default (100) queued every call past the 100th behind a busy
-    connection, so a 1024-thread Evaluate ran 100 calls at a time. Use the
-    OpenAI SDK's 1000, but at most half the open-file limit: the pool keeps
-    idle sockets open, and a pool larger than the limit leaves the process
-    unable to open files after a wide burst (macOS defaults to 256).
-    """
-    try:
-        import resource
-
-        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-    except (ImportError, OSError, ValueError):
-        return 1000
-    if soft == resource.RLIM_INFINITY:
-        return 1000
-    return max(100, min(1000, soft // 2))
-
-
 def _engine(lm, call, asynchronous):
     # Setup is outside the retry loop. Routing refusals need the same public
     # error projection as engine-call failures.
@@ -257,11 +237,9 @@ def _select_engine(lm, call, asynchronous):
             provider = resolution.provider
             api_keys = {provider: clients["api_key"]} if "api_key" in clients else None
             url = clients.get("api_base") or clients.get("base_url")
-            max_connections = clients.get("max_connections")
-            if max_connections is None:
-                max_connections = _default_max_connections()
+            # Unset, lm15's own pool of 100 connections.
             config = RouterConfig(api_keys=api_keys, base_urls={provider: url} if url else None, timeouts=timeouts,
-                                  max_connections=max_connections, providers=_definitions(lm._providers))
+                                  max_connections=clients.get("max_connections"), providers=_definitions(lm._providers))
             cls = AsyncLM15Engine if asynchronous else LM15Engine
             backend = cls(config, model_type=lm.model_type)
             lm._engine_store[key] = backend

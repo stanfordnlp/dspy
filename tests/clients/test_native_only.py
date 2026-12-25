@@ -32,8 +32,7 @@ from dspy.lm15 import RouterConfig
 import dspy.clients.execution as execution
 
 transport = FakeTransport([FakeResponse(status=200, body=b'{"model":"gpt-4o-mini","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}')])
-execution.RouterConfig = lambda **kw: RouterConfig(**{**kw, "max_connections": None, "api_keys": {"openai": "fake"},
-                                                        "transport": transport})
+execution.RouterConfig = lambda **kw: RouterConfig(**{**kw, "api_keys": {"openai": "fake"}, "transport": transport})
 assert dspy.LM("openai/gpt-4o-mini", cache=False)("hello") == ["ok"]
 assert len(transport.requests) == 1
 assert transport.requests[0].url.endswith("/responses")

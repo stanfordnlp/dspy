@@ -135,7 +135,7 @@ def test_native_anthropic_marks_system_prefix(monkeypatch):
         "content": [{"type": "text", "text": "ok"}],
         "usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 100},
     }).encode())])
-    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(**{**kwargs, "max_connections": None}, transport=transport))
+    monkeypatch.setattr(execution, "RouterConfig", lambda **kwargs: RouterConfig(**kwargs, transport=transport))
     lm = dspy.LM("anthropic/claude-haiku-4-5", engine="lm15", api_key="fake", cache=False,
                  prompt_cache=CacheConfig(prefix="stable"))
     try:
