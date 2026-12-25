@@ -59,6 +59,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
 - `dspy.BestOfN` and `dspy.Refine` now count failures separately for each call, raise immediately for `fail_count=0`, and raise the last error instead of returning `None` when every attempt fails.
 - `dspy.SIMBA` now records each evaluated winner's `train_score` in `trial_logs` under its original batch index, not its position among sampled winners.
+- `DataLoader.from_huggingface` now propagates `AttributeError` raised while reading a split instead of retrying the split names as rows and raising a misleading `TypeError`.
 
 ### Deprecations
 
