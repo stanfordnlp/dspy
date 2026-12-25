@@ -1,5 +1,7 @@
 import asyncio
 import contextvars
+import inspect
+import re
 import threading
 import time
 
@@ -140,6 +142,33 @@ def test_callback_injection(args, kwargs):
     assert callback.calls[0]["inputs"] == {"x": 1, "y": "2", "z": 3.0}
     assert callback.calls[1]["handler"] == "on_module_end"
     assert callback.calls[1]["outputs"] == 6
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs"),
+    [((1,), {}), ((1, 2, 3, 4), {"c": 5, "z": 6}), ((), {"extra": 7, "a": 1}), ((), {}), ((1,), {"a": 1})],
+)
+def test_callback_inputs_match_getcallargs(args, kwargs):
+    def forward(self, a, b=2, *rest, c=4, **extra):
+        return a
+
+    class Target(dspy.Module):
+        pass
+
+    Target.forward = with_callbacks(forward)
+    callback = MyCallback()
+    target = Target(callbacks=[callback])
+    try:
+        expected = inspect.getcallargs(forward, target, *args, **kwargs)
+    except TypeError as e:
+        with pytest.raises(TypeError, match=f"^{re.escape(str(e))}$"):
+            target.forward(*args, **kwargs)
+        return
+    expected.pop("self")
+
+    target.forward(*args, **kwargs)
+
+    assert list(callback.calls[0]["inputs"].items()) == list(expected.items())
 
 
 def test_callback_injection_local():
