@@ -52,6 +52,7 @@ from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import _get_adapter, parse_value
 from dspy.clients.base_lm import BaseLM
+from dspy.dsp.utils.settings import _extend_trace
 from dspy.lm15 import Response
 from dspy.primitives.code_interpreter import (
     CodeExecutionError,
@@ -567,17 +568,16 @@ class SandboxSession:
     def _serve_trace(self, entry: dict[str, Any]) -> None:
         """The ``TRACE_TOOL`` host tool: add a predictor call recorded in the sandbox to the host's trace, with the
         predictor rebuilt from its signature."""
-        trace = dspy.settings.trace
-        if trace is None or dspy.settings.max_trace_size <= 0:
+        if dspy.settings.trace is None or dspy.settings.max_trace_size <= 0:
             return
         signature = self._signature(entry["signature"]) if entry.get("signature") else None
         inputs, outputs = self._values.decode(entry["inputs"]), self._values.decode(entry.get("outputs") or {})
         if signature is not None:  # read as the declared types, as the user's arrive as plain data
             inputs = {name: _typed(value, signature.input_fields.get(name)) for name, value in inputs.items()}
             outputs = {name: _typed(value, signature.output_fields.get(name)) for name, value in outputs.items()}
-        if len(trace) >= dspy.settings.max_trace_size:
-            trace.pop(0)
-        trace.append((dspy.Predict(signature) if signature is not None else None, inputs, dspy.Prediction(**outputs)))
+        _extend_trace(
+            [(dspy.Predict(signature) if signature is not None else None, inputs, dspy.Prediction(**outputs))]
+        )
 
     def _signature(self, signature: dict[str, Any]) -> Any:
         fields = {name: dict(kwargs) for name, kwargs in signature.get("fields", {}).items()}
