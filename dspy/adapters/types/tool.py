@@ -1,6 +1,9 @@
 import asyncio
+import contextvars
+import functools
 import inspect
 import json
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from numbers import Number
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, get_origin, get_type_hints
@@ -21,6 +24,10 @@ if TYPE_CHECKING:
     from langchain.tools import BaseTool
 
 _TYPE_MAPPING = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list, "object": dict}
+
+# Runs sync tool functions for `Tool.acall`. Tools usually wait on I/O, so this allows many more threads than asyncio's
+# default executor; threads start only when needed.
+_SYNC_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=128, thread_name_prefix="dspy-tool")
 
 
 class _MCPToolClient(Protocol):
@@ -310,7 +317,16 @@ class Tool(Type):
     @with_callbacks
     async def acall(self, **kwargs):
         parsed_kwargs = self._validate_and_parse_args(**kwargs)
-        result = self.func(**parsed_kwargs)
+        func = self.func
+        if inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(type(func).__call__):
+            result = func(**parsed_kwargs)
+        else:
+            # A plain `def` tool would block the event loop, and every other task on it, for its whole run. Run it in
+            # DSPy's own tool threads (not asyncio's small default executor, which DSPy's async LM calls also use),
+            # with the caller's context so `dspy.context` settings still apply.
+            context = contextvars.copy_context()
+            call = functools.partial(context.run, func, **parsed_kwargs)
+            result = await asyncio.get_running_loop().run_in_executor(_SYNC_TOOL_EXECUTOR, call)
         if asyncio.iscoroutine(result):
             return await result
         else:

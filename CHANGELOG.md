@@ -52,6 +52,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - Importing DSPy optimizers no longer replaces Python's `inspect.getfile`. The instruction proposer, `dspy.Refine` and SIMBA find notebook class source through `dspy.utils.source.getsource` instead.
 - LiteLLM chat stream errors now name the provider LiteLLM routed the call to and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 - `JSONAdapter.format_field_with_value(fields)` now renders JSON when any field is an output. Pass `role="user"` to keep section markers. Built-in adapter prompts are unchanged.
+- `Tool.acall`, and so async `dspy.ReAct`, now runs a plain `def` tool in a DSPy worker thread (up to 128 at once) with the caller's `dspy.context`, instead of on the event loop. Sync tools no longer block other tasks, and concurrent calls of one tool now overlap, so a sync tool that shares state without locking, or needs the event loop's thread, should become an `async def` tool. `async def` tools and `Tool.__call__` are unchanged.
 
 ### Deprecations
 
