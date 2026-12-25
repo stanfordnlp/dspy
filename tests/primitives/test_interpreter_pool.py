@@ -165,6 +165,35 @@ def test_pooled_python_interpreters_can_import_dspy():
             assert flex(value=2).result == 4
 
 
+@pytest.mark.skipif(shutil.which("deno") is None, reason="Deno is not installed")
+def test_a_reusing_pool_resets_an_interpreter_before_handing_it_out_again():
+    def tool() -> int:
+        return 1
+
+    with dspy.InterpreterPool(dspy.PythonInterpreter, size=1, reuse=True) as pool:
+        first = pool()
+        _wait_for(lambda: pool._ready.qsize() == 1)  # its replacement started, so the next call gets the one used last
+        first.tools["tool"] = tool
+        first.execute(
+            "import dspy, os, sys\n"
+            "secret = tool()\n"
+            "dspy.Predict.patched = True\n"
+            "sys.argv.append('extra')\n"
+            "os.environ['LEAK'] = '1'\n"
+            "open('/tmp/leak.txt', 'w').write('x')"
+        )
+        first.shutdown()
+        second = pool()
+        assert second is first and second.deno_process is not None  # the same sandbox, not stopped
+        assert second.tools == {}
+        state = "[name in globals() for name in ('secret', 'tool')], hasattr(dspy.Predict, 'patched'), len(sys.argv)"
+        files = "os.environ.get('LEAK'), os.path.exists('/tmp/leak.txt')"
+        output = second.execute(f"import dspy, os, sys\nprint({state}, {files})")
+        assert output.strip() == "[False, False] False 1 None False"
+        second.shutdown()
+    assert first.deno_process is None  # close() stopped it
+
+
 @pytest.mark.parametrize(
     "factory",
     [
