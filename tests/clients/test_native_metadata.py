@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -261,6 +262,43 @@ def test_price_thresholds_belong_to_each_dimension_and_tier(monkeypatch, inputs,
     expected = ((inputs - 50) * 4e-6 + 50 * 11e-6 + 5 * 6e-6 if tier else
                 (inputs - 50) * 2e-6 + 50 * (9e-6 if inputs > 200000 else 7e-6) + 5 * 3e-6)
     assert cost == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("namespaces", [None, ("databricks",)])
+def test_scheduled_prices_follow_current_time_without_changing_catalog(monkeypatch, namespaces):
+    monkeypatch.setattr(metadata, "_data", {
+        "databricks/test": {
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_token_above_200k_tokens": 2e-6,
+            "output_cost_per_token": 4e-6,
+            "scheduled_pricing": [
+                None,
+                {"effective_at": "2027-01-01", "input_cost_per_token": 999},
+                {"effective_at": "invalid", "input_cost_per_token": 999},
+                {"effective_at": None, "input_cost_per_token": 999},
+                {"effective_at": "2027-02-02T08:00:00", "input_cost_per_token": 5e-6},
+                {"effective_at": "2027-02-01T09:00:00+01:00", "input_cost_per_token": 3e-6,
+                 "output_cost_per_token": 6e-6, "input_cost_per_token_above_200k_tokens": None,
+                 "source": "https://example.com/prices"},
+            ],
+        },
+        "databricks/alias": {"alias_of": "databricks/test"},
+    })
+    provider = "declared" if namespaces else "databricks"
+    # Deliberately revisit the promo period after both switches to detect catalog mutation.
+    for moment, input_rate, output_rate in (
+        ("2027-02-01T07:59:59", 2e-6, 4e-6),
+        ("2027-02-01T08:00:00", 3e-6, 6e-6),
+        ("2027-02-02T08:00:00", 5e-6, 6e-6),
+        ("2027-02-01T07:59:59", 2e-6, 4e-6),
+    ):
+        with patch("dspy.clients.costs.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(moment).replace(tzinfo=timezone.utc)
+            for model in ("test", "alias"):
+                cost, details = estimate_cost(answer(model, input_tokens=200001, output_tokens=10, cache_write_tokens=20),
+                                              provider=provider, requested_model=model, namespaces=namespaces)
+                assert cost == pytest.approx(200001 * input_rate + 10 * output_rate)
+                assert details["kind"] == "estimate"
 
 
 def test_unknown_price_and_malformed_metadata_do_not_fail_generation(monkeypatch):

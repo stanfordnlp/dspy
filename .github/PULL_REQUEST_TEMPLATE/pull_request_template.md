@@ -17,6 +17,7 @@ PRs from fully autonomous AI agents will be closed without review.
 - [ ] Pre-Commit checks are passing (locally and remotely)
 - [ ] Title of your PR / MR corresponds to the required format
 - [ ] Commit message follows required format {label}(dspy): {message}
+- [ ] If this PR changes defaults, public API, saved/cached state, deprecations, or dependencies, I added an entry under `Unreleased` in [CHANGELOG.md](https://github.com/stanfordnlp/dspy/blob/main/CHANGELOG.md)
 - [ ] I understand every line of this change and can explain it without consulting an AI
 
 ## ⚠️ Warnings

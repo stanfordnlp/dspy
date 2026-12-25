@@ -5,6 +5,7 @@ return no estimate instead of claiming a complete bill from token prices alone.
 """
 
 import re
+from datetime import date, datetime, timezone
 
 from dspy.clients.model_metadata import model_info, rate, source_info
 
@@ -81,6 +82,38 @@ def _estimate_cost(response, *, provider, requested_model, request=None, namespa
     if tier not in (None, "priority", "flex"):
         return unknown("unrecognised service-tier pricing")
     suffix = f"_{tier}" if tier else ""
+
+    # Apply upstream price switches to this call's copy, not the shared catalog.
+    # Later timestamps win; null removes a rate. Naive timestamps mean UTC,
+    # while bare dates and malformed entries have no effective instant.
+    schedule = info.get("scheduled_pricing")
+    due = []
+    now = datetime.now(timezone.utc)
+    for entry in schedule if isinstance(schedule, list) else []:
+        effective_at = entry.get("effective_at") if isinstance(entry, dict) else None
+        if not isinstance(effective_at, str):
+            continue
+        try:
+            date.fromisoformat(effective_at)
+        except ValueError:
+            pass
+        else:
+            continue
+        try:
+            moment = datetime.fromisoformat(effective_at.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if moment <= now:
+            due.append((moment, entry))
+    for _, entry in sorted(due, key=lambda pair: pair[0]):
+        for key, value in entry.items():
+            if key not in {"effective_at", "source"}:
+                if value is None:
+                    info.pop(key, None)
+                else:
+                    info[key] = value
 
     def price(key, *, fallback=None, long_write=False):
         duration = "_above_1hr" if long_write else ""

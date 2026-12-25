@@ -22,17 +22,22 @@ life, so one LM never sees two definitions of a provider.
 
 import threading as _threading
 from dataclasses import dataclass as _dataclass
+from typing import TYPE_CHECKING
 from typing import Mapping as _Mapping
 
-from dspy._vendor.lm15 import *
+from dspy._lazy import exports as _exports
 from dspy._vendor.lm15 import __all__ as _vendored_all
 from dspy._vendor.lm15.compat import AnthropicCompat, OpenAIChatCompat, OpenAIResponsesCompat
 from dspy._vendor.lm15.models import InferencePricing, PricingTier
 from dspy._vendor.lm15.registry import ProviderDefinition
 from dspy._vendor.lm15.router import RouterConfig
 
-__all__ = [
-    *_vendored_all,
+if TYPE_CHECKING:
+    from dspy._vendor.lm15 import *
+
+# Preserve lm15's lazy login imports when loading the request types.
+__all__, __getattr__, __dir__ = _exports(globals(), {"dspy._vendor.lm15": _vendored_all})
+__all__ += [
     "AnthropicCompat",
     "InferencePricing",
     "ModelSupport",

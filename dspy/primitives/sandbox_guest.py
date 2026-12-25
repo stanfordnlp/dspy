@@ -46,6 +46,7 @@ import dspy
 from dspy._vendor.lm15 import serde
 from dspy.adapters.base import Prompt
 from dspy.adapters.chat_adapter import ChatAdapter
+from dspy.adapters.decision import resolve_adapter
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import parse_value
 from dspy.clients.base_lm import BaseLM
@@ -481,10 +482,18 @@ def _raise_lm_error(out: Any) -> Any:
 class HostAdapter(ChatAdapter):
     """The host's adapter as sandboxed predictors see it: each call runs on the host, with the host's adapter, as
     it would without a sandbox. It formats the request with the real types, calls the host's LM, metered, and parses
-    the answer there. Only the signature, the demos and the inputs cross, and the parsed outputs back. A predictor
-    given an LM of the sandbox's own runs this adapter here instead."""
+    the answer there. Only the signature, the demos, the inputs and the predictor's decision settings cross, and
+    the parsed outputs back. A predictor given an LM of the sandbox's own runs this adapter here instead."""
 
     _host: Any = None  # the LM_TOOL host tool, set by install()
+    _decisions: dict[str, Any] | None = None  # the predictor's decision settings (``Predict.fields``)
+
+    def with_decisions(self, fields: dict[str, Any]) -> HostAdapter:
+        """This adapter for a predictor with decision settings ``fields``. Decision outputs, like ``Choice``, are
+        translated where the LM runs: on the host, which knows whether its LM takes decision requests (TypeSafe)."""
+        adapter = copy.copy(self)
+        adapter._decisions = fields
+        return adapter
 
     def __call__(self, lm: Any, lm_kwargs: dict[str, Any], signature: Any, demos: list[Any], inputs: dict[str, Any]):
         # The host's LM, maybe behind proxies that meter and check each call, like those of an RLM built here.
@@ -492,7 +501,9 @@ class HostAdapter(ChatAdapter):
         while not isinstance(chain[-1], HostLM) and getattr(chain[-1], "_lm", None) is not None:
             chain.append(chain[-1]._lm)
         if not isinstance(chain[-1], HostLM) or HostAdapter._host is None:
-            return super().__call__(lm, lm_kwargs, signature, demos, inputs)
+            if self._decisions is None:
+                return super().__call__(lm, lm_kwargs, signature, demos, inputs)
+            return resolve_adapter(lm, ChatAdapter(), signature, self._decisions)(lm, lm_kwargs, signature, demos, inputs)
         for proxy in chain[:-1]:
             if callable(admit := getattr(proxy, "_admit", None)):
                 admit(dict(lm_kwargs or {}))
@@ -501,7 +512,7 @@ class HostAdapter(ChatAdapter):
         if lm._cache is not None:
             options.setdefault("cache", lm._cache)
         call = {"signature": signature_spec(signature), "inputs": _wire.encode(dict(inputs)),
-                "demos": [_wire.encode(dict(demo.items())) for demo in demos]}
+                "demos": [_wire.encode(dict(demo.items())) for demo in demos], "decisions": self._decisions}
         outputs = _wire.decode(_raise_lm_error(HostAdapter._host(op="adapter", prompt=call, options=encode_options(options))))
         return [{name: _read(value, signature.output_fields[name].annotation) if name in signature.output_fields
                  else value for name, value in completion.items()} for completion in outputs]

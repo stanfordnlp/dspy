@@ -1,4 +1,5 @@
 import importlib
+import subprocess
 import sys
 import threading
 import time
@@ -293,9 +294,58 @@ def test_install_hints_match_pyproject_extras(pytestconfig):
         )
 
 
-def test_import_dspy_leaves_optional_sdks_unimported():
-    import subprocess
+def test_import_dspy_defers_features_until_first_use():
+    code = """
+import sys
+import dspy
 
-    code = "import sys, dspy; print(sorted({'openai', 'jiter', 'litellm'} & set(sys.modules)))"
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert result.stdout.strip() == "[]"
+assert {'Predict', 'LM', 'context', 'BootstrapRS'} <= set(dir(dspy))
+assert not {'openai', 'jiter', 'litellm', 'pydantic', 'requests', 'dspy.clients', 'dspy.teleprompt'} & sys.modules.keys()
+from dspy import Predict
+from dspy.predict.predict import Predict as implementation
+assert Predict is implementation is dspy.Predict
+with dspy.context(lm=dspy.utils.DummyLM([{'answer': 'Paris'}])):
+    assert Predict('question -> answer')(question='Capital of France?').answer == 'Paris'
+assert not {'dspy.teleprompt', 'dspy._vendor.lm15.login', 'jsonschema'} & sys.modules.keys()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_concurrent_first_access_to_dspy_exports():
+    code = """
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import dspy
+
+names = ['LM', 'Tool', 'Predict', 'Flex', 'RLM', 'File', 'lm15']
+start = Barrier(len(names))
+
+def resolve(name):
+    start.wait()
+    return getattr(dspy, name)
+
+with ThreadPoolExecutor(len(names)) as pool:
+    objects = list(pool.map(resolve, names))
+assert objects == [
+    dspy.clients.LM, dspy.adapters.Tool, dspy.predict.Predict, dspy.predict.flex.Flex,
+    dspy.predict.RLM, dspy.adapters.types.File, dspy.lm15,
+]
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def test_star_import_exposes_the_original_objects_and_aliases():
+    code = """
+import dspy
+from dspy import Parallel
+from dspy import *
+
+for package in (predict, primitives, retrievers, signatures, teleprompt, clients, adapters.types):
+    for name in package.__all__:
+        assert globals()[name] is getattr(package, name), name
+assert configure == settings.configure and context == settings.context and load_settings == settings.load
+assert BootstrapRS is BootstrapFewShotWithRandomSearch
+assert syncify is utils.syncify
+assert 'cache' not in vars(dspy)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

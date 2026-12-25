@@ -29,14 +29,6 @@ class Capabilities:
     tool_result_media: frozenset[str] = field(default_factory=frozenset)
 
 
-def resolve(lm):
-    from dspy.clients.engines.lm15_engine import LM15Engine
-    from dspy.lm15 import RouterConfig, _definitions
-
-    providers = _definitions(getattr(lm, "_providers", ()))
-    return LM15Engine(RouterConfig(env={}, providers=providers), model_type=lm.model_type).resolve(lm.model)
-
-
 @dataclass(repr=False)
 class _PlanningScope:
     lm: object
@@ -166,6 +158,12 @@ def _capabilities(lm, options=None):
     route = selection.resolution
     if not selection.native and not (route is not None and route.declared):
         return _litellm_capabilities(lm, selection)
+    # Only the offline route and the process-wide metadata snapshot determine
+    # these hints. Always check client overrides and fallback above first.
+    cached = getattr(lm, "_native_hints", None)
+    if cached is not None and cached[0] is route:
+        return cached[1]
+
     # A declared provider is described by its declaration on either route:
     # the LiteLLM fallback reaches the same server through the generic door.
     from dspy._vendor.lm15.compat import (
@@ -261,4 +259,6 @@ def _capabilities(lm, options=None):
             params.discard("parallel_tool_calls")
     if reasoning:
         params.add("reasoning_effort")
-    return Capabilities(tools, reasoning, schema, frozenset(params), _TOOL_RESULT_MEDIA_ADMITS[media_policy])
+    hints = Capabilities(tools, reasoning, schema, frozenset(params), _TOOL_RESULT_MEDIA_ADMITS[media_policy])
+    lm._native_hints = route, hints
+    return hints

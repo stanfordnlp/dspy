@@ -148,6 +148,21 @@ def test_construct_result_df():
     )
 
 
+@pytest.mark.extra
+def test_display_table_preserves_correct_field():
+    def accuracy(example, prediction):
+        return int(example.correct == prediction.answer)
+
+    devset = [dspy.Example(x="gold", correct="gold").with_inputs("x")]
+    ev = Evaluate(devset=devset, metric=accuracy, display_table=True, num_threads=1)
+    with patch("dspy.evaluate.evaluate.display_dataframe") as display:
+        ev(lambda x: dspy.Prediction(answer=x))
+
+    table = display.call_args.args[0]
+    assert table["correct"].tolist() == ["gold"]
+    assert table["accuracy"].tolist() == ["✔️ [1]"]
+
+
 def test_multithread_evaluate_call():
     dspy.configure(lm=DummyLM({"What is 1+1?": {"answer": "2"}, "What is 2+2?": {"answer": "4"}}))
     devset = [new_example("What is 1+1?", "2"), new_example("What is 2+2?", "4")]
