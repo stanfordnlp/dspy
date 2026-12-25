@@ -3189,3 +3189,26 @@ def test_chat_adapter_formats_pep604_union_like_typing_union():
     assert "1. `answer` (Union[int, NoneType])" in messages.system
     assert "must be formatted as a valid Python Union[int, NoneType]" in messages.messages[-1].text
     assert "UnionType" not in messages.system + messages.messages[-1].text
+
+
+def test_chat_adapter_formats_sets_in_sorted_order():
+    # Set iteration order depends on the per-process hash seed; sorting keeps prompts and cache keys stable.
+    class Item(pydantic.BaseModel):
+        tags: set[str]
+
+    class Tagging(dspy.Signature):
+        choices: frozenset[str] = dspy.InputField()
+        item: Item = dspy.InputField()
+        mixed: set = dspy.InputField()
+        answer: str = dspy.OutputField()
+
+    inputs = {
+        "choices": frozenset({"zeta", "x", "alpha", "y"}),
+        "item": Item(tags={"t3", "t1", "t2"}),
+        "mixed": {2, "a"},
+    }
+    text = dspy.ChatAdapter().format(Tagging, [], inputs).messages[-1].text
+
+    assert '["alpha", "x", "y", "zeta"]' in text
+    assert '{"tags": ["t1", "t2", "t3"]}' in text
+    assert '["a", 2]' in text

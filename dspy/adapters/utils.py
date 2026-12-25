@@ -85,6 +85,63 @@ def _type_adapter(annotation):
     return TypeAdapter(annotation)
 
 
+_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
+def _contains_set(value: Any) -> bool:
+    if isinstance(value, (set, frozenset)):
+        return True
+    if isinstance(value, (list, tuple)):
+        items = value
+    elif isinstance(value, dict):
+        items = value.values()
+    elif isinstance(value, pydantic.BaseModel):
+        extra = value.__pydantic_extra__
+        items = [*value.__dict__.values(), *extra.values()] if extra else value.__dict__.values()
+    else:
+        return False
+    for item in items:
+        if type(item) not in _JSON_SCALARS and _contains_set(item):
+            return True
+    return False
+
+
+def _sort_set_items(value: Any, serialized: Any) -> Any:
+    """Sort the list each set in `value` serialized to, so equal sets render identically in every process.
+
+    Pydantic keeps a set's iteration order, which depends on the per-process string hash seed. Everything not
+    serialized from a set is returned unchanged.
+    """
+    if isinstance(value, (set, frozenset)) and isinstance(serialized, list) and len(value) == len(serialized):
+        # Pydantic iterates the set in Python's order, so items pair up with their serialized forms.
+        items = [
+            out if type(item) in _JSON_SCALARS else _sort_set_items(item, out)
+            for item, out in zip(value, serialized, strict=True)
+        ]
+        try:
+            return sorted(items)
+        except TypeError:
+            return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+    if isinstance(value, (list, tuple)) and isinstance(serialized, list) and len(value) == len(serialized):
+        return [_sort_set_items(item, out) for item, out in zip(value, serialized, strict=True)]
+    if isinstance(value, dict) and isinstance(serialized, dict) and len(value) == len(serialized):
+        # Keys may be converted (e.g. `1` -> `"1"`), but the order is kept.
+        pairs = zip(value.values(), serialized.items(), strict=True)
+        return {key: _sort_set_items(item, out) for item, (key, out) in pairs}
+    if isinstance(value, pydantic.RootModel):
+        return _sort_set_items(value.root, serialized)
+    if isinstance(value, pydantic.BaseModel) and isinstance(serialized, dict):
+        serialized = dict(serialized)
+        for name, field in type(value).model_fields.items():
+            key = name if name in serialized else field.serialization_alias or field.alias
+            if key in serialized:
+                serialized[key] = _sort_set_items(getattr(value, name, None), serialized[key])
+        for key, item in (value.model_extra or {}).items():
+            if key in serialized:
+                serialized[key] = _sort_set_items(item, serialized[key])
+    return serialized
+
+
 def serialize_for_json(value: Any) -> Any:
     """
     Formats the specified value so that it can be serialized as a JSON string.
@@ -101,7 +158,7 @@ def serialize_for_json(value: Any) -> Any:
     # serialize (e.g. a numpy scalar) becomes its string form without affecting its siblings; the
     # whole value falls back to its string form only if pydantic can't handle it at all.
     try:
-        return _type_adapter(type(value)).dump_python(value, mode="json", fallback=str)
+        serialized = _type_adapter(type(value)).dump_python(value, mode="json", fallback=str)
     except Exception as exc:
         from dspy.adapters.types.base_type import TypeFormatError
 
@@ -110,6 +167,7 @@ def serialize_for_json(value: Any) -> Any:
         if isinstance(exc.__cause__, TypeFormatError):
             raise exc.__cause__ from None
         return str(value)
+    return _sort_set_items(value, serialized) if _contains_set(value) else serialized
 
 
 def format_tool_calls(field_info: FieldInfo, value: Any) -> Any:
