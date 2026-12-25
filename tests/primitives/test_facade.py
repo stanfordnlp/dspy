@@ -12,6 +12,7 @@ import sys
 import types
 import typing
 import uuid
+from unittest.mock import patch
 
 import pydantic
 import pytest
@@ -684,6 +685,26 @@ def test_the_types_names_in_the_sandbox_carry_the_hosts_schema_and_take_plain_da
     assert pydantic.TypeAdapter(node).validate_python({"value": 1}) == {"value": 1}  # its values are data here
     named = dspy.Signature({"case": (account, dspy.InputField()), "answer": (str, dspy.OutputField())})
     assert session._signature(signature_spec(named)).input_fields["case"].annotation is _Account  # the host's type
+
+
+def test_host_rebuilds_the_complete_signature_in_one_model():
+    class Count(dspy.Signature):
+        """Count the matches."""
+
+        items: list[str] = dspy.InputField(desc="Candidates")
+        matches: int = dspy.OutputField(ge=0, default=0)
+
+    Count.fields["matches"].json_schema_extra["prefix"] = "Total:"
+    spec = json.loads(json.dumps(signature_spec(Count)))
+    with patch("dspy.signatures.signature.create_model", wraps=pydantic.create_model) as build:
+        rebuilt = SandboxSession({})._signature(spec)
+
+    assert rebuilt.equals(Count)
+    assert list(rebuilt.fields) == list(Count.fields)
+    assert rebuilt(items=[]).matches == 0
+    with pytest.raises(pydantic.ValidationError):
+        rebuilt(items=[], matches=-1)
+    build.assert_called_once()
 
 
 def test_the_host_builds_no_class_from_what_the_sandbox_sends():
