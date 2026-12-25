@@ -24,13 +24,13 @@ The first thread to call it owns it; calls from other threads raise `RuntimeErro
 
 Overrides propagate correctly across `await` and `asyncio.create_task`. `threading.local()` would have lost the override at the first `await`. `contextvars` ties the override to the execution context, not the thread, and the standard library copies it automatically to tasks spawned within. That’s what makes `with dspy.context(lm=alt): await my_async_module(...)` work the way you’d hope.
 
-### 5. DSPy’s executors snapshot and re-apply
+### 5. DSPy workers inherit scoped settings
 
-`dspy.Parallel`, `Module.batch`, and `asyncify` capture the parent’s overrides and re-set them inside each worker thread. Plain ContextVar inheritance doesn’t survive crossing into a new OS thread — Python only auto-propagates across `asyncio` task boundaries. So the executors do it themselves: grab `thread_local_overrides.get()` at submission, `.set()` it inside the worker before running user code, and reset on the way out. `usage_tracker` is deep-copied per worker so each thread accounts independently.
+`dspy.Parallel` and `Module.batch` use DSPy’s `ParallelExecutor` to propagate the caller’s settings. `dspy.asyncify` relies on AnyIO to copy the caller’s Python context, which includes DSPy’s overrides.
 
-### 6. Plain Python threads do not inherit overrides
+### 6. Pass context explicitly to your own threads
 
-`threading.Thread` and bare `concurrent.futures.ThreadPoolExecutor` won’t see your `with dspy.context(...)` block. This trips people up. If you spin up your own thread pool and run DSPy modules in the workers, the context override stays in the parent. The fix: capture `dspy.settings.thread_local_overrides.get()` in the parent and re-set it inside each worker, or use `dspy.Parallel`, which does it for you.
+Don’t rely on a new thread to inherit your `dspy.context(...)` block. Use `contextvars.copy_context()` in the caller for each job, or let `dspy.Parallel` handle propagation.
 
 ### 7. Settings are read lazily at call sites
 
@@ -101,13 +101,13 @@ The mechanics that decide which threads and tasks see an override.
 `dspy.context(...)` sets a `contextvars.ContextVar`. Python copies the active context automatically to `asyncio.create_task`, `asyncio.gather`, and inherits it across `await`. No DSPy code needed for this — it’s how `contextvars` works.
 
 **`dspy.Parallel` / `Module.batch`**  
-At submission time, captures the parent’s `thread_local_overrides.get()` and hands the dict to each worker. The worker calls `thread_local_overrides.set(parent_overrides)` before running user code and resets on the way out. `usage_tracker` is deep-copied per worker so each thread accounts independently rather than racing on a shared object.
+`ParallelExecutor` runs each job with the caller’s overrides and deep-copies `usage_tracker` so each worker accounts independently.
 
 **`dspy.asyncify(fn)`**  
-Runs a sync DSPy module on a worker thread via `anyio.to_thread.run_sync`. Same snapshot-and-reapply trick: capture parent overrides at call time, re-apply in the worker, reset on exit.
+`anyio.to_thread.run_sync` runs `fn` in a worker thread with a copy of the caller’s context. A nested `dspy.context(...)` in the worker doesn’t change the caller’s settings. The copy is shallow, so mutable values are still shared.
 
 **Plain `threading.Thread` / `concurrent.futures.ThreadPoolExecutor`**  
-Does not inherit. The override lives in a ContextVar that the new OS thread doesn’t see. Workaround: capture `dspy.settings.thread_local_overrides.get()` in the parent and `set` it inside the worker, or wrap the work in `dspy.Parallel`.
+Inside the override block, submit `pool.submit(contextvars.copy_context().run, fn, arg)` or start `threading.Thread(target=contextvars.copy_context().run, args=(fn, arg)).start()`. Each job needs its own copy because two threads can’t enter the same context concurrently.
 
 ### Ownership and locking
 

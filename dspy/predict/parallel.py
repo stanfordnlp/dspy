@@ -1,4 +1,3 @@
-import threading
 from typing import Any
 
 from dspy.dsp.utils.settings import settings
@@ -58,7 +57,6 @@ class Parallel:
             ```
         """
 
-        super().__init__()
         self.num_threads = num_threads or settings.num_threads
         self.max_errors = settings.max_errors if max_errors is None else max_errors
         self.access_examples = access_examples
@@ -67,12 +65,6 @@ class Parallel:
         self.disable_progress_bar = disable_progress_bar
         self.timeout = timeout
         self.straggler_limit = straggler_limit
-
-        self.error_count = 0
-        self.error_lock = threading.Lock()
-        self.cancel_jobs = threading.Event()
-        self.failed_examples = []
-        self.exceptions = []
 
     def forward(self, exec_pairs: list[tuple[Any, Example]], num_threads: int | None = None) -> list[Any]:
         num_threads = num_threads if num_threads is not None else self.num_threads
@@ -107,21 +99,13 @@ class Parallel:
                 )
             return result
 
-        # Execute the processing function over the execution pairs
         results = executor.execute(process_pair, exec_pairs)
-
-        # Populate failed examples and exceptions from the executor
-        if self.return_failed_examples:
-            for failed_idx in executor.failed_indices:
-                if failed_idx < len(exec_pairs):
-                    _, original_example = exec_pairs[failed_idx]
-                    self.failed_examples.append(original_example)
-                    if exception := executor.exceptions_map.get(failed_idx):
-                        self.exceptions.append(exception)
-
-            return results, self.failed_examples, self.exceptions
-        else:
+        if not self.return_failed_examples:
             return results
+
+        failed_examples = [exec_pairs[i][1] for i in executor.failed_indices]
+        exceptions = [executor.exceptions_map[i] for i in executor.failed_indices]
+        return results, failed_examples, exceptions
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.forward(*args, **kwargs)
