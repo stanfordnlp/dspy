@@ -172,7 +172,6 @@ def test_a_reusing_pool_resets_an_interpreter_before_handing_it_out_again():
 
     with dspy.InterpreterPool(dspy.PythonInterpreter, size=1, reuse=True) as pool:
         first = pool()
-        _wait_for(lambda: pool._ready.qsize() == 1)  # its replacement started, so the next call gets the one used last
         first.tools["tool"] = tool
         first.execute(
             "import dspy, os, sys\n"

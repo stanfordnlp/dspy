@@ -97,7 +97,7 @@ def __dspy_reset():
         if current is namespace or name == "_dspy_reuse":
             continue
         for key in [key for key in current if key not in recorded]:
-            if sys.modules.get(f"{name}.{key}") is not current[key]:  # a submodule imported since stays
+            if sys.modules.get(f"{name}.{key}", recorded) is not current[key]:  # a submodule imported since stays
                 del current[key]
         for key, value in recorded.items():
             if current.get(key, current) is not value:
@@ -182,8 +182,9 @@ class InterpreterPool:
     changes inside other objects (the contents of module-level lists and dicts, attributes of instances), changes to
     modules first imported by an earlier call, which stay imported, or other JavaScript state. Code that sets out to
     affect later calls can, so reuse interpreters only across calls that may share a sandbox. Every interpreter a
-    reusing pool returns has started; once the sandbox of one has exited, it is stopped instead of reused. Each
-    interpreter returned stays in the pool until ``close()``, so the pool holds as many as were ever in use at once.
+    reusing pool returns has started; once the sandbox of one has exited, it is stopped instead of reused. It counts
+    the interpreters it handed out toward ``size``, since they come back, and keeps each one returned until
+    ``close()``, so it holds as many as were ever in use at once.
     """
 
     def __init__(
@@ -198,6 +199,7 @@ class InterpreterPool:
             weakref.WeakKeyDictionary()
         )
         self._starting = 0
+        self._lent = 0  # interpreters a reusing pool handed out that come back to it
         # A reusing pool hands out the interpreter used last, so ones used rarely stay idle rather than all rotating.
         self._ready: queue.Queue[CodeInterpreter] = queue.LifoQueue() if reuse else queue.Queue()
         self._lock = threading.Lock()
@@ -219,21 +221,29 @@ class InterpreterPool:
             if not self._reuse or interpreter is None or _sandbox_alive(interpreter):
                 break
             _shut_down(interpreter)  # its sandbox exited while idle
-        self._refill()
         if not self._reuse:
+            self._refill()
             return interpreter if interpreter is not None else self._factory()
-        if interpreter is None:
-            interpreter = self._factory()
-            if isinstance(interpreter, PythonInterpreter):
-                try:
-                    interpreter.provide_dspy()
-                    interpreter.start()
-                    self._record_baseline(interpreter)
-                except BaseException:
-                    _shut_down(interpreter)
-                    raise
-        if isinstance(interpreter, PythonInterpreter):
-            vars(interpreter)["shutdown"] = functools.partial(self._release, interpreter)
+        self._count_lent(1)  # it comes back, so the pool starts no replacement for it
+        self._refill()
+        try:
+            if interpreter is None:
+                interpreter = self._factory()
+                if isinstance(interpreter, PythonInterpreter):
+                    try:
+                        interpreter.provide_dspy()
+                        interpreter.start()
+                        self._record_baseline(interpreter)
+                    except BaseException:
+                        _shut_down(interpreter)
+                        raise
+        except BaseException:
+            self._count_lent(-1)
+            raise
+        if not isinstance(interpreter, PythonInterpreter):
+            self._count_lent(-1)  # not reused: its shutdown() is its own
+            return interpreter
+        vars(interpreter)["shutdown"] = functools.partial(self._release, interpreter)
         return interpreter
 
     def close(self) -> None:
@@ -263,7 +273,7 @@ class InterpreterPool:
     def _refill(self) -> None:
         """Start interpreters until ``size`` are ready or starting."""
         with self._lock:
-            missing = 0 if self._closed else self._size - self._ready.qsize() - self._starting
+            missing = 0 if self._closed else self._size - self._ready.qsize() - self._starting - self._lent
             self._starting += max(missing, 0)
         for _ in range(missing):
             threading.Thread(target=self._start_one, name="dspy-interpreter-pool", daemon=True).start()
@@ -293,6 +303,10 @@ class InterpreterPool:
                 return
         _shut_down(interpreter)
 
+    def _count_lent(self, change: int) -> None:
+        with self._lock:
+            self._lent += change
+
     def _record_baseline(self, interpreter: PythonInterpreter) -> None:
         """Record the state a reset returns ``interpreter`` to: its sandbox's now, and its tools and output fields."""
         _execute_quietly(interpreter, _BASELINE)
@@ -321,9 +335,11 @@ class InterpreterPool:
                 interpreter._owner_thread = None
                 with self._lock:
                     if not self._closed:
+                        self._lent -= 1
                         self._ready.put(interpreter)
                         return
         with self._lock:
+            self._lent -= 1
             self._baselines.pop(interpreter, None)
         interpreter.shutdown()
 
