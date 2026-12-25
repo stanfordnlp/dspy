@@ -882,34 +882,6 @@ class RLM(Module):
     # Execution Core
     # =========================================================================
 
-    def _extract_fallback(
-        self,
-        variables: list[REPLVariable],
-        history: dspy.History,
-        turn_entries: list[REPLEntry],
-        output_field_names: list[str],
-    ) -> Prediction:
-        """Use extract module to get final output when max iterations reached."""
-        logger.warning("RLM reached max iterations, using extract to get final output")
-
-        variables_info = [variable.format() for variable in variables]
-        extract_pred = self.extract(
-            variables_info=variables_info,
-            repl_history=REPLHistory(entries=list(turn_entries), max_output_chars=self.max_output_chars),
-        )
-
-        final_outputs = {name: getattr(extract_pred, name) for name in output_field_names}
-
-        # Update history with extracted final outputs
-        history.messages.append(build_repl_event(None, EXTRACT_FALLBACK, final_outputs))
-
-        return Prediction(
-            history=history,
-            final_reasoning="Extract forced final output",
-            trajectory=[e.to_trajectory_dict() for e in turn_entries],
-            **final_outputs,
-        )
-
     def _process_final_output(
         self,
         result: FinalOutput,
@@ -1028,27 +1000,15 @@ class RLM(Module):
         except (CodeExecutionError, SyntaxError) as e:
             return f"[Error] {format_error_for_lm(e)}"
 
-    def _execute_iteration(
+    def _execute_action(
         self,
         repl: CodeInterpreter,
-        variables: list[REPLVariable],
-        history: dspy.History,
+        action: Prediction,
         iteration: int,
         regular_args: dict[str, Any],
         output_field_names: list[str],
-        interpreter_factory: Callable[[], CodeInterpreter],
-        sub_agent_rules: str,
     ) -> tuple[REPLEntry, dict[str, Any] | None]:
-        """Execute one iteration. Returns the REPL entry and the final outputs once SUBMIT succeeds."""
-        variables_info = [variable.format() for variable in variables]
-        # A per-call signature, not a mutation of generate_action.signature, keeps a
-        # dspy.context override local to this invocation.
-        action = self.generate_action(
-            history=history,
-            signature=self._action_signature_for_current_factory(interpreter_factory, sub_agent_rules),
-            variables_info=variables_info,
-            iteration=self._iteration_label(iteration),
-        )
+        """Execute the predicted code and return the entry and any successful SUBMIT outputs."""
         if self.verbose:
             logger.info(
                 f"RLM iteration {iteration + 1}/{self.max_iters}\nReasoning: {action.reasoning}\nCode:\n{action.code}"
@@ -1062,6 +1022,89 @@ class RLM(Module):
             return self._process_execution_result(action, code, result, output_field_names)
         result = self._execute_code(repl, code, regular_args)
         return self._process_execution_result(action, code, result, output_field_names)
+
+    def _agent_loop(
+        self,
+        interpreter_factory: Callable[[], CodeInterpreter] | None,
+        history_processor: Callable[[dspy.History], dspy.History | None] | None,
+        input_args: dict[str, Any],
+    ) -> typing.Generator[tuple[Module, dict[str, Any]], Prediction, Prediction]:
+        """Yield only predictor calls so both drivers run the REPL in the caller's context."""
+        self._validate_inputs(input_args)
+        if interpreter_factory is None:
+            interpreter_factory = resolve_interpreter_factory(self._interpreter_factory)
+
+        history_processor = history_processor if history_processor else self.history_processor
+
+        output_field_names = list(self.signature.output_fields.keys())
+        budget = _LLMCallBudget(self.max_llm_calls)
+        # The caller's history is input only; RLM appends iteration events to a private copy that is returned
+        # as `result.history`.
+        history = _coerce_history(input_args.pop("history", None)).model_copy(deep=True)
+        typed = self._crosses_wire_types(input_args)
+        execution_tools = self._prepare_execution_tools(budget, typed)
+
+        variables = self._build_variables(**input_args)
+
+        with (
+            self._interpreter_context(execution_tools, interpreter_factory) as repl,
+            self._setup_facade(repl, budget, interpreter_factory, typed) as sub_agent_rules,
+        ):
+            regular_args = self._prepare_serializable_vars(input_args, repl)
+            turn_entries: list[REPLEntry] = []
+            variables_info = [variable.format() for variable in variables]
+
+            inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
+
+            for iteration in range(self.max_iters):
+                history = _apply_history_processor(history_processor, history)
+
+                # A per-call signature keeps a dspy.context override local to this invocation.
+                action = yield (
+                    self.generate_action,
+                    {
+                        "history": history,
+                        "signature": self._action_signature_for_current_factory(interpreter_factory, sub_agent_rules),
+                        "variables_info": [variable.format() for variable in variables],
+                        "iteration": self._iteration_label(iteration),
+                    },
+                )
+                repl_entry, final_outputs = self._execute_action(
+                    repl, action, iteration, regular_args, output_field_names
+                )
+                turn_entries.append(repl_entry)
+
+                # Update history
+                history_event = self._repl_entry_event(
+                    inputs=inputs, variables_info=variables_info, iteration=iteration, repl_entry=repl_entry
+                )
+                self._append_history_with_event(history, history_event)
+
+                if final_outputs is not None:
+                    history.messages[-1].update(final_outputs)  # Add output fields to last history event
+                    return Prediction(
+                        **final_outputs,
+                        history=history,
+                        final_reasoning=repl_entry.reasoning,
+                        trajectory=[e.to_trajectory_dict() for e in turn_entries],
+                    )
+
+            logger.warning("RLM reached max iterations, using extract to get final output")
+            extract_pred = yield (
+                self.extract,
+                {
+                    "variables_info": [variable.format() for variable in variables],
+                    "repl_history": REPLHistory(entries=list(turn_entries), max_output_chars=self.max_output_chars),
+                },
+            )
+            final_outputs = {name: getattr(extract_pred, name) for name in output_field_names}
+            history.messages.append(build_repl_event(None, EXTRACT_FALLBACK, final_outputs))
+            return Prediction(
+                history=history,
+                final_reasoning="Extract forced final output",
+                trajectory=[e.to_trajectory_dict() for e in turn_entries],
+                **final_outputs,
+            )
 
     # =========================================================================
     # Public Interface
@@ -1096,130 +1139,18 @@ class RLM(Module):
             ValueError: If required input fields are missing
             CodeInterpreterError: If interpreter setup, process, or protocol fails
         """
-        self._validate_inputs(input_args)
-        if interpreter_factory is None:
-            interpreter_factory = resolve_interpreter_factory(self._interpreter_factory)
-
-        history_processor = history_processor if history_processor else self.history_processor
-
-        output_field_names = list(self.signature.output_fields.keys())
-        budget = _LLMCallBudget(self.max_llm_calls)
-        # The caller's history is input only; RLM appends iteration events to a private copy that is returned
-        # as `result.history`.
-        history = _coerce_history(input_args.pop("history", None)).model_copy(deep=True)
-        typed = self._crosses_wire_types(input_args)
-        execution_tools = self._prepare_execution_tools(budget, typed)
-
-        variables = self._build_variables(**input_args)
-
-        with (
-            self._interpreter_context(execution_tools, interpreter_factory) as repl,
-            self._setup_facade(repl, budget, interpreter_factory, typed) as sub_agent_rules,
-        ):
-            regular_args = self._prepare_serializable_vars(input_args, repl)
-            turn_entries: list[REPLEntry] = []
-            variables_info = [variable.format() for variable in variables]
-
-            inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
-
-            for iteration in range(self.max_iters):
-                history = _apply_history_processor(history_processor, history)
-
-                repl_entry, final_outputs = self._execute_iteration(
-                    repl,
-                    variables,
-                    history,
-                    iteration,
-                    regular_args,
-                    output_field_names,
-                    interpreter_factory,
-                    sub_agent_rules,
-                )
-                turn_entries.append(repl_entry)
-
-                # Update history
-                history_event = self._repl_entry_event(
-                    inputs=inputs, variables_info=variables_info, iteration=iteration, repl_entry=repl_entry
-                )
-                self._append_history_with_event(history, history_event)
-
-                if final_outputs is not None:
-                    history.messages[-1].update(final_outputs)  # Add output fields to last history event
-                    return Prediction(
-                        **final_outputs,
-                        history=history,
-                        final_reasoning=repl_entry.reasoning,
-                        trajectory=[e.to_trajectory_dict() for e in turn_entries],
-                    )
-
-            # Max iterations reached - use extract fallback
-            return self._extract_fallback(
-                variables,
-                history,
-                turn_entries,
-                output_field_names,
-            )
-
-    async def _aextract_fallback(
-        self,
-        variables: list[REPLVariable],
-        history: dspy.History,
-        turn_entries: list[REPLEntry],
-        output_field_names: list[str],
-    ) -> Prediction:
-        """Async version: Use extract module when max iterations reached."""
-        logger.warning("RLM reached max iterations, using extract to get final output")
-
-        variables_info = [variable.format() for variable in variables]
-        extract_pred = await self.extract.acall(
-            variables_info=variables_info,
-            repl_history=REPLHistory(entries=list(turn_entries), max_output_chars=self.max_output_chars),
-        )
-
-        final_outputs = {name: getattr(extract_pred, name) for name in output_field_names}
-
-        # Update history with extracted final outputs
-        history.messages.append(build_repl_event(None, EXTRACT_FALLBACK, final_outputs))
-
-        return Prediction(
-            history=history,
-            final_reasoning="Extract forced final output",
-            trajectory=[e.to_trajectory_dict() for e in turn_entries],
-            **final_outputs,
-        )
-
-    async def _aexecute_iteration(
-        self,
-        repl: CodeInterpreter,
-        variables: list[REPLVariable],
-        history: dspy.History,
-        iteration: int,
-        regular_args: dict[str, Any],
-        output_field_names: list[str],
-        interpreter_factory: Callable[[], CodeInterpreter],
-        sub_agent_rules: str,
-    ) -> tuple[REPLEntry, dict[str, Any] | None]:
-        """Async version: Execute one iteration."""
-        variables_info = [variable.format() for variable in variables]
-        pred = await self.generate_action.acall(
-            history=history,
-            signature=self._action_signature_for_current_factory(interpreter_factory, sub_agent_rules),
-            variables_info=variables_info,
-            iteration=self._iteration_label(iteration),
-        )
-        if self.verbose:
-            logger.info(
-                f"RLM iteration {iteration + 1}/{self.max_iters}\nReasoning: {pred.reasoning}\nCode:\n{pred.code}"
-            )
-
-        try:
-            code = _strip_code_fences(pred.code)
-        except SyntaxError as e:
-            code = pred.code
-            result = f"[Error] {format_error_for_lm(e)}"
-            return self._process_execution_result(pred, code, result, output_field_names)
-        result = self._execute_code(repl, code, regular_args)
-        return self._process_execution_result(pred, code, result, output_field_names)
+        with contextlib.closing(self._agent_loop(interpreter_factory, history_processor, input_args)) as loop:
+            # Feed each prediction back, or raise its failure inside the loop.
+            resume, value = loop.send, None
+            while True:
+                try:
+                    predictor, kwargs = resume(value)
+                except StopIteration as done:
+                    return done.value
+                try:
+                    resume, value = loop.send, predictor(**kwargs)
+                except BaseException as exc:
+                    resume, value = loop.throw, exc
 
     async def aforward(
         self,
@@ -1250,63 +1181,18 @@ class RLM(Module):
             ValueError: If required input fields are missing
             CodeInterpreterError: If interpreter setup, process, or protocol fails
         """
-        self._validate_inputs(input_args)
-        if interpreter_factory is None:
-            interpreter_factory = resolve_interpreter_factory(self._interpreter_factory)
-
-        history_processor = history_processor if history_processor else self.history_processor
-
-        output_field_names = list(self.signature.output_fields.keys())
-        budget = _LLMCallBudget(self.max_llm_calls)
-        # The caller's history is input only; RLM appends iteration events to a private copy that is returned
-        # as `result.history`.
-        history = _coerce_history(input_args.pop("history", None)).model_copy(deep=True)
-        typed = self._crosses_wire_types(input_args)
-        execution_tools = self._prepare_execution_tools(budget, typed)
-
-        variables = self._build_variables(**input_args)
-
-        with (
-            self._interpreter_context(execution_tools, interpreter_factory) as repl,
-            self._setup_facade(repl, budget, interpreter_factory, typed) as sub_agent_rules,
-        ):
-            regular_args = self._prepare_serializable_vars(input_args, repl)
-            turn_entries: list[REPLEntry] = []
-            variables_info = [variable.format() for variable in variables]
-
-            inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
-
-            for iteration in range(self.max_iters):
-                history = _apply_history_processor(history_processor, history)
-                repl_entry, final_outputs = await self._aexecute_iteration(
-                    repl,
-                    variables,
-                    history,
-                    iteration,
-                    regular_args,
-                    output_field_names,
-                    interpreter_factory,
-                    sub_agent_rules,
-                )
-                turn_entries.append(repl_entry)
-
-                # Update history
-                history_event = self._repl_entry_event(
-                    inputs=inputs, variables_info=variables_info, iteration=iteration, repl_entry=repl_entry
-                )
-                self._append_history_with_event(history, history_event)
-
-                if final_outputs is not None:
-                    history.messages[-1].update(final_outputs)  # Add output fields to last history event
-                    return Prediction(
-                        **final_outputs,
-                        history=history,
-                        final_reasoning=repl_entry.reasoning,
-                        trajectory=[e.to_trajectory_dict() for e in turn_entries],
-                    )
-
-            # Max iterations reached - use extract fallback
-            return await self._aextract_fallback(variables, history, turn_entries, output_field_names)
+        with contextlib.closing(self._agent_loop(interpreter_factory, history_processor, input_args)) as loop:
+            # Feed each prediction back, or raise its failure inside the loop.
+            resume, value = loop.send, None
+            while True:
+                try:
+                    predictor, kwargs = resume(value)
+                except StopIteration as done:
+                    return done.value
+                try:
+                    resume, value = loop.send, await predictor.acall(**kwargs)
+                except BaseException as exc:
+                    resume, value = loop.throw, exc
 
     def _repl_entry_event(
         self, *, inputs: dict[str, Any], variables_info: list[str], iteration: int, repl_entry: REPLEntry
