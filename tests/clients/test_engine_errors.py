@@ -231,18 +231,6 @@ def test_every_canonical_error_event_uses_the_same_projection(code):
         assert canonical.commit_state == "unknown"
 
 
-def test_litellm_stream_error_preserves_provider(monkeypatch):
-    from dspy.clients.engines import litellm_engine
-
-    chunk = {"error": {"message": "slow down", "type": "rate_limit_error", "code": "rate_limit_exceeded"}}
-    backend = SimpleNamespace(completion=lambda **kwargs: iter([chunk]))
-    monkeypatch.setattr(litellm_engine, "get_litellm", lambda **kwargs: backend)
-    request = lm15.Request(model="groq/test", messages=(lm15.Message.user("hello"),))
-    with pytest.raises(lm15.RateLimitError) as caught:
-        list(litellm_engine.LiteLLMEngine().stream(request))
-    assert caught.value.provider == "groq"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])

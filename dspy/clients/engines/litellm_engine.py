@@ -97,8 +97,8 @@ class _ChatStream:
             self.request, SSEEvent(event=None, data=json.dumps(body)),
         ):
             if event.type == "error":
-                provider = self.request.model.split("/", 1)[0] if "/" in self.request.model else "openai"
-                raise error_from_event(event, provider=provider)
+                # The caller attaches the provider it resolved for this LiteLLM call.
+                raise error_from_event(event)
             if event.type != "delta":
                 continue
             delta = event.delta

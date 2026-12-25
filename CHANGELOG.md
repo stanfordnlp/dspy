@@ -40,7 +40,7 @@ Add entries under the subsections below, creating a subsection if needed:
 
 ### Changed Defaults & Behavior
 
-- LiteLLM chat stream errors now include the provider and preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
+- LiteLLM chat stream errors now preserve any request ID, retry delay, and rate-limit headers supplied by the error event. The engine raises `AuthOperationError` instead of `TypeError` for `auth_operation` events.
 
 ### Deprecations
 
