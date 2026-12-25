@@ -2,12 +2,14 @@
 
 import json
 import warnings
+from types import SimpleNamespace
 from unittest import mock
 
 import pydantic
 import pytest
 
 import dspy
+from dspy.clients.openai import OpenAIProvider, TrainingJobOpenAI
 from dspy.lm15 import Config, Message, Request, Usage
 from dspy.utils.usage_tracker import track_usage
 from tests.clients.test_lm_engine_execution import DualResponse, native_transport, wire
@@ -563,8 +565,6 @@ def test_react_luna_keeps_tools_and_reasoning_on_selected_family(model_type, pat
     ("unlisted-proxy/model", "unlisted-proxy/model", "chat"),
 ])
 async def test_auto_family_survives_compatibility(engine, extra, model, wire_model, family, asynchronous, monkeypatch):
-    from types import SimpleNamespace
-
     import dspy.clients.engines.litellm_engine as compatibility
 
     calls = []
@@ -628,3 +628,33 @@ def test_auto_native_spelling_keeps_react_capabilities_on_compatibility(engine, 
     assert calls[0]["tools"][0]["name"] == "submit"
     assert calls[0]["reasoning"]["effort"] == "low"
     lm.close()
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_openai_finetune_retrieves_once_per_poll_and_model_lookup(running):
+    job = TrainingJobOpenAI()
+    job.provider_job_id = "j"
+    done = SimpleNamespace(status="succeeded", estimated_finish=None, fine_tuned_model="ft:x")
+    with mock.patch("dspy.clients.openai.openai") as sdk, mock.patch("dspy.clients.openai.time.sleep") as sleep:
+        jobs = sdk.fine_tuning.jobs
+        jobs.list_events.return_value.data = []
+        polls = [SimpleNamespace(status="running", estimated_finish=None)] if running else []
+        jobs.retrieve.side_effect = [*polls, done, done]
+        OpenAIProvider.wait_for_job(job, poll_frequency=7)
+        assert sleep.call_args_list == ([mock.call(7)] if running else [])
+        assert OpenAIProvider.get_trained_model(job) == "ft:x"
+        assert jobs.retrieve.call_args_list == [mock.call("j")] * (len(polls) + 2)
+
+
+@pytest.mark.parametrize("operation", ["status", "cancel"])
+def test_openai_finetune_propagates_retrieval_errors(operation):
+    job = TrainingJobOpenAI()
+    job.provider_job_id = "j"
+    with mock.patch("dspy.clients.openai.openai") as sdk:
+        jobs = sdk.fine_tuning.jobs
+        jobs.retrieve.side_effect = TimeoutError("timed out")
+        with pytest.raises(TimeoutError, match="timed out"):
+            getattr(job, operation)()
+        jobs.retrieve.assert_called_once_with("j")
+        jobs.cancel.assert_not_called()
+        assert not job.cancelled()

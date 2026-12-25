@@ -86,8 +86,8 @@ class BridgeRuntime:
 
     def bind(self, module_src: str) -> None:
         """Record new source; it runs at the next ``forward``."""
-        self._module_src = module_src
         self._class_name = parse_module_class_name(module_src)
+        self._module_src = module_src
 
     def session(self) -> SandboxSession:
         """A fresh per-forward session over tools, custom types, and the LM-call budget."""

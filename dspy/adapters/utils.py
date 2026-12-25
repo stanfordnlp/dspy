@@ -239,23 +239,22 @@ def parse_value(value, annotation):
 
     origin = get_origin(annotation)
 
-    if origin is Literal:
+    if origin is Literal and isinstance(value, str):
         allowed = get_args(annotation)
         if value in allowed:
             return value
 
-        if isinstance(value, str):
-            v = value.strip()
-            if v.startswith(("Literal[", "str[")) and v.endswith("]"):
-                v = v[v.find("[") + 1 : -1]
-            if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
-                v = v[1:-1]
+        v = value.strip()
+        if v.startswith(("Literal[", "str[")) and v.endswith("]"):
+            v = v[v.find("[") + 1 : -1]
+        if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
 
-            if v in allowed:
-                return v
+        if v in allowed:
+            return v
 
-            # Coerce string forms of non-string members (e.g. "2" for Literal[1, 2, 3]) below.
-            value = v
+        # Coerce string forms of non-string members (e.g. "2" for Literal[1, 2, 3]) below.
+        value = v
 
     if not isinstance(value, str):
         return _type_adapter(annotation).validate_python(value)
