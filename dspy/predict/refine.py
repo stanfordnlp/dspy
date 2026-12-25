@@ -4,6 +4,7 @@ from typing import Callable
 
 import dspy
 from dspy.adapters.utils import _get_adapter, get_field_description_string
+from dspy.dsp.utils.settings import _extend_trace
 from dspy.predict.predict import Prediction
 from dspy.signatures import InputField, OutputField, Signature
 from dspy.utils.json_utils import dumps
@@ -165,7 +166,8 @@ class Refine(Module):
                     k: v if isinstance(v, str) else dumps(recursive_mask(v), indent=2)
                     for k, v in advise_kwargs.items()
                 }
-                advice = dspy.Predict(OfferFeedback)(**advise_kwargs).advice
+                with dspy.context(trace=None):
+                    advice = dspy.Predict(OfferFeedback)(**advise_kwargs).advice
                 # print(f"Advice for each module: {advice}")
 
             except Exception as e:
@@ -174,7 +176,7 @@ class Refine(Module):
                 if failures > self.fail_count or (idx == self.N - 1 and best_pred is None):
                     raise
         if best_trace:
-            dspy.settings.trace.extend(best_trace)
+            _extend_trace(best_trace)
         return best_pred
 
 

@@ -12,7 +12,7 @@ from dspy.adapters.decision import resolve_adapter
 from dspy.adapters.decision_state import DecisionState
 from dspy.adapters.utils import _get_adapter, annotation_allows_none
 from dspy.clients.base_lm import BaseLM
-from dspy.dsp.utils.settings import settings
+from dspy.dsp.utils.settings import _extend_trace, settings
 from dspy.predict.parameter import Parameter
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
@@ -238,14 +238,10 @@ class Predict(Module, Parameter):
 
     def _forward_postprocess(self, completions, signature, inputs):
         pred = Prediction.from_completions(completions, signature=signature)
-        trace = settings.trace
-        limit = settings.max_trace_size
-        if inputs.get("_trace", True) and trace is not None and limit > 0:
-            if len(trace) >= limit:
-                trace.pop(0)
+        if inputs.get("_trace", True) and settings.trace is not None:
             recorded = inputs.copy()
             recorded.pop("_trace", None)
-            trace.append((self, recorded, pred))
+            _extend_trace([(self, recorded, pred)])
         return pred
 
     def _stream_context(self):
