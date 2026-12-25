@@ -212,6 +212,11 @@ class LM(BaseLM):
                 future calls with the same inputs and rollout ID. Note that `rollout_id`
                 only affects generation when `temperature` is non-zero. This argument is
                 stripped before sending requests to the provider.
+            max_connections: Optional size of the native engine's connection pool (default 100): the most
+                requests this LM has in flight at once from threads, or from one event loop. Further calls
+                wait for a free connection, so raise it to run more than 100 calls at once, e.g. with
+                `Evaluate(num_threads=...)` above 100. Each open connection holds a file descriptor.
+                LiteLLM manages its own pools and ignores this setting.
         """
         _check_engines(engine, async_engine)
         _refuse_client_settings(engine, kwargs)

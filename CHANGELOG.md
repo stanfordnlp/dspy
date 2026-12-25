@@ -38,6 +38,10 @@ Add entries under the subsections below, creating a subsection if needed:
 ### Dependencies
 -->
 
+### Changed Defaults & Behavior
+
+- `dspy.LM(..., max_connections=N)` now sets the native engine's connection pool size (default 100, unchanged), so `Evaluate`, `Parallel` and async runs wider than 100 can keep more than 100 requests in flight. Before, it moved calls to the LiteLLM engine and sent `max_connections` to the provider as a request parameter. LiteLLM now ignores it, a custom engine refuses it like other client settings, and it does not change response cache keys. ([#11210](https://github.com/stanfordnlp/dspy/pull/11210))
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))

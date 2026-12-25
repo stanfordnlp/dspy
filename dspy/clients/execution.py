@@ -30,7 +30,7 @@ from dspy.dsp.utils.settings import settings
 from dspy.lm15 import ProviderError, Request, Response, RouterConfig, StreamAssemblyError, UnsupportedFeatureError
 from dspy.utils.exceptions import LMConfigurationError, LMUnsupportedFeatureError, is_retryable_lm_error
 
-IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url"]
+IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url", "max_connections"]
 _MESSAGES_REMOVED = (
     "lm(messages=[...]) was removed in DSPy 3.5. Build a dspy.lm15.Request with Message objects "
     "(system text goes in Request.system) and call lm(request); it returns an lm15 Response. "
@@ -213,10 +213,12 @@ def _select_engine(lm, call, asynchronous):
                 "the LiteLLM compatibility engine has no prompt-cache bridge.", model=lm.model,
             )
         cls = AsyncLiteLLMEngine if asynchronous else LiteLLMEngine
+        # max_connections sizes the native pool; LiteLLM manages its own pools.
+        options = {key: value for key, value in clients.items() if key != "max_connections"}
         if binding is not None:
-            wire_model, options = _declared_fallback(lm, binding, resolution, clients)
+            wire_model, options = _declared_fallback(lm, binding, resolution, options)
             return cls(model_type=selection.model_type, wire_model=wire_model, **options), resolution.provider
-        return cls(model_type=selection.model_type, wire_model=compatibility_model(lm, selection), **clients), None
+        return cls(model_type=selection.model_type, wire_model=compatibility_model(lm, selection), **options), None
 
     if not selection.native:
         return compatibility_engine()
@@ -235,8 +237,9 @@ def _select_engine(lm, call, asynchronous):
             provider = resolution.provider
             api_keys = {provider: clients["api_key"]} if "api_key" in clients else None
             url = clients.get("api_base") or clients.get("base_url")
+            # Unset, lm15's own pool of 100 connections.
             config = RouterConfig(api_keys=api_keys, base_urls={provider: url} if url else None, timeouts=timeouts,
-                                  providers=_definitions(lm._providers))
+                                  max_connections=clients.get("max_connections"), providers=_definitions(lm._providers))
             cls = AsyncLM15Engine if asynchronous else LM15Engine
             backend = cls(config, model_type=lm.model_type)
             lm._engine_store[key] = backend

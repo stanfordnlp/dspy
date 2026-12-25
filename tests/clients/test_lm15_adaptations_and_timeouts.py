@@ -101,6 +101,21 @@ def test_different_timeouts_get_different_engines_and_close_releases_them():
     assert fast.router._transport is None and slow.router._transport is None
 
 
+def test_max_connections_sizes_the_native_pool_and_is_not_sent_to_the_provider():
+    lm = dspy.LM("openai/gpt-4o", max_connections=500, api_key="k", cache=False)
+    assert select_backend(lm).native
+    call = prepare(lm, "hello", {})
+    assert call.request.config.extensions is None
+    wide, _ = _engine(lm, call, False)
+    assert wide.router._shared_transport().max_connections == 500
+    default, _ = _engine(lm.copy(max_connections=None), call, False)
+    assert default.router._shared_transport().max_connections == 100
+    # LiteLLM owns its pools: a setting that falls back drops the pool size.
+    compat, _ = _engine(lm.copy(headers={"x": "y"}), call, False)
+    assert "max_connections" not in compat.client_options
+    lm.close()
+
+
 # ─── unrepresentable requests are refused before I/O ────────────────
 
 def test_auto_engine_refuses_unrepresentable_tool_result_images_before_io(monkeypatch):
