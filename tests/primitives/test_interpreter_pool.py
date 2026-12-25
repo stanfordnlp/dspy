@@ -189,6 +189,8 @@ def test_a_reusing_pool_resets_an_interpreter_before_handing_it_out_again():
         files = "os.environ.get('LEAK'), os.path.exists('/tmp/leak.txt')"
         output = second.execute(f"import dspy, os, sys\nprint({state}, {files})")
         assert output.strip() == "[False, False] False 1 None False"
+        second.tools["tool"] = tool  # the same tool again is registered again, as the reset removed it
+        assert second.execute("tool()") == 1
         second.shutdown()
     assert first.deno_process is None  # close() stopped it
 

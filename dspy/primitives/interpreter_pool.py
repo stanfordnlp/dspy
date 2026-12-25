@@ -311,7 +311,6 @@ class InterpreterPool:
         """Record the state a reset returns ``interpreter`` to: its sandbox's now, and its tools and output fields."""
         _execute_quietly(interpreter, _BASELINE)
         interpreter._owner_thread = None  # the thread that calls the pool next owns it
-        interpreter._tools_registered = False  # tools added later are registered on the next execute
         with self._lock:
             self._baselines[interpreter] = (dict(interpreter.tools), interpreter.output_fields)
 
@@ -328,7 +327,8 @@ class InterpreterPool:
             else:
                 interpreter.tools = dict(baseline[0])
                 interpreter.output_fields = baseline[1]
-                interpreter._tools_registered = False
+                for name in ("_last_registration", "_last_tools", "_last_outputs"):
+                    vars(interpreter).pop(name, None)  # the reset removed the tools and SUBMIT it registered
                 interpreter._mounted_files = False  # the reset removed them
                 interpreter._pending_large_vars = {}
                 interpreter._last_diagnostic = None
