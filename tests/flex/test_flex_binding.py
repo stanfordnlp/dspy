@@ -228,6 +228,27 @@ def test_set_lm_is_stored_and_survives_rebind_and_save(tmp_path) -> None:
     assert flex.reset_copy().get_lm() is None  # reset clears the LM, like Predict.reset
 
 
+@pytest.mark.parametrize(
+    ("state", "error"),
+    [
+        ({"module_src": "broken!"}, SyntaxError),
+        ({"module_src": ECHO_MODULE, "lm": {"_dspy_lm_class": "demo.Custom"}}, ValueError),
+    ],
+)
+def test_failed_load_keeps_previous_program_runnable(state, error) -> None:
+    flex = Flex(Echo, interpreter_factory=dspy.LocalInterpreter)
+    lm = DummyLM([{"a": "ok"}])
+    flex.set_lm(lm)
+    source = flex.module_src
+
+    with pytest.raises(error):
+        flex.load_state(state)
+
+    assert flex.module_src == source
+    assert flex.get_lm() is lm
+    assert flex(q="hello").a == "ok"
+
+
 @deno_required
 def test_context_lm_reaches_bridged_calls() -> None:
     # A Flex holds no LM of its own (its state is only module_src); like any module, its

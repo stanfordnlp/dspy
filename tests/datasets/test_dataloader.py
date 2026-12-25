@@ -5,6 +5,17 @@ from dspy.datasets.dataloader import DataLoader
 pytestmark = pytest.mark.extra
 
 
+def test_from_huggingface_propagates_split_iteration_errors(monkeypatch):
+    class BrokenSplit:
+        def __iter__(self):
+            raise AttributeError("decoder failed")
+
+    monkeypatch.setattr("datasets.load_dataset", lambda name: {"train": BrokenSplit()})
+
+    with pytest.raises(AttributeError, match="decoder failed"):
+        DataLoader().from_huggingface("local", fields=("q",))
+
+
 def test_from_pandas_preserves_integer_values_with_float_columns():
     import pandas as pd
 

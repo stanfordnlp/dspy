@@ -107,26 +107,25 @@ class Predict(Module, Parameter):
         Returns:
             Self to allow method chaining.
         """
+        if "extended_signature" in state:  # legacy, up to and including 2.5, for CoT.
+            raise NotImplementedError("Loading extended_signature is no longer supported in DSPy 2.6+")
+
         restored_signature = self.signature.load_state(state["signature"])
         restored_fields = copy.deepcopy(state.get("fields", {}))
         DecisionState(restored_signature, restored_fields)
-        excluded_keys = ["signature", "extended_signature", "lm", "fields"]
-        for name, value in state.items():
-            # `excluded_keys` are fields that go through special handling.
-            if name not in excluded_keys:
-                setattr(self, name, value)
-
-        self.signature = restored_signature
-        self.fields = restored_fields
         sanitized_lm_state = _sanitize_lm_state(state["lm"], allow_unsafe_lm_state) if state["lm"] else None
-        self.lm = (
+        restored_lm = (
             BaseLM.load_state(sanitized_lm_state, allow_custom_lm_class=allow_unsafe_lm_state)
             if sanitized_lm_state
             else None
         )
 
-        if "extended_signature" in state:  # legacy, up to and including 2.5, for CoT.
-            raise NotImplementedError("Loading extended_signature is no longer supported in DSPy 2.6+")
+        for name, value in state.items():
+            if name not in ("signature", "lm", "fields"):
+                setattr(self, name, value)
+        self.signature = restored_signature
+        self.fields = restored_fields
+        self.lm = restored_lm
 
         return self
 
