@@ -31,8 +31,9 @@ from dspy.lm15 import (
 class _ChatStream:
     """Map chunks with the bundled dialect while keeping part indices distinct."""
 
-    def __init__(self, request):
+    def __init__(self, request, provider=None):
         self.request = request
+        self.provider = provider
         self.dialect = OpenAIChatLM(api_key="conversion-only", transport=None)
         self.indices = {}
         self.started = False
@@ -97,8 +98,7 @@ class _ChatStream:
             self.request, SSEEvent(event=None, data=json.dumps(body)),
         ):
             if event.type == "error":
-                # The caller attaches the provider it resolved for this LiteLLM call.
-                raise error_from_event(event)
+                raise error_from_event(event, provider=self.provider)
             if event.type != "delta":
                 continue
             delta = event.delta
@@ -244,7 +244,7 @@ class LiteLLMEngine(_LiteLLMConfig):
         litellm = get_litellm(feature="LiteLLM engine streaming")
         with litellm_errors(model=request.model):
             source = litellm.completion(**data)
-        codec = _ChatStream(request)
+        codec = _ChatStream(request, provider=getattr(source, "custom_llm_provider", None))
         with closing_stream(source):
             iterator = iter(source)
             while True:
@@ -276,7 +276,7 @@ class AsyncLiteLLMEngine(_LiteLLMConfig):
         litellm = get_litellm(feature="LiteLLM engine streaming")
         with litellm_errors(model=request.model):
             source = await litellm.acompletion(**data)
-        codec = _ChatStream(request)
+        codec = _ChatStream(request, provider=getattr(source, "custom_llm_provider", None))
         async with aclosing_stream(source):
             iterator = source.__aiter__()
             while True:
