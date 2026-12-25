@@ -77,7 +77,7 @@ Standard keys (defined in `DEFAULT_CONFIG`):
 | `callbacks` | `[]` | Callback handlers fired around module calls. |
 | `track_usage` | `False` | Enable token-usage accounting. |
 | `num_threads` | `8` | Default thread count for `dspy.Parallel` / `Module.batch`. |
-| `async_max_workers` | `64` | Concurrency cap for `asyncify`. |
+| `async_max_workers` | `8` | Concurrency cap for `asyncify`. |
 | `max_errors` | `10` | Parallel-job error threshold before cancellation. |
 | `provide_traceback` | `False` | Include tracebacks in parallel error logs. |
 | `disable_history` | `False` | Skip recording call history on modules. |

@@ -60,8 +60,9 @@ In the code above, we call `dspy_program.acall`, the async entry point of every 
 limited by a thread pool. For your own `dspy.Module`, define `async def aforward(...)` to use `acall` the same way.
 
 If your program only has a sync `forward`, wrap it with `dspy.asyncify(dspy_program)` and await the result instead.
-This runs the program in a worker thread. At most `async_max_workers` (default 64) programs run at once; the next call
-waits until one of them returns. Set it with `dspy.configure(async_max_workers=...)`.
+This runs the program in a worker thread. At most `async_max_workers` (default 8) programs run at once; the next call
+waits until one of them returns, and DSPy logs a one-time warning when that happens. Set the limit with
+`dspy.configure(async_max_workers=...)`, keeping in mind that it also caps concurrent LM requests from these calls.
 
 ??? "Streaming, in DSPy 2.6.0+"
 
