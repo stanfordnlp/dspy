@@ -236,7 +236,7 @@ def test_optional_file_field():
     assert count_messages_with_file_pattern(lm.history[-1]["messages"]) == 0
 
 
-def test_save_load_file_signature(sample_text_file):
+def test_save_load_file_signature(sample_text_file, tmp_path):
     signature = "document: dspy.File -> summary: str"
     file_obj = dspy.File.from_path(sample_text_file)
     examples = [dspy.Example(document=file_obj, summary="Test summary")]
@@ -245,10 +245,10 @@ def test_save_load_file_signature(sample_text_file):
     optimizer = dspy.teleprompt.LabeledFewShot(k=1)
     compiled_predictor = optimizer.compile(student=predictor, trainset=examples, sample=False)
 
-    with tempfile.NamedTemporaryFile(mode="w+", delete=True, suffix=".json") as temp_file:
-        compiled_predictor.save(temp_file.name)
-        loaded_predictor = dspy.Predict(signature)
-        loaded_predictor.load(temp_file.name)
+    path = tmp_path / "program.json"
+    compiled_predictor.save(path)
+    loaded_predictor = dspy.Predict(signature)
+    loaded_predictor.load(path)
 
     loaded_predictor(document=dspy.File.from_file_id("file-test"))
     assert count_messages_with_file_pattern(lm.history[-1]["messages"]) == 2
