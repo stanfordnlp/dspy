@@ -531,6 +531,14 @@ def test_a_wheel_on_its_own_stands_for_its_modules(tmp_path):
         archive.writestr("_yamlish/__init__.py", "")
     assert dspy.Libraries([other]).specs == ("yamlish",)
 
+    # One whose import brings no code: you name its modules, before a model or an optimizer runs without knowing them.
+    empty = wheel(tmp_path, "flexempty", source="")
+    with zipfile.ZipFile(empty, "a") as archive:
+        archive.writestr("flexempty/rates.py", "RATE = 0.19\n")
+    with pytest.raises(ValueError, match=r"flexempty imports no code of its own\. Name the modules in it"):
+        dspy.Libraries([empty])
+    assert dspy.Libraries([empty, "flexempty.rates"]).specs == ("flexempty.rates",)
+
 
 def test_a_value_of_a_wheels_class_crosses_as_that_class(site, tmp_path):
     installed, _ = site
@@ -790,6 +798,10 @@ def test_a_projects_own_compiled_module_needs_a_wheel(site):
     importlib.invalidate_caches()
     with pytest.raises(sandbox_bundle.SandboxBundleError, match=r"always imports flexsite_fast\._core, compiled .*`pyodide build`"):
         sandbox_bundle._library_plan({}, ("flexsite_fast",))
+    # Named on its own too, though this environment has it: a local worker can import it.
+    with pytest.raises(sandbox_bundle.SandboxBundleError, match=r"flexsite_fast\._core cannot run in the Pyodide sandbox"):
+        sandbox_bundle._library_plan({}, ("flexsite_fast._core",))
+    assert libraries.missing(["flexsite_fast._core", "flexsite_fast._gone"]) == ["flexsite_fast._gone"]
 
 
 def test_the_reference_passes_over_a_name_that_fails_to_import(site):
