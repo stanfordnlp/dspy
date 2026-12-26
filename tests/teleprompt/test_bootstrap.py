@@ -21,6 +21,40 @@ trainset = [examples[0]]
 valset = [examples[1]]
 
 
+def test_later_rounds_use_fresh_rollouts_of_assigned_lms():
+    attempts = []
+
+    class Teacher(dspy.Module):
+        def __init__(self):
+            self.first = Predict("input -> output")
+            self.second = Predict("input -> output")
+
+        def forward(self, input):
+            first = self.first(input=input)
+            second = self.second(input=first.output)
+            attempts.append((self.first.lm, self.second.lm))
+            return second
+
+    student = Teacher()
+    student.set_lm(DummyLM([{"output": "wrong"}] * 6))
+    optimizer = BootstrapFewShot(metric=simple_metric, max_rounds=3)
+    with dspy.context(lm=None):
+        optimizer.compile(student, trainset=trainset)
+    assert [lm.kwargs["rollout_id"] for lm, _ in attempts[1:]] == [1, 2]
+    assert all(first is second for first, second in attempts)
+    assert optimizer.teacher.get_lm() is attempts[0][0]
+
+
+def test_teacher_settings_override_the_assigned_lm_only_during_bootstrapping():
+    student = Predict("input -> output")
+    student.lm = DummyLM([{"output": "wrong"}])
+    teacher_lm = DummyLM([{"output": "blue"}])
+    optimizer = BootstrapFewShot(metric=simple_metric, teacher_settings={"lm": teacher_lm})
+    compiled = optimizer.compile(student, trainset=trainset)
+    assert compiled.demos[0].augmented
+    assert optimizer.teacher(input="test").output == "wrong"
+
+
 def test_bootstrap_initialization():
     # Initialize BootstrapFewShot with a dummy metric and minimal setup
     bootstrap = BootstrapFewShot(metric=simple_metric, max_bootstrapped_demos=1, max_labeled_demos=1)
