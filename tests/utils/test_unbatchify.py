@@ -102,7 +102,11 @@ def test_unbatchify_honors_max_wait_time_under_trickling_input(monkeypatch):
         return simple_batch_processor(batch)
 
     # Patch only this module's clock and queue, not threading's real timeouts.
-    monkeypatch.setattr(unbatchify_module, "time", SimpleNamespace(time=lambda: clock.now, sleep=time.sleep))
+    monkeypatch.setattr(
+        unbatchify_module,
+        "time",
+        SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now, sleep=time.sleep),
+    )
     monkeypatch.setattr(unbatchify_module, "queue", SimpleNamespace(Queue=ScheduledQueue, Empty=queue.Empty))
 
     with Unbatchify(batch_fn=process, max_batch_size=10, max_wait_time=10.0) as unbatcher:
@@ -113,3 +117,44 @@ def test_unbatchify_honors_max_wait_time_under_trickling_input(monkeypatch):
     # The arrival at 16 belongs to the next window. Re-arming the full timeout
     # would instead include it in the first batch and flush that batch at 16.
     assert batches == [([1, 2], 10.0), ([3], 20.0)]
+
+
+def test_a_backward_clock_jump_does_not_extend_the_batch_window(monkeypatch):
+    """The remaining wait came from the wall clock, so a correction stretched it.
+
+    `remaining_time` is used as the queue timeout, and the loop compared against
+    `max_wait_time` through `time.time()`. A backward step made the elapsed time
+    negative, so the worker asked the queue to block for the jump's length instead
+    of the rest of the window.
+    """
+    requested_timeouts = []
+
+    class RecordingQueue(queue.Queue):
+        def get(self, block=True, timeout=None):
+            if not block:  # Preserve get_nowait() for shutdown cleanup.
+                return super().get(block=False)
+            requested_timeouts.append(timeout)
+            raise queue.Empty
+
+    state = SimpleNamespace(wall=100.0, monotonic=0.0)
+
+    def stepped_back_wall_clock():
+        state.wall -= 100.0
+        return state.wall
+
+    def monotonic():
+        state.monotonic += 0.1
+        return state.monotonic
+
+    monkeypatch.setattr(
+        unbatchify_module,
+        "time",
+        SimpleNamespace(time=stepped_back_wall_clock, monotonic=monotonic, sleep=lambda seconds: None),
+    )
+    monkeypatch.setattr(unbatchify_module, "queue", SimpleNamespace(Queue=RecordingQueue, Empty=queue.Empty))
+
+    with Unbatchify(batch_fn=simple_batch_processor, max_batch_size=10, max_wait_time=1.0):
+        time.sleep(0.05)  # let the worker take a few turns
+
+    assert requested_timeouts, "the worker never waited for input"
+    assert max(requested_timeouts) <= 1.0, f"blocked for {max(requested_timeouts)} s of a 1 s window"
