@@ -1,5 +1,6 @@
 """Usage tracking utilities for DSPy."""
 
+import copy
 from collections import defaultdict
 from contextlib import contextmanager
 from typing import Any, Generator, TypeGuard
@@ -21,7 +22,43 @@ class UsageTracker:
         #     ],
         # }
         # Providers can include arbitrary extra fields, not just token counts.
-        self.usage_data: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._usage_data: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+        # Usage inherited from the tracker this one was forked from, as (lm, entries, length) prefixes that
+        # are copied into `usage_data` only when it is first read. Entry lists are only ever appended to,
+        # so each prefix stays what it was at fork time.
+        self._inherited: list[tuple[str, list[dict[str, Any]], int]] = []
+
+    @property
+    def usage_data(self) -> defaultdict[str, list[dict[str, Any]]]:
+        if self._inherited:
+            prefixes = copy.deepcopy([(lm, entries[:length]) for lm, entries, length in self._inherited])
+            usage_data: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+            for lm, entries in prefixes:
+                usage_data[lm].extend(entries)
+            for lm, entries in self._usage_data.items():
+                usage_data[lm].extend(entries)
+            self._usage_data = usage_data
+            self._inherited = []
+        return self._usage_data
+
+    @usage_data.setter
+    def usage_data(self, value: defaultdict[str, list[dict[str, Any]]]) -> None:
+        self._usage_data = value
+        self._inherited = []
+
+    def _fork(self) -> "UsageTracker":
+        """Return an independent tracker that starts with a copy of this tracker's usage.
+
+        Equivalent to `copy.deepcopy(self)`, but the copy is made only if the new tracker's
+        `usage_data` is read, so recording usage in a forked tracker stays cheap.
+        """
+        forked = copy.copy(self)
+        forked._usage_data = defaultdict(list)
+        forked._inherited = [
+            *self._inherited,
+            *((lm, entries, len(entries)) for lm, entries in self._usage_data.items()),
+        ]
+        return forked
 
     def _flatten_usage_entry(self, usage_entry: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -69,7 +106,7 @@ class UsageTracker:
     def add_usage(self, lm: str, usage_entry: dict[str, Any]) -> None:
         """Add a usage entry to the tracker."""
         if len(usage_entry) > 0:
-            self.usage_data[lm].append(self._flatten_usage_entry(usage_entry))
+            self._usage_data[lm].append(self._flatten_usage_entry(usage_entry))
 
     def get_total_tokens(self) -> dict[str, dict[str, Any]]:
         """Calculate total tokens from all tracked usage."""
@@ -98,4 +135,4 @@ def track_usage() -> Generator[UsageTracker, None, None]:
         finally:
             if parent is not None:
                 for lm, entries in tracker.usage_data.items():
-                    parent.usage_data[lm].extend(entries)
+                    parent._usage_data[lm].extend(entries)

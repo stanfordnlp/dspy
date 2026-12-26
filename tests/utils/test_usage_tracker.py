@@ -396,6 +396,28 @@ def test_parallel_executor_with_usage_tracker():
     assert len(parent_tracker.usage_data) == 0
 
 
+def test_parallel_workers_start_from_parent_usage():
+    parent_tracker = UsageTracker()
+    parent_tracker.add_usage("openai/gpt-4o-mini", {"prompt_tokens": 1, "completion_tokens": 1})
+
+    def task(prompt_tokens):
+        dspy.settings.usage_tracker.add_usage("openai/gpt-4o-mini", {"prompt_tokens": prompt_tokens})
+        dspy.settings.usage_tracker.add_usage("openai/gpt-4o", {"prompt_tokens": 7})
+        return dspy.settings.usage_tracker.usage_data
+
+    with dspy.context(usage_tracker=parent_tracker):
+        results = dspy.Parallel(num_threads=2)([(task, {"prompt_tokens": 10}), (task, {"prompt_tokens": 20})])
+
+    for result, prompt_tokens in zip(results, [10, 20], strict=True):
+        assert list(result) == ["openai/gpt-4o-mini", "openai/gpt-4o"]
+        assert result["openai/gpt-4o-mini"] == [
+            {"prompt_tokens": 1, "completion_tokens": 1},
+            {"prompt_tokens": prompt_tokens},
+        ]
+        assert result["openai/gpt-4o"] == [{"prompt_tokens": 7}]
+    assert parent_tracker.usage_data == {"openai/gpt-4o-mini": [{"prompt_tokens": 1, "completion_tokens": 1}]}
+
+
 def test_non_numeric_usage_values_are_not_accumulated():
     """Non-count fields a provider reports in `usage` are kept, not concatenated or tallied."""
     tracker = UsageTracker()
