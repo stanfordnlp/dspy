@@ -20,7 +20,9 @@ import secrets
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
+from concurrent.futures import wait
 from os import PathLike
 from typing import Any, Callable, NoReturn
 
@@ -31,7 +33,7 @@ from dspy.primitives.code_interpreter import SIMPLE_TYPES, CodeExecutionError, C
 from dspy.primitives.deno_utils import deno_subprocess_env
 from dspy.primitives.sandbox_bundle import bundle_root, sandbox_cache_env_enabled
 from dspy.utils.callback import BaseCallback, with_callbacks
-from dspy.utils.syncify import run_async
+from dspy.utils.syncify import _run_in_thread, run_async
 
 __all__ = ["PythonInterpreter", "FinalOutput", "CodeExecutionError", "CodeInterpreterError"]
 
@@ -247,6 +249,8 @@ class PythonInterpreter:
         callbacks: list[BaseCallback] | None = None,
         sandbox_cache: bool | None = None,
         sandbox_packages: Sequence[str] = ("pillow",),
+        *,
+        execution_timeout: float | None = None,
     ) -> None:
         """
         Args:
@@ -273,9 +277,15 @@ class PythonInterpreter:
                    import them. The default, Pillow, is what ``dspy.Image.to_pil()`` needs. ``()`` leaves it out, for
                    a smaller bundle that starts a little faster; images still pass through the sandbox, and
                    ``to_pil()`` raises ``ImportError``. Each package makes the sandbox start a little slower.
+            execution_timeout: Maximum seconds for one execution, including host tool calls but not the sandbox's
+                   start. A timeout stops the sandbox, so its state is lost. Python cannot stop a running host
+                   function, so a tool that is still running finishes in a background thread, and its result is
+                   discarded. With a timeout, tools run in threads of their own. Defaults to no limit.
         """
         if isinstance(deno_command, dict):
             raise TypeError("deno_command must be a list of strings, not a dict")
+        if execution_timeout is not None and execution_timeout <= 0:
+            raise ValueError("execution_timeout must be positive or None")
 
         self.enable_read_paths = enable_read_paths or []
         self.enable_write_paths = enable_write_paths or []
@@ -359,6 +369,9 @@ class PythonInterpreter:
         self._handling_tool_call = False
         self._pending_large_vars = {}
         self._session_ended = False
+        self.execution_timeout = execution_timeout
+        self._deadline: float | None = None  # when the current execution must end
+        self._busy = False  # whether the sandbox still owes a response
 
     def provide_dspy(self) -> None:
         """Make ``import dspy`` work in the sandbox, with the host's dspy and Pyodide builds of its dependencies.
@@ -439,17 +452,30 @@ class PythonInterpreter:
     def _raise_terminal_error(self, message: str, cause: Exception | None = None) -> NoReturn:
         """End an unusable interpreter session and report its process/protocol failure."""
         self._session_ended = True
-        if self.deno_process is not None and self.deno_process.poll() is None:
+        process = self.deno_process  # another thread's shutdown() may clear it
+        if process is not None and process.poll() is None:
             try:
-                self.deno_process.terminate()
+                process.terminate()
             except ProcessLookupError:
                 pass
-            self.deno_process.wait()
+            process.wait()
 
         error = CodeInterpreterError(message)
         if cause is not None:
             raise error from cause
         raise error
+
+    def _within_limit(self, step: Callable[[], Any]) -> Any:
+        """Run one step of an execution, ending the session if it outlasts ``execution_timeout``."""
+        if self._deadline is None:
+            return step()
+        outcome = _run_in_thread(step)
+        if not wait([outcome], timeout=max(0, self._deadline - time.monotonic())).done:
+            self._raise_terminal_error(
+                f"Code exceeded the execution timeout of {self.execution_timeout:g} seconds; interpreter state was "
+                "lost. Create a new interpreter for a fresh session."
+            )
+        return outcome.result()
 
     def _write_message(self, message: str, context: str) -> None:
         try:
@@ -677,14 +703,15 @@ class PythonInterpreter:
 
     def _read_response_line(self, context: str) -> str:
         """Read one stdout line from Deno or raise a process-level error."""
-        response_line = self.deno_process.stdout.readline()
+        process = self.deno_process  # another thread's shutdown() may clear it
+        response_line = self._within_limit(process.stdout.readline)
         if response_line:
             return response_line.strip() or response_line
 
         diagnostic = f" (last sandbox diagnostic: {self._last_diagnostic})" if self._last_diagnostic else ""
-        exit_code = self.deno_process.poll()
+        exit_code = process.poll()
         if exit_code is not None:
-            stderr = self.deno_process.stderr.read() if self.deno_process.stderr else ""
+            stderr = process.stderr.read() if process.stderr else ""
             self._raise_terminal_error(f"Deno exited (code {exit_code}) {context}: {stderr}{diagnostic}")
         self._raise_terminal_error(f"No response {context}{diagnostic}")
 
@@ -729,6 +756,7 @@ class PythonInterpreter:
         """
         request_id = self._next_request_id()
         msg = _jsonrpc_request(method, params, request_id)
+        self._busy = True
         self._write_message(msg, context)
 
         skipped = 0
@@ -736,7 +764,7 @@ class PythonInterpreter:
             response_line = self._read_response_line(context)
             response = self._parse_response_line(response_line, context)
             if user_execution and response is not None and response.get("method") == "tool_call":
-                self._handle_tool_call(response)
+                self._within_limit(functools.partial(self._handle_tool_call, response))
                 continue
             if response is None or self._handle_out_of_band_message(response, context):
                 skipped += 1
@@ -749,6 +777,7 @@ class PythonInterpreter:
                 self._raise_terminal_error(
                     f"Response ID mismatch{suffix}: expected {request_id}, got {response.get('id')}"
                 )
+            self._busy = False
             return response
 
         self._raise_terminal_error(f"Too many skipped lines ({skipped}) {context}")
@@ -875,20 +904,25 @@ class PythonInterpreter:
         code: str,
         variables: dict[str, Any] | None = None,
     ) -> Any:
+        self._check_session_active()
         if self._handling_tool_call:
             raise CodeInterpreterError("PythonInterpreter cannot execute recursively from one of its tools.")
-        self._check_session_active()
         self._check_thread_ownership()
         variables = variables or {}
         code = self._inject_variables(code, variables)
         self._ensure_deno_process()
-        self._mount_files()
-        self._register_tools()
+        if self.execution_timeout is not None:
+            self._deadline = time.monotonic() + self.execution_timeout
+        try:
+            self._mount_files()
+            self._register_tools()
 
-        for name, value in self._pending_large_vars.items():
-            self._inject_large_var(name, value)
+            for name, value in self._pending_large_vars.items():
+                self._inject_large_var(name, value)
 
-        msg = self._exchange("execute", {"code": code}, "during execution", user_execution=True)
+            msg = self._exchange("execute", {"code": code}, "during execution", user_execution=True)
+        finally:
+            self._deadline = None
         if "result" in msg:
             result = msg["result"]
             if not isinstance(result, dict):
@@ -947,10 +981,11 @@ class PythonInterpreter:
 
     @with_callbacks
     def shutdown(self) -> None:
-        session_was_active = not self._session_ended
+        # A sandbox that still runs code would not read the request to stop.
+        can_ask = not self._session_ended and not self._busy
         self._session_ended = True
         if self.deno_process and self.deno_process.poll() is None:
-            if session_was_active:
+            if can_ask:
                 self.deno_process.stdin.write(_jsonrpc_notification("shutdown") + "\n")
                 self.deno_process.stdin.flush()
                 self.deno_process.stdin.close()

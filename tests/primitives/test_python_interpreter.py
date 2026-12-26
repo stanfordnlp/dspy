@@ -1159,6 +1159,74 @@ def test_shutdown_ends_session():
         interpreter.execute("1 + 1")
 
 
+def test_an_execution_timeout_ends_the_session():
+    interpreter = PythonInterpreter(execution_timeout=2)
+    assert interpreter.execute("import time\ntime.sleep(1.2)\nx = 41\nx") == 41
+    with pytest.raises(CodeExecutionError, match="ZeroDivisionError"):
+        interpreter.execute("time.sleep(1.2)\n1 / 0")  # the limit is per execution
+    process = interpreter.deno_process
+    started = time.monotonic()
+    with pytest.raises(CodeInterpreterError, match="exceeded the execution timeout of 2 seconds") as error:
+        interpreter.execute("while True: pass")
+    assert type(error.value) is CodeInterpreterError
+    assert 2 <= time.monotonic() - started < 10
+    assert process.poll() is not None
+    with pytest.raises(CodeInterpreterError, match="session has ended"):
+        interpreter.execute("x")
+    interpreter.shutdown()
+
+
+def test_an_execution_timeout_does_not_wait_for_a_blocked_tool():
+    release = threading.Event()
+    interpreter = PythonInterpreter(tools={"blocked": lambda: release.wait(30)}, execution_timeout=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(CodeInterpreterError, match="exceeded the execution timeout"):
+            interpreter.execute("blocked()")
+        assert time.monotonic() - started < 15
+    finally:
+        release.set()
+        interpreter.shutdown()
+
+
+def test_a_tool_timeout_is_not_an_execution_timeout():
+    def fail():
+        raise TimeoutError("the tool gave up")
+
+    with PythonInterpreter(tools={"fail": fail}, execution_timeout=30) as interpreter:
+        with pytest.raises(CodeExecutionError, match="the tool gave up"):
+            interpreter.execute("fail()")
+        assert interpreter.execute("40 + 2") == 42
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_an_execution_timeout_must_be_positive(timeout):
+    with pytest.raises(ValueError, match="must be positive"):
+        PythonInterpreter(execution_timeout=timeout)
+
+
+def test_shutdown_stops_running_code():
+    started = threading.Event()
+    interpreter = PythonInterpreter(tools={"started": started.set})
+    errors = []
+
+    def execute():
+        try:
+            interpreter.execute("started()\nwhile True: pass")
+        except CodeInterpreterError as e:
+            errors.append(e)
+
+    running = threading.Thread(target=execute, daemon=True)
+    running.start()
+    assert started.wait(60)
+    stopping = threading.Thread(target=interpreter.shutdown, daemon=True)
+    stopping.start()
+    stopping.join(10)
+    running.join(10)
+    assert not stopping.is_alive() and not running.is_alive()
+    assert len(errors) == 1
+
+
 def test_tool_all_positional_args(configure_pooled_interpreter):
     """Test that tools work when all arguments are passed positionally."""
 
