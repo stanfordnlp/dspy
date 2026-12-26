@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 import tqdm
 
 import dspy
+from dspy.primitives.example import _serialize
 from dspy.primitives.prediction import Prediction
 from dspy.utils.callback import with_callbacks
 from dspy.utils.parallelizer import ParallelExecutor
@@ -79,6 +80,8 @@ class Evaluate:
         max_errors: int | None = None,
         provide_traceback: bool | None = None,
         failure_score: float = 0.0,
+        timeout: float = 120,
+        straggler_limit: int = 3,
         save_as_csv: str | None = None,
         save_as_json: str | None = None,
         **kwargs,
@@ -95,6 +98,13 @@ class Evaluate:
                 stopping evaluation. If ``None``, inherits from ``dspy.settings.max_errors``.
             provide_traceback (Optional[bool]): Whether to provide traceback information during evaluation.
             failure_score (float): The default score to use if evaluation fails due to an exception.
+            timeout (float): Per-example straggler timeout, in seconds, passed to the underlying
+                parallel executor. When fewer than ``straggler_limit`` examples remain, any that
+                have been running for longer than ``timeout`` are resubmitted once. Set to ``0``
+                to disable straggler resubmission entirely, which is useful for long-running
+                evaluations whose examples legitimately exceed the default 120s. Defaults to 120.
+            straggler_limit (int): The maximum number of remaining examples for which straggler
+                resubmission is considered. Defaults to 3.
             save_as_csv (Optional[str]): The file name where the csv will be saved.
             save_as_json (Optional[str]): The file name where the json will be saved.
 
@@ -107,6 +117,8 @@ class Evaluate:
         self.max_errors = max_errors
         self.provide_traceback = provide_traceback
         self.failure_score = failure_score
+        self.timeout = timeout
+        self.straggler_limit = straggler_limit
         self.save_as_csv = save_as_csv
         self.save_as_json = save_as_json
 
@@ -168,6 +180,8 @@ class Evaluate:
             max_errors=(self.max_errors if self.max_errors is not None else dspy.settings.max_errors),
             provide_traceback=self.provide_traceback,
             compare_results=True,
+            timeout=self.timeout,
+            straggler_limit=self.straggler_limit,
         )
 
         def process_item(example):
@@ -178,16 +192,17 @@ class Evaluate:
         results = executor.execute(process_item, devset)
         assert len(devset) == len(results)
 
-        results = [((dspy.Prediction(), self.failure_score) if r is None else r) for r in results]
-        results = [(example, prediction, score) for example, (prediction, score) in zip(devset, results, strict=False)]
-        ncorrect, ntotal = sum(score for *_, score in results), len(devset)
+        results = [
+            (example, *result) if result is not None else (example, dspy.Prediction(), self.failure_score)
+            for example, result in zip(devset, results, strict=False)
+        ]
+        ncorrect, ntotal = sum(score for _, _, score in results), len(devset)
 
         logger.info(f"Average Metric: {ncorrect} / {ntotal} ({round(100 * ncorrect / ntotal, 1)}%)")
 
+        metric_name = metric.__name__ if isinstance(metric, types.FunctionType) else metric.__class__.__name__
         if display_table:
             if importlib.util.find_spec("pandas") is not None:
-                # Rename the 'correct' column to the name of the metric object
-                metric_name = metric.__name__ if isinstance(metric, types.FunctionType) else metric.__class__.__name__
                 # Construct a pandas DataFrame from the results
                 result_df = self._construct_result_table(results, metric_name)
 
@@ -196,31 +211,17 @@ class Evaluate:
                 logger.warning("Skipping table display since `pandas` is not installed.")
 
         if save_as_csv:
-            metric_name = (
-                metric.__name__
-                if isinstance(metric, types.FunctionType)
-                else metric.__class__.__name__
-            )
-            data = self._prepare_results_output(results, metric_name)
+            data = self._prepare_results_output(results, metric_name, json_mode=False)
 
             with open(save_as_csv, "w", newline="") as csvfile:
                 fieldnames = list(dict.fromkeys(key for row in data for key in row))
                 writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
 
                 writer.writeheader()
-                for row in data:
-                    writer.writerow(row)
+                writer.writerows(data)
         if save_as_json:
-            metric_name = (
-                metric.__name__
-                if isinstance(metric, types.FunctionType)
-                else metric.__class__.__name__
-            )
             data = self._prepare_results_output(results, metric_name)
-            with open(
-                    save_as_json,
-                    "w",
-            ) as f:
+            with open(save_as_json, "w") as f:
                 json.dump(data, f)
 
         return EvaluationResult(
@@ -230,16 +231,18 @@ class Evaluate:
 
     @staticmethod
     def _prepare_results_output(
-            results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str
+        results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str, *, json_mode: bool = True
     ):
-        return [
-            (
-                merge_dicts(example, prediction) | {metric_name: score}
-                if prediction_is_dictlike(prediction)
-                else example.toDict() | {"prediction": prediction, metric_name: score}
-            )
-            for example, prediction, score in results
-        ]
+        rows = []
+        for example, prediction, score in results:
+            dictlike = prediction_is_dictlike(prediction)
+            if json_mode:
+                example, prediction, score = _serialize((example, prediction, score), json_mode=True)
+            else:
+                example = example.toDict()
+            row = merge_dicts(example, prediction) if dictlike else example | {"prediction": prediction}
+            rows.append(row | {metric_name: score})
+        return rows
 
     def _construct_result_table(
         self, results: list[tuple["dspy.Example", "dspy.Example", Any]], metric_name: str
@@ -257,13 +260,13 @@ class Evaluate:
         """
         import pandas as pd
 
-        data = self._prepare_results_output(results, metric_name)
+        data = self._prepare_results_output(results, metric_name, json_mode=False)
 
         # Truncate every cell in the DataFrame (DataFrame.applymap was renamed to DataFrame.map in Pandas 2.1.0)
         result_df = pd.DataFrame(data)
         result_df = result_df.map(truncate_cell) if hasattr(result_df, "map") else result_df.applymap(truncate_cell)
 
-        return result_df.rename(columns={"correct": metric_name})
+        return result_df
 
     def _display_result_table(self, result_df: "pd.DataFrame", display_table: bool | int, metric_name: str):
         """

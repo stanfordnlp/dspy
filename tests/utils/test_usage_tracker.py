@@ -432,6 +432,25 @@ def test_non_numeric_usage_values_are_not_accumulated():
     }
 
 
+@pytest.mark.parametrize(
+    "first, second, expected",
+    [
+        (3, {"n": 2}, 3),
+        ({"n": 2}, 3, {"n": 2}),
+        (None, {"n": 2}, {"n": 2}),
+        ({"n": 2}, None, {"n": 2}),
+        (3, 4, 7),
+        ({"n": 2}, {"n": 3}, {"n": 5}),
+    ],
+)
+def test_merge_usage_values(first, second, expected):
+    tracker = UsageTracker()
+    for value in (first, second):
+        tracker.add_usage("model", {"extra": value, "prompt_tokens": 1})
+
+    assert tracker.get_total_tokens()["model"] == {"extra": expected, "prompt_tokens": 2}
+
+
 def test_non_numeric_usage_value_present_in_only_some_entries():
     """A field only some calls report must not raise when merged with the entries missing it."""
     tracker = UsageTracker()

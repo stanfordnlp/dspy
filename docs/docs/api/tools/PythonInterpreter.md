@@ -9,7 +9,7 @@ keeps Deno in the same Python environment as DSPy:
 pip install "dspy[deno]"
 ```
 
-The `deno` extra installs the official Deno Python distribution (`>=2.4.5,<3.0.0`). DSPy prefers that managed
+The `deno` extra installs the official Deno Python distribution (`>=2.9.9,<3.0.0`). DSPy prefers that managed
 binary when it is installed, so Python dependency locking also locks the Deno runtime. The extra provides binaries
 for macOS x86-64/arm64, glibc Linux x86-64/arm64, and Windows x86-64 and adds approximately 40–50 MiB to the
 environment.

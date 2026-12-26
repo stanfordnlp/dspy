@@ -129,11 +129,12 @@ class LocalProvider(Provider):
 
     @staticmethod
     def kill(lm: "LM", launch_kwargs: dict[str, Any] | None = None):
-        from sglang.utils import terminate_process
-
         if not hasattr(lm, "process"):
             logger.info("No running server to kill.")
             return
+
+        from sglang.utils import terminate_process
+
         # Ideally, the following happens atomically
         terminate_process(lm.process)
         lm.thread.join()

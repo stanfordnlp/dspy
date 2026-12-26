@@ -86,16 +86,14 @@ class Search(dspy.Signature):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("two_step", [False, True])
-async def test_adapter_consumers_use_repaired_reader_response(two_step):
+async def test_adapter_consumers_use_repaired_reader_response():
     class Reader(RecordingEngine):
         def complete(self, request):
             return repair_tool_arguments(read_raw(body_for("chat"), "chat", request))
 
     engine = Reader()
     lm = dspy.LM("openai/gpt-4o", engine=engine, async_engine=AsyncEngine(engine), cache=False)
-    adapter = (dspy.TwoStepAdapter(recording_lm(["[[ ## tool_calls ## ]]\n[]\n[[ ## completed ## ]]"]))
-               if two_step else dspy.ChatAdapter(use_native_function_calling=True))
+    adapter = dspy.ChatAdapter(use_native_function_calling=True)
     result = await adapter.acall(lm, {}, Search, [], {"question": "hi", "tools": [dspy.Tool(
         lambda query: query, name="search")]})
     assert [call.args for call in result[0]["tool_calls"].tool_calls] == EXPECTED

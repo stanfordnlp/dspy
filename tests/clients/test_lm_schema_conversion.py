@@ -191,6 +191,21 @@ def test_conflicting_token_limits_in_one_call_are_still_rejected():
         build_request(lm, "hello", {"max_tokens": 100, "max_completion_tokens": 200})
 
 
+def test_sampling_options_match_the_chat_reader():
+    lm = dspy.LM("openai/gpt-4o", temperature=0.2, max_tokens=256)
+    options = {"temperature": 0.0, "top_p": 0.9, "top_k": 3, "seed": 42}
+    prompt = dspy.adapters.Prompt((dspy.lm15.Message.user("hello"),), system="Be brief.")
+    expected = dspy.lm15.request_from_openai_chat({
+        "model": lm.model,
+        "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello"}],
+        "max_tokens": 256,
+        **options,
+    })
+    assert build_request(lm, prompt, options) == expected
+    with pytest.raises(TypeError, match="seed"):
+        build_request(lm, prompt, {**options, "seed": True})
+
+
 @pytest.mark.parametrize("model,options,field,expected", [
     ("openrouter/openai/gpt-5", {"reasoning_effort": "low"}, "reasoning", {"effort": "low"}),
     ("openrouter/openai/gpt-5", {"reasoning_effort": "none"}, "reasoning", {"enabled": False}),
