@@ -342,29 +342,25 @@ class InstructionProposer(ProposalFn):
         self.truncate_history_outputs = truncate_history_outputs
         self.adapter = adapter if adapter is not None else JSONAdapter()
 
-        # Static fields come first so provider-side prompt caching can reuse them across calls. Each
-        # prepend lands at index 0, so they are added in reverse order of their final position.
-        signature = ProposeInstruction
-        if self._length_limit_text():
-            signature = signature.prepend(
-                "length_limit", dspy.InputField(desc="Hard limit on the length of the new instruction."), str
+        # Static fields come first so provider-side prompt caching can reuse them across calls.
+        static_fields = {}
+        if self.skills:
+            static_fields["reference_skills"] = dspy.InputField(
+                desc="Trusted reference material chosen by the user. Draw on it when writing the new instruction."
             )
         if self.additional_instructions:
-            signature = signature.prepend(
-                "additional_instructions",
-                dspy.InputField(desc="Additional requirements from the user for the new instruction. Follow them."),
-                str,
+            static_fields["additional_instructions"] = dspy.InputField(
+                desc="Additional requirements from the user for the new instruction. Follow them."
             )
-        if self.skills:
-            signature = signature.prepend(
-                "reference_skills",
-                dspy.InputField(
-                    desc="Trusted reference material chosen by the user. Draw on it when writing the new instruction."
-                ),
-                str,
+        if self._length_limit_text():
+            static_fields["length_limit"] = dspy.InputField(desc="Hard limit on the length of the new instruction.")
+
+        signature = ProposeInstruction
+        if static_fields or self.base_instructions:
+            signature = dspy.Signature(
+                {**static_fields, **ProposeInstruction.fields},
+                self.base_instructions or ProposeInstruction.instructions,
             )
-        if self.base_instructions:
-            signature = signature.with_instructions(self.base_instructions)
 
         self.propose = dspy.Predict(signature)
         self.compress = dspy.Predict(CompressInstruction) if self._length_limit_text() else None
