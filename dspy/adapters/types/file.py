@@ -56,8 +56,7 @@ class File(Type):
                 raise TypeError(
                     f"File received {', '.join(overlap)} from both the positional source and keyword arguments"
                 )
-            normalized.update(data)
-            data = normalized
+            data = {**normalized, **data}
         super().__init__(**data)
 
     @pydantic.model_validator(mode="before")
@@ -69,11 +68,6 @@ class File(Type):
                 "file_id": values.file_id,
                 "filename": values.filename,
             }
-
-        if isinstance(values, dict):
-            if "file_data" in values or "file_id" in values or "filename" in values:
-                return values
-            raise ValueError("Value of `dspy.File` must contain at least one of: file_data, file_id, or filename")
 
         return encode_file_to_dict(values)
 
@@ -195,8 +189,7 @@ def encode_file_to_dict(file_input: Any) -> dict:
         if file_input.startswith("data:"):
             return {"file_data": file_input}
         raise ValueError(
-            f"String file inputs must be data URIs, received: {file_input}. "
-            "Load local files with File.from_path()."
+            f"String file inputs must be data URIs, received: {file_input}. Load local files with File.from_path()."
         )
 
     elif isinstance(file_input, bytes):

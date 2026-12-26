@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 from collections import defaultdict
 from copy import deepcopy
@@ -480,6 +481,16 @@ def test_invalid_function_call():
         tool(x="not an integer", y="hello")
 
 
+def test_tool_honors_updated_scalar_constraints():
+    tool = Tool(dummy_function)
+    tool(x=2)
+    with pytest.raises(ValueError, match="Arg x is invalid"):
+        tool(x=True)
+    tool.args["x"]["minimum"] = 3
+    with pytest.raises(ValueError, match="Arg x is invalid"):
+        tool(x=2)
+
+
 def test_parameter_desc():
     tool = Tool(dummy_function, arg_desc={"x": "The x parameter"})
     assert tool.args["x"]["description"] == "The x parameter"
@@ -682,12 +693,13 @@ async def test_async_concurrent_calls():
     assert results == [f"hello{i} {i}" for i in range(5)]
 
 
-@pytest.mark.filterwarnings("ignore::RuntimeWarning")
-def test_async_tool_call_in_sync_mode():
+def test_async_tool_call_in_sync_mode(recwarn):
     tool = Tool(async_dummy_function)
     with dspy.context(allow_tool_async_sync_conversion=False):
         with pytest.raises(ValueError, match=r".*acall.*allow_tool_async_sync_conversion.*"):
-            result = tool(x=1, y="hello")
+            tool(x=1, y="hello")
+        gc.collect()
+        assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
 
     with dspy.context(allow_tool_async_sync_conversion=True):
         result = tool(x=1, y="hello")

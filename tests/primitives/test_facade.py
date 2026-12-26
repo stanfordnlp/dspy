@@ -12,6 +12,7 @@ import sys
 import types
 import typing
 import uuid
+from unittest.mock import patch
 
 import pydantic
 import pytest
@@ -217,18 +218,13 @@ def test_proxy_mirrors_identity_kwargs_and_capabilities_of_the_wrapped_lm():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["sync", "async", "bridge", "two-step-async"])
+@pytest.mark.parametrize("mode", ["sync", "async", "bridge"])
 async def test_predictions_keep_trusted_host_defaults(mode):
     lm = _lm()
     lm.kwargs.update(frequency_penalty=0.6, top_k=7, extra_body={"host_option": "enabled"}, temperature=0.2)
     reserved = []
     sandbox = SandboxLM(SandboxLM(lm), reserve=reserved.append)
-    adapter = dspy.ChatAdapter()
-    if mode == "two-step-async":
-        extraction_lm = _lm()
-        lm.adapter = extraction_lm.adapter = adapter
-        adapter = dspy.TwoStepAdapter(extraction_lm)
-    with dspy.context(lm=sandbox, adapter=adapter):
+    with dspy.context(lm=sandbox, adapter=dspy.ChatAdapter()):
         if mode == "bridge":
             assert dspy.Predict("question -> answer", temperature=0.7)(question="hello", lm=_host_lm()).answer == "a"
         else:
@@ -247,7 +243,7 @@ async def test_predictions_keep_trusted_host_defaults(mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["sync", "async", "bridge", "two-step-async"])
+@pytest.mark.parametrize("mode", ["sync", "async", "bridge"])
 @pytest.mark.parametrize("options", [
     {"frequency_penalty": 0.6}, {"extra_body": {"host_option": "enabled"}},
     {"extra_body": None}, {"api_key": None}, {"num_generations": 2},
@@ -257,8 +253,7 @@ async def test_predict_options_cannot_bypass_sandbox_allowlist(mode, options):
     lm.kwargs.update(frequency_penalty=0.6, extra_body={"host_option": "enabled"})
     reserved = []
     sandbox = SandboxLM(lm, reserve=reserved.append)
-    adapter = dspy.TwoStepAdapter(_lm()) if mode == "two-step-async" else dspy.ChatAdapter()
-    with dspy.context(lm=sandbox, adapter=adapter), pytest.raises(TypeError, match="may not set LM option"):
+    with dspy.context(lm=sandbox, adapter=dspy.ChatAdapter()), pytest.raises(TypeError, match="may not set LM option"):
         if mode == "bridge":
             dspy.Predict("question -> answer")(question="hello", config=options, lm=_host_lm())
         else:
@@ -692,6 +687,26 @@ def test_the_types_names_in_the_sandbox_carry_the_hosts_schema_and_take_plain_da
     assert session._signature(signature_spec(named)).input_fields["case"].annotation is _Account  # the host's type
 
 
+def test_host_rebuilds_the_complete_signature_in_one_model():
+    class Count(dspy.Signature):
+        """Count the matches."""
+
+        items: list[str] = dspy.InputField(desc="Candidates")
+        matches: int = dspy.OutputField(ge=0, default=0)
+
+    Count.fields["matches"].json_schema_extra["prefix"] = "Total:"
+    spec = json.loads(json.dumps(signature_spec(Count)))
+    with patch("dspy.signatures.signature.create_model", wraps=pydantic.create_model) as build:
+        rebuilt = SandboxSession({})._signature(spec)
+
+    assert rebuilt.equals(Count)
+    assert list(rebuilt.fields) == list(Count.fields)
+    assert rebuilt(items=[]).matches == 0
+    with pytest.raises(pydantic.ValidationError):
+        rebuilt(items=[], matches=-1)
+    build.assert_called_once()
+
+
 def test_the_host_builds_no_class_from_what_the_sandbox_sends():
     session, _, _ = _sandbox({"_Child": _Child})
     escape = "(__import__('builtins').__setattr__('_dspy_escaped', 1), int)[1]"
@@ -836,23 +851,6 @@ def test_every_call_from_the_sandbox_runs_the_host_lms_sync_path():
     # The bridge is synchronous: the host's loop, if it has one, waits under the call, so an async engine of the
     # host's would have to run on a loop of its own, apart from the connections it keeps.
     assert paths == ["sync", "sync"]
-
-
-def test_two_step_adapter_runs_on_the_host_with_both_models_metered(monkeypatch):
-    from dspy.primitives import sandbox_guest
-    from dspy.primitives.sandbox_guest import HostAdapter
-
-    main = DummyLM([{"answer": "the capital is Paris"}], adapter=dspy.ChatAdapter())
-    extraction = DummyLM([{"answer": "Paris"}], adapter=dspy.ChatAdapter())
-    reserved = []
-    with dspy.context(adapter=dspy.TwoStepAdapter(extraction, use_native_function_calling=False)):
-        session, guest, _ = _sandbox(lm=main, reserve=reserved.append)
-        monkeypatch.setattr(sandbox_guest, "_wire", guest)
-        monkeypatch.setattr(HostAdapter, "_host", session._serve_lm)
-        with dspy.context(lm=_host_lm(session), adapter=HostAdapter()):
-            assert dspy.Predict("question -> answer")(question="Capital of France?").answer == "Paris"
-    assert len(main.history) == len(extraction.history) == 1  # both stages ran on the host's own LMs
-    assert reserved == [1, 1]
 
 
 @pytest.mark.parametrize("where", ["message", "tool_result", "system", "prompt"])

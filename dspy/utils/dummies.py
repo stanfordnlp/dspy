@@ -103,13 +103,7 @@ class DummyLM(BaseLM):
         # The reason why DummyLM needs an adapter is because it needs to know which output format to mimic.
         # Normally LMs should not have any knowledge of an adapter, because the output format is defined in the prompt.
         adapter = self.adapter if self.adapter is not None else _get_adapter()
-
-        # Try to use role="assistant" if the adapter supports it (like JSONAdapter)
-        try:
-            return adapter.format_field_with_value(fields_with_values, role="assistant")
-        except TypeError:
-            # Fallback for adapters that don't support role parameter (like ChatAdapter)
-            return adapter.format_field_with_value(fields_with_values)
+        return adapter.format_field_with_value(fields_with_values)
 
     def copy(self, **kwargs):
         from dspy.clients.engines.dummy_engine import AsyncDummyEngine, DummyEngine
