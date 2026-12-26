@@ -83,6 +83,7 @@ class DecisionAdapter:
     def _prepare(self, lm, signature, demos, inputs, lm_kwargs):
         from dspy.adapters.utils import get_field_description_string, serialize_for_json
         from dspy.predict.predict import serialize_object
+        from dspy.signatures import Signature
 
         if settings.send_stream is not None:
             raise NotImplementedError("Streaming decision evidence is not supported.")
@@ -131,17 +132,19 @@ class DecisionAdapter:
                 model=lm.model, messages=(message,),
                 config=Config(response_format=response_format, extensions={"questions": questions}),
             )
+        fields = copy.deepcopy(signature.fields)
         for name, kind in types.items():
-            signature = signature.with_updated_fields(
-                name, type_=evidence_type(kind), desc="\n" + json.dumps(questions[name], ensure_ascii=False, indent=2)
-            )
+            field = fields[name]
+            field.annotation = evidence_type(kind)
+            desc = "\n" + json.dumps(questions[name], ensure_ascii=False, indent=2)
+            field.json_schema_extra = {**field.json_schema_extra, "desc": desc}
+        instructions = signature.instructions
         # Labeled demonstrations need not contain distributions. Keep them as
         # task examples in the instructions, rather than fabricating evidence.
         if demos:
-            examples = [serialize_object({k: v for k, v in demo.items() if k in signature.fields}) for demo in demos]
-            signature = signature.with_instructions(
-                signature.instructions + "\n\nTask examples (labels or evidence):\n" + json.dumps(examples)
-            )
+            examples = [serialize_object({k: v for k, v in demo.items() if k in fields}) for demo in demos]
+            instructions += "\n\nTask examples (labels or evidence):\n" + json.dumps(examples)
+        signature = Signature(fields, instructions)
         return {"lm_kwargs": lm_kwargs, "signature": signature, "demos": [], "inputs": inputs}
 
     def _decode(self, completions):
