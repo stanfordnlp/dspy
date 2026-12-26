@@ -37,7 +37,7 @@ dspy still need its bundle (below): each process builds its own in a temporary d
 
 `provide_dspy()` lets sandboxed code `import dspy`. The sandbox gets the host's dspy source and its dependencies.
 A pure-Python dependency is copied from your environment if the packages it needs have the same versions in the
-sandbox. The others are Pyodide's builds. `dspy.Flex` and `dspy.RLM` call it on the interpreters they create. Such an interpreter starts from a
+sandbox. The others are Pyodide's builds, and so are the packages you list in `sandbox_packages`. `dspy.Flex` and `dspy.RLM` call it on the interpreters they create. Such an interpreter starts from a
 snapshot of one that has already imported dspy, which DSPy records once per dspy source, so it starts faster than a
 plain one. To start interpreters before they are needed, see [`InterpreterPool`](InterpreterPool.md).
 

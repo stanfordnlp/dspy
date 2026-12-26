@@ -392,8 +392,31 @@ def test_parallel_executor_with_usage_tracker():
     assert usage2["openai/gpt-4o-mini"]["prompt_tokens"] == 80
     assert usage2["openai/gpt-4o-mini"]["completion_tokens"] == 15
 
-    # Parent tracker should remain unchanged (workers have independent copies)
-    assert len(parent_tracker.usage_data) == 0
+    # The parent tracker gets the usage of both workers
+    assert parent_tracker.get_total_tokens()["openai/gpt-4o-mini"]["total_tokens"] == 155
+
+
+@pytest.mark.parametrize("num_threads", [1, 3])
+def test_track_usage_counts_calls_made_in_workers(num_threads):
+    seen = []
+
+    class Program(dspy.Module):
+        def forward(self, i):
+            dspy.settings.usage_tracker.add_usage("openai/gpt-4o-mini", {"total_tokens": 10})
+            seen.append(dspy.settings.usage_tracker.get_total_tokens()["openai/gpt-4o-mini"]["total_tokens"])
+            if i == 0:
+                raise ValueError("a failed item has used tokens too")
+            return dspy.Prediction()
+
+    program = Program()
+    devset = [dspy.Example(i=i).with_inputs("i") for i in range(4)]
+    evaluate = dspy.Evaluate(devset=devset, metric=lambda *_: 1, num_threads=num_threads, max_errors=9)
+    with dspy.track_usage() as tracker:
+        program(i=1)
+        evaluate(program)
+        program.batch(devset, num_threads=num_threads, max_errors=9)
+    assert tracker.get_total_tokens() == {"openai/gpt-4o-mini": {"total_tokens": 90}}
+    assert seen == [10] * 9  # each item sees its own usage only
 
 
 def test_non_numeric_usage_values_are_not_accumulated():

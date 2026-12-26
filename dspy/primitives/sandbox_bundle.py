@@ -143,7 +143,7 @@ def prepare_bundle(
             _check_wheels(_guarded(_pyodide_lock, deno_dir), wheels)
         if libraries or wheels:
             # Raised past _guarded too: a library the sandbox cannot have is a declaration to fix.
-            _library_plan(_guarded(_pyodide_lock, deno_dir), libraries, _provided(wheels))
+            _library_plan(_guarded(_pyodide_lock, deno_dir), libraries, _provided(wheels), packages)
         return _guarded(
             _prepare_bundle, tuple(deno_command), deno_dir, runner, root or bundle_root(), packages, libraries, wheels
         )
@@ -156,18 +156,21 @@ def prepare_libraries(
     libraries: tuple[str, ...],
     root: Path | None = None,
     wheels: tuple[Path, ...] = (),
+    packages: tuple[str, ...] = (),
 ) -> Path | None:
     """Return the archive of the source files of the user's own code that ``libraries`` (modules of this environment)
     reach, besides what the ``wheels`` install, building it in ``root`` (by default the cache) if it is missing, or
-    ``None`` if they reach none. Thread-safe."""
+    ``None`` if they reach none. ``packages`` are the bundle's (``prepare_bundle``). Thread-safe."""
+    packages = tuple(sorted({_normalize(name) for name in packages}))
     libraries = tuple(sorted(set(libraries)))
     provided = _provided(tuple(sorted({Path(wheel) for wheel in wheels})))
     with _lock:
-        _, _, sources = _library_plan(_guarded(_pyodide_lock, deno_dir), libraries, provided)  # raised past _guarded
+        # Raised past _guarded, as in prepare_bundle.
+        _, _, sources = _library_plan(_guarded(_pyodide_lock, deno_dir), libraries, provided, packages)
         if not sources:
             return None
         return _guarded(
-            _prepare_libraries, tuple(deno_command), deno_dir, runner, root or bundle_root(), libraries, provided
+            _prepare_libraries, tuple(deno_command), deno_dir, runner, root or bundle_root(), libraries, provided, packages
         )
 
 
@@ -265,9 +268,10 @@ def _prepare_libraries(
     root: Path,
     libraries: tuple[str, ...],
     provided: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (),
+    packages: tuple[str, ...] = (),
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    _, _, sources = _library_plan(_pyodide_lock(deno_dir), libraries, provided)
+    _, _, sources = _library_plan(_pyodide_lock(deno_dir), libraries, provided, packages)
     stamp = [_FORMAT, PYODIDE_VERSION, [(name, path.stat().st_size, path.stat().st_mtime_ns) for path, name in sources]]
     target = root / f"dspy-libraries-{hashlib.sha256(json.dumps(stamp).encode()).hexdigest()[:16]}.libs"
     if target.exists():
@@ -346,15 +350,15 @@ def _contents(
 ) -> tuple[list[str], list[tuple[Path, str]]]:
     """The Pyodide wheels and the files of this environment that make up the bundle, next to the ``given`` wheels."""
     lock, needed, files = _plan(deno_dir, packages)
-    if _planned_at.setdefault(deno_dir, _folder_times(files)) != _folder_times(files):
+    if _planned_at.setdefault((deno_dir, packages), _folder_times(files)) != _folder_times(files):
         # A file was added, removed or renamed in a folder the plan lists files from: list them again.
         _plan.cache_clear()
         lock, needed, files = _plan(deno_dir, packages)
-        _planned_at[deno_dir] = _folder_times(files)
+        _planned_at[deno_dir, packages] = _folder_times(files)
     more: list[str] = []
     provided = _provided(given)
     if libraries or provided:
-        more, added, _ = _library_plan(lock, libraries, provided)
+        more, added, _ = _library_plan(lock, libraries, provided, packages)
         listed = {arcname for _, arcname in files}
         needed = sorted({*needed, *more})
         files = files + [(path, arcname) for path, arcname in added if arcname not in listed]
@@ -371,7 +375,9 @@ def _contents(
             f"The sandbox already has {', '.join(clash)}, which dspy or the other libraries need: a wheel of it would "
             "replace that version. Leave the wheel out."
         )
-    _warn_of_versions(lock, [name for name in more if name not in copied])  # what the libraries' code meets
+    if more:  # what the libraries' code meets, except for the versions you asked for
+        requested = _with_depends(lock, list(packages))
+        _warn_of_versions(lock, [name for name in more if name not in copied and name not in requested])
     return [_fetch_wheel(root, lock[name], deno_dir) for name in needed], files
 
 
@@ -428,7 +434,7 @@ def _warn_of_versions(lock: dict, needed: list[str]) -> None:
 
 
 # The modification times of the folders each plan's files are in, when it was made.
-_planned_at: dict[str | None, list[int | None]] = {}
+_planned_at: dict[tuple[str | None, tuple[str, ...]], list[int | None]] = {}
 
 
 def _folder_times(files: list[tuple[Path, str]]) -> list[int | None]:
@@ -449,7 +455,7 @@ def _plan(deno_dir: str | None, packages: tuple[str, ...] = ()) -> tuple[dict, l
     files' folders change (see ``_contents``). The files' sizes and times are read on every call, so an edited file
     still makes a new bundle."""
     lock = _pyodide_lock(deno_dir)
-    origins: dict[str, tuple[str | None, bool]] = {}
+    origins = _requested(lock, packages)
     shipped, files = list(packages), []
     for dist in _distributions():
         origin, _ = _origin(dist.metadata["Name"], lock, origins)
@@ -459,6 +465,19 @@ def _plan(deno_dir: str | None, packages: tuple[str, ...] = ()) -> tuple[dict, l
             files += _files(dist) + _metadata_files(dist)
             shipped += _stdlib_parts(lock, dist.metadata["Name"])
     return lock, _with_depends(lock, shipped), files
+
+
+def _requested(lock: dict, packages: tuple[str, ...]) -> dict[str, tuple[str | None, bool]]:
+    """The ``_origin`` of the ``packages`` asked for by name, and of what they need: Pyodide's builds, even if this
+    environment has its own."""
+    origins: dict[str, tuple[str | None, bool]] = {}
+    for name in _with_depends(lock, list(packages)):
+        try:
+            same = lock[name].get("version") == metadata.version(name)
+        except metadata.PackageNotFoundError:  # not installed here: nothing to differ from
+            same = True
+        origins[name] = ("pyodide", same)
+    return origins
 
 
 def _stdlib_parts(lock: dict, name: str) -> list[str]:
@@ -518,7 +537,7 @@ def _with_depends(lock: dict, names: list[str]) -> list[str]:
 
 
 # What each set of libraries adds to a sandbox, with what it was made from, to tell when to make it again (``_made_from``).
-_library_plans: dict[tuple[tuple, tuple], tuple[tuple[list, list], tuple[list[str], list, list]]] = {}
+_library_plans: dict[tuple[tuple, tuple, tuple], tuple[tuple[list, list], tuple[list[str], list, list]]] = {}
 
 # How to have a compiled package Pyodide does not ship in the sandbox, for the errors that meet one.
 _BUILD_A_WHEEL = (
@@ -529,7 +548,10 @@ _BUILD_A_WHEEL = (
 
 
 def _library_plan(
-    lock: dict, libraries: tuple[str, ...], provided: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = ()
+    lock: dict,
+    libraries: tuple[str, ...],
+    provided: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (),
+    packages: tuple[str, ...] = (),
 ) -> tuple[list[str], list[tuple[Path, str]], list[tuple[Path, str]]]:
     """What the ``libraries`` (modules of this environment) add to a sandbox, going by what they reach
     (``dspy.primitives.libraries.reach``): to the bundle, the Pyodide packages and the files of this environment's
@@ -539,8 +561,9 @@ def _library_plan(
     that importing a library always imports (``bound``). Any other package one of them imports that it cannot have
     is left out, with a warning: the import may be an optional one. What the ``provided`` wheels
     install (``_provided``) is theirs: a module of one is not looked for here, and neither is its distribution. What
-    they require is added, as this environment or else Pyodide has it."""
-    key = (libraries, provided)
+    they require is added, as this environment or else Pyodide has it. The ``packages`` asked for are Pyodide's
+    (``_requested``)."""
+    key = (libraries, provided, packages)
     kept = _library_plans.get(key)
     if kept is not None and kept[0] == _made_from(kept[1]):
         return kept[1]
@@ -558,7 +581,7 @@ def _library_plan(
     sources, tops = _libraries.reach(here, wheel_tops)  # a copy here of what a wheel installs would replace it
     providers = _libraries.providers()
     own = {_normalize(dist.metadata["Name"]) for dist in _distributions()}  # in the bundle already
-    origins: dict[str, tuple[str | None, bool]] = dict.fromkeys(from_wheels, ("wheel", True))
+    origins = {**_requested(lock, packages), **dict.fromkeys(from_wheels, ("wheel", True))}
     shipped: list[str] = []
     files: list[tuple[Path, str]] = []
     left_out = {top for top in tops if "." in top}  # the project's own compiled modules, built for this Python
