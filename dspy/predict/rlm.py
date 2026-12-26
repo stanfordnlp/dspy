@@ -1149,6 +1149,9 @@ class RLM(Module):
                     return done.value
                 try:
                     resume, value = loop.send, predictor(**kwargs)
+                except StopIteration:
+                    # Throwing this into the generator would turn it into RuntimeError (PEP 479).
+                    raise
                 except BaseException as exc:
                     resume, value = loop.throw, exc
 

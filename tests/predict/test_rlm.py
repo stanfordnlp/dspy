@@ -703,18 +703,24 @@ class TestRLMInterpreterLifecycle:
         with pytest.raises(CodeInterpreterError, match="shutdown"):
             factory.instances[0].execute("print('closed')")
 
-    def test_factory_interpreter_is_shutdown_when_prediction_raises(self):
+    @pytest.mark.parametrize("max_iters", [1, 0], ids=["action", "extraction"])
+    @pytest.mark.parametrize("error_type", [ValueError, StopIteration])
+    def test_factory_interpreter_is_shutdown_when_prediction_raises(self, max_iters, error_type):
+        error = error_type("unexpected predictor failure")
+
         class RaisingPredictor:
             def __call__(self, **kwargs):
-                raise ValueError("unexpected predictor failure")
+                raise error
 
         factory = MockInterpreterFactory()
-        rlm = RLM("query -> answer", max_iters=1, interpreter_factory=factory)
+        rlm = RLM("query -> answer", max_iters=max_iters, interpreter_factory=factory)
         rlm.generate_action = RaisingPredictor()
+        rlm.extract = RaisingPredictor()
 
-        with pytest.raises(ValueError, match="unexpected predictor failure"):
+        with pytest.raises(error_type) as exc:
             rlm(query="test")
 
+        assert exc.value is error
         assert len(factory.instances) == 1
         with pytest.raises(CodeInterpreterError, match="shutdown"):
             factory.instances[0].execute("print('closed')")
