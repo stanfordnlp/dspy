@@ -11,9 +11,17 @@ if TYPE_CHECKING:
 
 def _to_examples(rows, fields, input_keys) -> list[dspy.Example]:
     examples = []
+    # Normalize any iterable of keys (tuple, list, pandas Index, generator)
+    # so the empty split is chosen reliably without calling bool() on it.
+    input_keys = tuple(input_keys) if input_keys is not None else ()
     for row in rows:
         keys = row.keys() if fields is None else fields
-        examples.append(dspy.Example({key: row[key] for key in keys}).with_inputs(*input_keys))
+        example = dspy.Example({key: row[key] for key in keys})
+        if input_keys:
+            example = example.with_inputs(*input_keys)
+        else:
+            example._input_keys = set()
+        examples.append(example)
     return examples
 
 
