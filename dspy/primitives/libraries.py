@@ -195,11 +195,20 @@ def wheel_changes(recorded: dict[str, str], wheels: Iterable[Path]) -> list[str]
 
 def _wheel_modules(wheel: Path, named: set[str]) -> list[str]:
     """The top-level modules that a wheel stands for: none if one of them is among those ``named``, else the one named
-    like its distribution, or else its public ones."""
+    like its distribution, or else its public ones. A package whose import brings no code is refused, as a project's
+    own is (``hollow``): neither a model nor an optimizer would learn what is in it."""
     name, tops, _ = wheel_contents(wheel)
     if named.intersection(tops):
         return []
-    return [top for top in tops if normalize(top) == name] or [top for top in tops if not top.startswith("_")]
+    modules = [top for top in tops if normalize(top) == name] or [top for top in tops if not top.startswith("_")]
+    with zipfile.ZipFile(wheel) as archive:
+        code = [name for name in archive.namelist() if name.endswith((".py", ".so"))]
+        for module in modules:
+            init = f"{module}/__init__.py"
+            others = any(name.startswith(f"{module}/") and name != init for name in code)
+            if others and (init not in code or _defines_nothing(zipfile.Path(archive, init))):
+                raise ValueError(f"{wheel.name}: {NAME_ITS_MODULES.format(module)}")
+    return modules
 
 
 def wheel_contents(wheel: Path) -> tuple[str, list[str], list[str]]:
@@ -413,10 +422,10 @@ def missing(modules: Iterable[str]) -> list[str]:
     known = providers()
     absent = []
     for module in modules:
-        top = module.split(".")[0]
-        installed, roots = _resolve(top, known)
-        always = top in sys.stdlib_module_names or top == "dspy"  # every interpreter has these
-        if not (installed or always or _exists(roots, module.split("."))):
+        parts = module.split(".")
+        installed, roots = _resolve(parts[0], known)
+        always = parts[0] in sys.stdlib_module_names or parts[0] == "dspy"  # every interpreter has these
+        if not (installed or always or _exists(roots, parts) or _compiled_file(roots, parts)):
             absent.append(module)
     return absent
 
@@ -444,7 +453,7 @@ def hollow(modules: Iterable[str]) -> list[str]:
     return out
 
 
-def _defines_nothing(path: Path) -> bool:
+def _defines_nothing(path: Path | zipfile.Path) -> bool:
     """Whether a source file has only comments, docstrings and private names, like ``__version__``."""
     try:
         body = ast.parse(path.read_bytes()).body
