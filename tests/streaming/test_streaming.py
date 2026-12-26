@@ -12,10 +12,40 @@ import dspy
 from dspy.adapters.types import Type
 from dspy.experimental import Citations, Document
 from dspy.streaming import StatusMessage, StatusMessageProvider, StreamResponse, streaming_response
+from dspy.streaming.messages import sync_send_to_stream
 from tests.test_utils.engines import patch_streaming
 
 # Recorded OpenAI-shaped fixtures are plain wire dictionaries, not SDK models.
 Delta = StreamingChoices = ModelResponseStream = dict
+
+
+@pytest.mark.anyio
+async def test_sync_send_preserves_context_inside_running_loop():
+    send, receive = anyio.create_memory_object_stream(1)
+
+    class TaggedStream:
+        async def send(self, message):
+            await send.send((dspy.settings.request_id, message))
+
+    with dspy.context(request_id="request-123"):
+        sync_send_to_stream(TaggedStream(), "hello")
+    assert receive.receive_nowait() == ("request-123", "hello")
+
+
+def test_streamify_uses_callbacks_from_each_call():
+    program = dspy.streamify(dspy.Predict("question -> answer"), async_streaming=False)
+    lm = dspy.utils.DummyLM([{"answer": "red"}, {"answer": "blue"}])
+    first, second = mock.Mock(), mock.Mock()
+    for callback in (first, second):
+        with dspy.context(lm=lm, callbacks=[callback]):
+            list(program(question="Name a color"))
+            assert dspy.settings.callbacks == [callback]
+
+    first.on_lm_start.assert_called_once()
+    second.on_lm_start.assert_called_once()
+
+    with dspy.context(lm=lm, callbacks=None):
+        assert isinstance(list(program(question="Name a color"))[-1], dspy.Prediction)
 
 
 @pytest.mark.anyio
@@ -387,6 +417,10 @@ async def test_streaming_handles_space_correctly():
         (["[[ ## answer", " ## ]]", "\nHow ", "are ", "you ", "doing?", "\n\n[[ ## completed ## ]]"], "How are you doing?"),
         (["[[ ## answer ## ]]\n", "How\n", "are you\n", "doing?", "\n\n[[ ## completed ## ]]"], "How\nare you\ndoing?"),
         (["[[ ## answer ## ]]\n", "How ", "are ", "you ", "doing?\n\n"], "How are you doing?"),
+        (["[[ ## answer ## ]]\n", "A [[wiki]] link", "\n[[ ## completed ## ]]"], "A [[wiki]] link"),
+        (["[[ ## answer ## ]]\n", "[[1, 2], [3, 4]]"], "[[1, 2], [3, 4]]"),
+        (["[[ ## answer ## ]]\n", "A [", "[wiki]] link\n[", "[ ## completed ## ]]"], "A [[wiki]] link"),
+        (["[[ ## answer ## ]]\n", "hello", "[[ ## completed ##]]"], "hello"),
     ],
 )
 async def test_streaming_strips_boundary_whitespace_regardless_of_chunking(parts, expected):

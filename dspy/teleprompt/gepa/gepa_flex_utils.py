@@ -253,6 +253,7 @@ def evaluate_with_trace(
     failure_score,
     callback_metadata,
     capture_traces,
+    timeout=120,
 ) -> EvaluationBatch:
     """Trace-capturing evaluation used when a flex submodule is present.
 
@@ -271,6 +272,7 @@ def evaluate_with_trace(
         failure_score=failure_score,
         format_failure_score=failure_score,
         callback_metadata=callback_metadata,
+        timeout=timeout,
     )
     outputs: list[Any] = [None] * len(batch)
     scores: list[float] = [failure_score] * len(batch)

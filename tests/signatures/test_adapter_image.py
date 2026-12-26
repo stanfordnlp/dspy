@@ -466,6 +466,17 @@ def test_image_repr():
     assert '"data": "' in str(pil_image)
 
 
+def test_image_repr_distinguishes_urls_from_data_uris():
+    url = "https://example.org/base64/image.png"
+    image = dspy.Image(url)
+    assert repr(image) == f"Image(url='{url}')"
+    assert repr(image) in repr(dspy.Example(photo=image))
+
+    embedded = dspy.Image("data:image/png;base64,YWJj")
+    assert repr(embedded) == "Image(url=data:image/png;base64,<IMAGE_BASE_64_ENCODED(4)>)"
+    assert repr(dspy.Image("data:image/png;base64")) == "Image(url='data:...')"
+
+
 def test_image_constructor_supports_positional_source_and_url_keyword():
     source = "https://example.com/dog.jpg"
 

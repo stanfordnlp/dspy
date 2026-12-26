@@ -44,12 +44,9 @@ class HotPotQA(Dataset):
         rng = random.Random(0)
         rng.shuffle(official_train)
 
-        self._train = official_train[: len(official_train) * 75 // 100]
-
-        if unofficial_dev:
-            self._dev = official_train[len(official_train) * 75 // 100 :]
-        else:
-            self._dev = None
+        boundary = len(official_train) * 75 // 100
+        self._train = official_train[:boundary]
+        self._dev = official_train[boundary:] if unofficial_dev else []
 
         for example in self._train:
             if keep_details == "dev_titles":

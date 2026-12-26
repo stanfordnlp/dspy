@@ -211,9 +211,9 @@ class Flex(Module, Parameter):
         if missing := sorted(set(state.get("required_tools", [])) - tools.keys()):
             raise ValueError(f"Missing Flex tools: {missing}. Supply them by name when constructing Flex.")
 
-        def load_lm(saved: dict[str, Any]) -> BaseLM:
+        def load_lm(saved: dict[str, Any]) -> Any:
             sanitized = _sanitize_lm_state(saved, allow_unsafe_lm_state)
-            return BaseLM.load_state(sanitized, allow_custom_lm_class=allow_unsafe_lm_state)
+            return BaseLM.load_state(sanitized, allow_custom_lm_class=allow_unsafe_lm_state) if sanitized else None
 
         lms = {name: entry for name, entry in self._flex_ctx.lms.items() if name in self._given_lms}
         for name, saved in state.get("lms", {}).items():
@@ -221,7 +221,7 @@ class Flex(Module, Parameter):
                 raise ValueError(f"The saved Flex has an LM named {name!r}, which is a tool here. Rename the tool.")
             if name not in lms:
                 lms[name] = (load_lm(saved["lm"]), saved["description"])
-        lm = load_lm(state["lm"]) if state.get("lm") else None
+        lm = load_lm(state.get("lm") or {})
 
         if module_src := state.get("module_src"):
             self._bind_code(module_src)

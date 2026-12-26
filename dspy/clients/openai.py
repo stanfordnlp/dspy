@@ -9,6 +9,18 @@ from dspy.utils.lazy_import import require
 openai = require("openai")
 
 
+def _retrieve_if_exists(retrieve, resource_id):
+    if resource_id is None:
+        return None
+
+    from openai import NotFoundError
+
+    try:
+        return retrieve(resource_id)
+    except NotFoundError:
+        return None
+
+
 class TrainingJobOpenAI(TrainingJob):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -17,8 +29,9 @@ class TrainingJobOpenAI(TrainingJob):
 
     def cancel(self):
         # Cancel the provider job
-        if OpenAIProvider.does_job_exist(self.provider_job_id):
-            status = self.status()
+        job = _retrieve_if_exists(OpenAIProvider._get_job, self.provider_job_id)
+        if job is not None:
+            status = OpenAIProvider._training_status(job)
             if OpenAIProvider.is_terminal_training_status(status):
                 err_msg = "Jobs that are complete cannot be canceled."
                 err_msg += f" Job with ID {self.provider_job_id} is done."
@@ -36,8 +49,7 @@ class TrainingJobOpenAI(TrainingJob):
         super().cancel()
 
     def status(self) -> TrainingStatus:
-        status = OpenAIProvider.get_training_status(self.provider_job_id)
-        return status
+        return OpenAIProvider.get_training_status(self.provider_job_id)
 
 
 class OpenAIProvider(Provider):
@@ -101,23 +113,11 @@ class OpenAIProvider(Provider):
 
     @staticmethod
     def does_job_exist(job_id: str) -> bool:
-        try:
-            # TODO(nit): This call may fail for other reasons. We should check
-            # the error message to ensure that the job does not exist.
-            openai.fine_tuning.jobs.retrieve(job_id)
-            return True
-        except Exception:
-            return False
+        return _retrieve_if_exists(OpenAIProvider._get_job, job_id) is not None
 
     @staticmethod
     def does_file_exist(file_id: str) -> bool:
-        try:
-            # TODO(nit): This call may fail for other reasons. We should check
-            # the error message to ensure that the file does not exist.
-            openai.files.retrieve(file_id)
-            return True
-        except Exception:
-            return False
+        return _retrieve_if_exists(openai.files.retrieve, file_id) is not None
 
     @staticmethod
     def is_terminal_training_status(status: TrainingStatus) -> bool:
@@ -128,30 +128,27 @@ class OpenAIProvider(Provider):
         ]
 
     @staticmethod
-    def get_training_status(job_id: str) -> TrainingStatus:
-        provider_status_to_training_status = {
+    def _training_status(provider_job) -> TrainingStatus:
+        if provider_job is None:
+            print("There is no active job.")
+            return TrainingStatus.not_started
+
+        return {
             "validating_files": TrainingStatus.pending,
             "queued": TrainingStatus.pending,
             "running": TrainingStatus.running,
             "succeeded": TrainingStatus.succeeded,
             "failed": TrainingStatus.failed,
             "cancelled": TrainingStatus.cancelled,
-        }
+        }[provider_job.status]
 
-        # Check if there is an active job
-        if job_id is None:
-            print("There is no active job.")
-            return TrainingStatus.not_started
+    @staticmethod
+    def _get_job(job_id):
+        return openai.fine_tuning.jobs.retrieve(job_id) if job_id is not None else None
 
-        err_msg = f"Job with ID {job_id} does not exist."
-        assert OpenAIProvider.does_job_exist(job_id), err_msg
-
-        # Retrieve the provider's job and report the status
-        provider_job = openai.fine_tuning.jobs.retrieve(job_id)
-        provider_status = provider_job.status
-        status = provider_status_to_training_status[provider_status]
-
-        return status
+    @staticmethod
+    def get_training_status(job_id: str) -> TrainingStatus:
+        return OpenAIProvider._training_status(OpenAIProvider._get_job(job_id))
 
     @staticmethod
     def validate_data_format(data_format: TrainDataFormat):
@@ -188,13 +185,12 @@ class OpenAIProvider(Provider):
         poll_frequency: int = 20,
     ):
         # Poll for the job until it is done
-        done = False
         cur_event_id = None
         reported_estimated_time = False
-        while not done:
+        while True:
+            remote_job = openai.fine_tuning.jobs.retrieve(job.provider_job_id)
             # Report estimated time if not already reported
             if not reported_estimated_time:
-                remote_job = openai.fine_tuning.jobs.retrieve(job.provider_job_id)
                 timestamp = remote_job.estimated_finish
                 if timestamp:
                     estimated_finish_dt = datetime.fromtimestamp(timestamp)
@@ -210,18 +206,17 @@ class OpenAIProvider(Provider):
                 print(f"[OpenAI Provider] {dt} {new_event.message}")
                 cur_event_id = new_event.id
 
-            # Sleep and update the flag
+            if OpenAIProvider.is_terminal_training_status(OpenAIProvider._training_status(remote_job)):
+                return
             time.sleep(poll_frequency)
-            done = OpenAIProvider.is_terminal_training_status(job.status())
 
     @staticmethod
     def get_trained_model(job):
-        status = job.status()
+        provider_job = OpenAIProvider._get_job(job.provider_job_id)
+        status = OpenAIProvider._training_status(provider_job)
         if status != TrainingStatus.succeeded:
             err_msg = f"Job status is {status}."
             err_msg += f" Must be {TrainingStatus.succeeded} to retrieve model."
             raise Exception(err_msg)
 
-        provider_job = openai.fine_tuning.jobs.retrieve(job.provider_job_id)
-        finetuned_model = provider_job.fine_tuned_model
-        return finetuned_model
+        return provider_job.fine_tuned_model
