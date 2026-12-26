@@ -97,6 +97,14 @@ jobs:
             python "$SCRIPT" run --python "$RUNNER_TEMP/head-venv/bin/python" --tests head/tests \
               --mode walltime --out "results/head-walltime-$round.json"
           done
+      - name: Measure retained memory
+        # Takes seconds, so it shares the walltime job instead of setting up another runner.
+        if: matrix.mode == 'walltime'
+        run: |
+          python "$SCRIPT" run --python "$RUNNER_TEMP/base-venv/bin/python" --tests head/tests \
+            --mode memory --out results/base-memory.json --allow-failures
+          python "$SCRIPT" run --python "$RUNNER_TEMP/head-venv/bin/python" --tests head/tests \
+            --mode memory --out results/head-memory.json
       - name: Save the measurements
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
