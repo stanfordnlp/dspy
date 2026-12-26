@@ -10,7 +10,7 @@ from typing import Any, get_args, get_origin
 
 from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.clients.base_lm import BaseLM
-from dspy.primitives.libraries import module_of
+from dspy.primitives.libraries import import_line, module_of
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
 
 
@@ -141,11 +141,7 @@ class FlexContext:
                 "it can't be an RLM's `sub_lm`."
             )
         if libraries:
-            listed = "\n".join(
-                f"  - from {module_of(spec)} import {spec.partition(':')[2].split('.')[0]}" if ":" in spec
-                else f"  - import {spec}"
-                for spec in libraries
-            )
+            listed = "\n".join(f"  - {import_line(spec)}" for spec in libraries)
             parts.append(
                 "Libraries the module may import, with an import at the top of the module. Use them for what they "
                 "do, and DSPy's modules for what needs a language model. Use only what each reference documents. "
