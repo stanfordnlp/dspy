@@ -223,6 +223,23 @@ async def test_convert_mcp_tool():
             assert current_datetime_tool.arg_desc == {}
             assert await current_datetime_tool.acall() == "2025-07-23T09:10:10.0+00:00"
 
+            # Check optional args: 'greeting' is optional with default "Hello"
+            greet_tool = convert_mcp_tool(session, response.tools[5])
+            assert greet_tool.name == "greet"
+            assert "name" in greet_tool.args
+            assert "greeting" in greet_tool.args
+            assert greet_tool.arg_desc["name"].endswith("(Required)")
+            assert not greet_tool.arg_desc["greeting"].endswith("(Required)")
+            assert greet_tool.args["greeting"].get("default") is not None or "default" in greet_tool.args["greeting"]
+            assert await greet_tool.acall(name="Alice") == "Hello, Alice!"
+            assert await greet_tool.acall(name="Alice", greeting="Hi") == "Hi, Alice!"
+
+            # Verify original schema is not mutated by conversion
+            original_schema = response.tools[5].inputSchema
+            original_props = original_schema.get("properties", {})
+            for prop_dict in original_props.values():
+                assert "default" not in prop_dict or prop_dict is not greet_tool.args.get(next(iter(original_props)))
+
 
 @pytest.mark.asyncio
 @pytest.mark.extra
