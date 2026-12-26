@@ -82,6 +82,36 @@ def test_format_nested_output_schema(benchmark, adapter_cls):
     assert "amenities" in str(prompt.system)
 
 
+def lookup(city: str) -> str:
+    """Look up facts about a city."""
+    return f"{city} is a city."
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native-tools", "text-tools"])
+def test_format_20_step_react_trajectory(benchmark, native):
+    # Each ReAct turn re-renders every earlier step; signature-only work must not repeat per step.
+    program = dspy.ReAct("question -> answer", tools=[lookup], max_iters=21)
+
+    def step(thought, name, args):
+        return {"next_thought": thought, "tool_calls": dspy.ToolCalls.from_dict_list([{"name": name, "args": args}])}
+
+    lm = dspy.utils.DummyLM(
+        [step(f"Step {i}.", "lookup", {"city": f"City {i}"}) for i in range(20)]
+        + [step("Done.", "submit", {"answer": "Paris"})]
+    )
+    with dspy.context(lm=lm, adapter=dspy.XMLAdapter()):
+        trajectory = program(question="What is the capital of France?").history
+    adapter = dspy.XMLAdapter(use_native_function_calling=native)
+    inputs = {
+        "question": "What is the capital of France?",
+        "history": trajectory,
+        "tools": list(program.tools.values()),
+        "turn_budget": "Turn 21 of 21.",
+    }
+    prompt = benchmark(adapter.format, program.react.signature, [], inputs)
+    assert len(prompt.messages) > 40
+
+
 COMPLETIONS = {
     dspy.ChatAdapter: "[[ ## answer ## ]]\nParis is the capital of France.\n\n[[ ## completed ## ]]",
     dspy.JSONAdapter: '{"answer": "Paris is the capital of France."}',
