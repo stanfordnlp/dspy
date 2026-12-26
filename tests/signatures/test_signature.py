@@ -79,6 +79,15 @@ def test_no_input_output2():
             input1: str = pydantic.Field()
 
 
+def test_field_name_shadowing_signaturemeta_property_raises_clear_error():
+    """A reserved field name should report the invalid declaration (issue #1710)."""
+    with pytest.raises(TypeError, match="must be declared with InputField or OutputField"):
+
+        class TestSignature(Signature):
+            instructions: str = InputField()
+            answer: str = OutputField()
+
+
 def test_all_fields_have_prefix():
     class TestSignature(Signature):
         input = InputField(prefix="Modified:")
