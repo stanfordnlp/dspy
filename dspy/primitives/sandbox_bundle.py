@@ -61,6 +61,7 @@ _FORMAT = 3
 # dspy's package data, as pyproject.toml's [tool.setuptools.package-data] declares it for builds, relative to the
 # package. A checkout outside a git work tree still bundles it, with its Python source.
 _DSPY_PACKAGE_DATA = (
+    "py.typed",
     "primitives/*.js",
     "clients/model_metadata/snapshot.json.gz",
     "clients/model_metadata/LICENSE",
