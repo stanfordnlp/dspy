@@ -2242,6 +2242,13 @@ def test_the_dspy_bundle_has_this_environments_package_where_pyodide_can_run_it(
         assert wheels == ["bare.whl", "core.whl", "fast.whl", "model.whl", "sqlite3.whl", "stale.whl"]
         assert sorted(name for _, name in files if name.endswith(".py")) == ["app.py", "helper.py"]
         assert caplog.text == ""  # no warning of dspy's own packages
+
+        # Asked for by name, helper is Pyodide's. app needs it, but Pyodide has no app, so it stays this environment's.
+        wheels, files = sandbox_bundle._contents(tmp_path, None, ("helper",))
+        assert wheels == ["bare.whl", "core.whl", "fast.whl", "helper.whl", "model.whl", "sqlite3.whl", "stale.whl"]
+        assert sorted(name for _, name in files if name.endswith(".py")) == ["app.py"]
+        # So is what a package asked for needs.
+        assert sandbox_bundle._contents(tmp_path, None, ("model",)) == (wheels, files)
     finally:
         sandbox_bundle._plan.cache_clear()
 

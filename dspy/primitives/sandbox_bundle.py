@@ -250,11 +250,11 @@ def _build(
 def _contents(root: Path, deno_dir: str | None, packages: tuple[str, ...]) -> tuple[list[str], list[tuple[Path, str]]]:
     """The Pyodide wheels and the files of this environment that make up the bundle."""
     lock, needed, files = _plan(deno_dir, packages)
-    if _planned_at.setdefault(deno_dir, _folder_times(files)) != _folder_times(files):
+    if _planned_at.setdefault((deno_dir, packages), _folder_times(files)) != _folder_times(files):
         # A file was added, removed or renamed in a folder the plan lists files from: list them again.
         _plan.cache_clear()
         lock, needed, files = _plan(deno_dir, packages)
-        _planned_at[deno_dir] = _folder_times(files)
+        _planned_at[deno_dir, packages] = _folder_times(files)
     # A package the bundle has from this environment, with its metadata, is installed: not from a wheel as well.
     copied = {
         _normalize(name.split("/")[0].removesuffix(".dist-info").rpartition("-")[0])
@@ -265,7 +265,7 @@ def _contents(root: Path, deno_dir: str | None, packages: tuple[str, ...]) -> tu
 
 
 # The modification times of the folders each plan's files are in, when it was made.
-_planned_at: dict[str | None, list[int | None]] = {}
+_planned_at: dict[tuple[str | None, tuple[str, ...]], list[int | None]] = {}
 
 
 def _folder_times(files: list[tuple[Path, str]]) -> list[int | None]:
@@ -286,7 +286,7 @@ def _plan(deno_dir: str | None, packages: tuple[str, ...] = ()) -> tuple[dict, l
     files' folders change (see ``_contents``). The files' sizes and times are read on every call, so an edited file
     still makes a new bundle."""
     lock = _pyodide_lock(deno_dir)
-    origins: dict[str, tuple[str | None, bool]] = {}
+    origins = _requested(lock, packages)
     shipped, files = list(packages), []
     for dist in _distributions():
         origin, _ = _origin(dist.metadata["Name"], lock, origins)
@@ -296,6 +296,19 @@ def _plan(deno_dir: str | None, packages: tuple[str, ...] = ()) -> tuple[dict, l
             files += _files(dist) + _metadata_files(dist)
             shipped += _stdlib_parts(lock, dist.metadata["Name"])
     return lock, _with_depends(lock, shipped), files
+
+
+def _requested(lock: dict, packages: tuple[str, ...]) -> dict[str, tuple[str | None, bool]]:
+    """The ``_origin`` of the ``packages`` asked for by name, and of what they need: Pyodide's builds, even if this
+    environment has its own."""
+    origins: dict[str, tuple[str | None, bool]] = {}
+    for name in _with_depends(lock, list(packages)):
+        try:
+            same = lock[name].get("version") == metadata.version(name)
+        except metadata.PackageNotFoundError:  # not installed here: nothing to differ from
+            same = True
+        origins[name] = ("pyodide", same)
+    return origins
 
 
 def _stdlib_parts(lock: dict, name: str) -> list[str]:
