@@ -240,8 +240,14 @@ class Evaluate:
                 example, prediction, score = _serialize((example, prediction, score), json_mode=True)
             else:
                 example = example.toDict()
-            row = merge_dicts(example, prediction) if dictlike else example | {"prediction": prediction}
-            rows.append(row | {metric_name: score})
+            if dictlike:
+                row = merge_dicts(example, prediction, reserved_keys=(metric_name,))
+            else:
+                row = merge_dicts(example, {}, reserved_keys=("prediction", metric_name))
+                prediction_key = _allocate_non_colliding_key("prediction", set(row) | {metric_name})
+                row[prediction_key] = prediction
+            row[metric_name] = score
+            rows.append(row)
         return rows
 
     def _construct_result_table(
@@ -310,27 +316,71 @@ def prediction_is_dictlike(prediction):
     return hasattr(prediction, "items") and callable(prediction.items)
 
 
-def merge_dicts(d1, d2) -> dict:
-    # Convert to dict if objects have toDict method (e.g., Example objects)
-    if hasattr(d1, "toDict"):
-        d1 = d1.toDict()
-    if hasattr(d2, "toDict"):
-        d2 = d2.toDict()
+def _allocate_non_colliding_key(base_key: str, claimed_keys: set[str]) -> str:
+    if base_key not in claimed_keys:
+        claimed_keys.add(base_key)
+        return base_key
 
-    merged = {}
-    for k, v in d1.items():
-        if k in d2:
-            merged[f"example_{k}"] = v
-        else:
-            merged[k] = v
+    suffix = 2
+    while f"{base_key}_{suffix}" in claimed_keys:
+        suffix += 1
+    output_key = f"{base_key}_{suffix}"
+    claimed_keys.add(output_key)
+    return output_key
 
-    for k, v in d2.items():
-        if k in d1:
-            merged[f"pred_{k}"] = v
-        else:
-            merged[k] = v
 
-    return merged
+def merge_dicts(d1, d2, *, reserved_keys: tuple[str, ...] | set[str] = ()) -> dict:
+    # Convert to dict if objects have toDict method (e.g., Example objects), or via items()
+    # for custom dictlike predictions that may not define keys().
+    d1 = d1.toDict() if hasattr(d1, "toDict") else dict(d1.items())
+    d2 = d2.toDict() if hasattr(d2, "toDict") else dict(d2.items())
+
+    reserved = set(reserved_keys)
+    shared_keys = d1.keys() & d2.keys()
+    unprefixed_keys = d1.keys() ^ d2.keys()
+    sources = (("example", d1), ("pred", d2))
+
+    # Reserve unprefixed, explicit reserved, and non-colliding prefixed names before
+    # allocating suffixes so field insertion order never decides which value keeps a name.
+    unmovable_keys = unprefixed_keys | reserved
+    claimed_keys = set(unmovable_keys)
+    for prefix, _ in sources:
+        for key in shared_keys:
+            prefixed = f"{prefix}_{key}"
+            if prefixed not in unmovable_keys:
+                claimed_keys.add(prefixed)
+
+    # Pre-assign colliding keys in a canonical order (unshared reserved fields first,
+    # then shared-prefix collisions, sorted by source and key) so dict insertion order
+    # cannot swap suffix numbers across rows.
+    output_keys: dict[tuple[str, str], str] = {}
+    unshared_reserved: list[tuple[int, str, str]] = []
+    shared_collisions: list[tuple[int, str, str, str]] = []
+
+    for source_idx, (prefix, fields) in enumerate(sources):
+        for key in fields:
+            if key in shared_keys:
+                candidate = f"{prefix}_{key}"
+                if candidate in unmovable_keys:
+                    shared_collisions.append((source_idx, prefix, key, candidate))
+                else:
+                    output_keys[(prefix, key)] = candidate
+            elif key in reserved:
+                unshared_reserved.append((source_idx, prefix, key))
+            else:
+                output_keys[(prefix, key)] = key
+
+    for _, prefix, key in sorted(unshared_reserved, key=lambda item: (item[0], item[2])):
+        output_keys[(prefix, key)] = _allocate_non_colliding_key(key, claimed_keys)
+
+    for _, prefix, key, candidate in sorted(shared_collisions, key=lambda item: (item[0], item[2])):
+        output_keys[(prefix, key)] = _allocate_non_colliding_key(candidate, claimed_keys)
+
+    return {
+        output_keys[(prefix, key)]: value
+        for prefix, fields in sources
+        for key, value in fields.items()
+    }
 
 
 def truncate_cell(content) -> str:
