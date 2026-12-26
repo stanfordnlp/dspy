@@ -1,6 +1,7 @@
 import copy
 import inspect
 import logging
+import math
 import os
 import pickle
 import threading
@@ -17,7 +18,12 @@ logger = logging.getLogger(__name__)
 
 
 def _transform_value(value):
-    if isinstance(value, type) and issubclass(value, pydantic.BaseModel):
+    if isinstance(value, float) and not math.isfinite(value):
+        # dumps() writes non-finite floats as null, the way orjson did, so a request
+        # holding inf, -inf or nan would otherwise share a cache key with the same
+        # request holding None. The callable can tell them apart, so the key must too.
+        return {"__non_finite_float__": repr(value)}
+    elif isinstance(value, type) and issubclass(value, pydantic.BaseModel):
         return value.model_json_schema()
     elif isinstance(value, pydantic.BaseModel):
         return value.model_dump(mode="json")
@@ -28,6 +34,8 @@ def _transform_value(value):
             return f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
     elif isinstance(value, dict):
         return {k: _transform_value(v) for k, v in value.items()}
+    elif isinstance(value, (list, tuple)):
+        return [_transform_value(v) for v in value]
     else:
         return value
 
