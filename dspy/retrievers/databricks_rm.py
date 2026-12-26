@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import Any
@@ -10,6 +11,7 @@ import dspy
 from dspy.primitives.prediction import Prediction
 
 _databricks_sdk_installed = find_spec("databricks.sdk") is not None
+_databricks_client_lock = threading.Lock()
 
 
 @dataclass
@@ -323,8 +325,71 @@ class DatabricksRM(dspy.Retrieve):
                 extra_columns=[self._get_extra_columns(item) for item in sorted_docs],
             )
 
-    @staticmethod
+    def __getstate__(self) -> dict[str, Any]:
+        # The cached SDK client and HTTP sessions hold sockets and locks; copies rebuild their own.
+        state = self.__dict__.copy()
+        state.pop("_databricks_client", None)
+        state.pop("_requests_sessions", None)
+        return state
+
+    def _get_databricks_client(
+        self,
+        databricks_token: str | None,
+        databricks_endpoint: str | None,
+        databricks_client_id: str | None,
+        databricks_client_secret: str | None,
+    ) -> Any:
+        """Return a Databricks WorkspaceClient for these credentials, built once and reused.
+
+        Building a client resolves authentication over the network (workspace config, OAuth
+        discovery and token exchange), so it is cached until the credentials change. The client is
+        shared across threads: the SDK locks token refresh and pools connections thread-safely.
+        """
+        key = (databricks_token, databricks_endpoint, databricks_client_id, databricks_client_secret)
+        cached = self.__dict__.get("_databricks_client")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        with _databricks_client_lock:
+            cached = self.__dict__.get("_databricks_client")
+            if cached is not None and cached[0] == key:
+                return cached[1]
+
+            from databricks.sdk import WorkspaceClient
+
+            if databricks_client_secret and databricks_client_id:
+                # Use client ID and secret for authentication if they are provided
+                databricks_client = WorkspaceClient(
+                    host=databricks_endpoint,
+                    client_id=databricks_client_id,
+                    client_secret=databricks_client_secret,
+                )
+                print("Creating Databricks workspace client using service principal authentication.")
+
+            else:
+                # Fallback for token-based authentication
+                databricks_client = WorkspaceClient(
+                    host=databricks_endpoint,
+                    token=databricks_token,
+                )
+                print("Creating Databricks workspace client using token authentication.")
+
+            self._databricks_client = (key, databricks_client)
+            return databricks_client
+
+    def _get_requests_session(self) -> requests.Session:
+        """Return this thread's HTTP session for this retriever, so queries reuse connections."""
+        sessions = self.__dict__.get("_requests_sessions")
+        if sessions is None:
+            with _databricks_client_lock:
+                sessions = self.__dict__.setdefault("_requests_sessions", threading.local())
+        session = getattr(sessions, "session", None)
+        if session is None:
+            session = sessions.session = requests.Session()
+        return session
+
     def _query_via_databricks_sdk(
+        self,
         index_name: str,
         k: int,
         columns: list[str],
@@ -363,28 +428,12 @@ class DatabricksRM(dspy.Retrieve):
             dict[str, Any]: Parsed JSON response from the Databricks Vector Search Index query.
         """
 
-        from databricks.sdk import WorkspaceClient
-
         if (query_text, query_vector).count(None) != 1:
             raise ValueError("Exactly one of query_text or query_vector must be specified.")
 
-        if databricks_client_secret and databricks_client_id:
-            # Use client ID and secret for authentication if they are provided
-            databricks_client = WorkspaceClient(
-                host=databricks_endpoint,
-                client_id=databricks_client_id,
-                client_secret=databricks_client_secret,
-            )
-            print("Creating Databricks workspace client using service principal authentication.")
-
-        else:
-            # Fallback for token-based authentication
-            databricks_client = WorkspaceClient(
-                host=databricks_endpoint,
-                token=databricks_token,
-            )
-            print("Creating Databricks workspace client using token authentication.")
-
+        databricks_client = self._get_databricks_client(
+            databricks_token, databricks_endpoint, databricks_client_id, databricks_client_secret
+        )
         return databricks_client.vector_search_indexes.query_index(
             index_name=index_name,
             query_type=query_type,
@@ -395,8 +444,8 @@ class DatabricksRM(dspy.Retrieve):
             num_results=k,
         ).as_dict()
 
-    @staticmethod
     def _query_via_requests(
+        self,
         index_name: str,
         k: int,
         columns: list[str],
@@ -443,7 +492,7 @@ class DatabricksRM(dspy.Retrieve):
             payload["query_text"] = query_text
         elif query_vector is not None:
             payload["query_vector"] = query_vector
-        response = requests.post(
+        response = self._get_requests_session().post(
             f"{databricks_endpoint}/api/2.0/vector-search/indexes/{index_name}/query",
             json=payload,
             headers=headers,
