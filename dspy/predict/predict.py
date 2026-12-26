@@ -5,15 +5,15 @@ import types
 from contextlib import nullcontext
 from typing import Any, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 
 from dspy.adapters.decision import resolve_adapter
 from dspy.adapters.decision_state import DecisionState
 from dspy.adapters.utils import _get_adapter, annotation_allows_none
 from dspy.clients.base_lm import BaseLM
-from dspy.dsp.utils.settings import settings
+from dspy.dsp.utils.settings import _extend_trace, settings
 from dspy.predict.parameter import Parameter
+from dspy.primitives.example import _serialize
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
 from dspy.signatures.signature import Signature, ensure_signature
@@ -76,18 +76,13 @@ class Predict(Module, Parameter):
         state_keys = ["traces", "train"]
         state = {k: getattr(self, k) for k in state_keys}
 
-        state["demos"] = []
-        for demo in self.demos:
-            demo = demo.copy()
-
-            for field in demo:
-                # FIXME: Saving BaseModels as strings in examples doesn't matter because you never re-access as an object
-                demo[field] = serialize_object(demo[field])
-
-            if isinstance(demo, dict) or not json_mode:
-                state["demos"].append(demo)
-            else:
-                state["demos"].append(demo.toDict())
+        if json_mode:
+            state["demos"] = [_serialize(demo, json_mode=True) for demo in self.demos]
+        else:
+            state["demos"] = [demo.copy() for demo in self.demos]
+            for demo in state["demos"]:
+                for field in demo:
+                    demo[field] = serialize_object(demo[field])
 
         state["signature"] = self.signature.dump_state()
         if self.fields:
@@ -107,26 +102,25 @@ class Predict(Module, Parameter):
         Returns:
             Self to allow method chaining.
         """
+        if "extended_signature" in state:  # legacy, up to and including 2.5, for CoT.
+            raise NotImplementedError("Loading extended_signature is no longer supported in DSPy 2.6+")
+
         restored_signature = self.signature.load_state(state["signature"])
         restored_fields = copy.deepcopy(state.get("fields", {}))
         DecisionState(restored_signature, restored_fields)
-        excluded_keys = ["signature", "extended_signature", "lm", "fields"]
-        for name, value in state.items():
-            # `excluded_keys` are fields that go through special handling.
-            if name not in excluded_keys:
-                setattr(self, name, value)
-
-        self.signature = restored_signature
-        self.fields = restored_fields
         sanitized_lm_state = _sanitize_lm_state(state["lm"], allow_unsafe_lm_state) if state["lm"] else None
-        self.lm = (
+        restored_lm = (
             BaseLM.load_state(sanitized_lm_state, allow_custom_lm_class=allow_unsafe_lm_state)
             if sanitized_lm_state
             else None
         )
 
-        if "extended_signature" in state:  # legacy, up to and including 2.5, for CoT.
-            raise NotImplementedError("Loading extended_signature is no longer supported in DSPy 2.6+")
+        for name, value in state.items():
+            if name not in ("signature", "lm", "fields"):
+                setattr(self, name, value)
+        self.signature = restored_signature
+        self.fields = restored_fields
+        self.lm = restored_lm
 
         return self
 
@@ -239,14 +233,10 @@ class Predict(Module, Parameter):
 
     def _forward_postprocess(self, completions, signature, inputs):
         pred = Prediction.from_completions(completions, signature=signature)
-        trace = settings.trace
-        limit = settings.max_trace_size
-        if inputs.get("_trace", True) and trace is not None and limit > 0:
-            if len(trace) >= limit:
-                trace.pop(0)
+        if inputs.get("_trace", True) and settings.trace is not None:
             recorded = inputs.copy()
             recorded.pop("_trace", None)
-            trace.append((self, recorded, pred))
+            _extend_trace([(self, recorded, pred)])
         return pred
 
     def _stream_context(self):
@@ -387,23 +377,10 @@ def _check_type(value: Any, expected: type) -> bool:
 
     return False
 
+
 def serialize_object(obj):
-    """
-    Recursively serialize a given object into a JSON-compatible format.
-    Supports Pydantic models, lists, dicts, and primitive types.
-    """
-    if isinstance(obj, BaseModel):
-        # Use model_dump with mode="json" to ensure all fields (including HttpUrl, datetime, etc.)
-        # are converted to JSON-serializable types (strings)
-        return obj.model_dump(mode="json")
-    elif isinstance(obj, list):
-        return [serialize_object(item) for item in obj]
-    elif isinstance(obj, tuple):
-        return tuple(serialize_object(item) for item in obj)
-    elif isinstance(obj, dict):
-        return {key: serialize_object(value) for key, value in obj.items()}
-    else:
-        return obj
+    """Serialize Pydantic models in containers without converting examples."""
+    return _serialize(obj, json_mode=True, convert_examples=False)
 
 
 # # TODO: FIXME: Hmm, I guess expected behavior is that contexts can
