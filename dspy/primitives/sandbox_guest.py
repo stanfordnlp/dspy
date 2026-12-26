@@ -33,6 +33,7 @@ import importlib
 import inspect
 import json
 import math
+import re
 import secrets
 import sys
 import uuid
@@ -90,6 +91,9 @@ class Wire:
     when it comes back unchanged.
     """
 
+    # The text of a value that has no JSON form.
+    text: Callable[[Any], str] = str
+
     def encode(self, value: Any) -> Any:
         if isinstance(value, enum.Enum):  # before int and str, which some enums are
             return self.encode_enum(value)
@@ -121,7 +125,7 @@ class Wire:
             return {TAG: "timedelta", "days": value.days, "seconds": value.seconds, "microseconds": value.microseconds}
         if isinstance(value, (decimal.Decimal, uuid.UUID)):
             return {TAG: "decimal" if isinstance(value, decimal.Decimal) else "uuid", "value": str(value)}
-        return self.encode(pydantic_core.to_jsonable_python(value, by_alias=False, round_trip=True, fallback=str))
+        return self.encode(pydantic_core.to_jsonable_python(value, by_alias=False, round_trip=True, fallback=self.text))
 
     def decode(self, data: Any) -> Any:
         if isinstance(data, list):
@@ -721,16 +725,28 @@ def bind(namespace: dict[str, Any]) -> None:
     # RLM's own host functions take JSON from the interpreter: each value goes in the wire form, marked with this
     # session so the host reads back only what was encoded (``read_wire``), never plain JSON that looks like a tagged
     # value. SUBMIT's values, and llm_query's prompts, whose lists may hold images.
+    prompts = copy.copy(wire)
+    prompts.text = _readable_text
     for name in _WIRE_CALLS:
         function = namespace.get(name)
         if callable(function) and not isinstance(function, HostTool) and not getattr(function, "__dspy_wire__", False):
-            namespace[name] = _wire_call(function, wire, spec["session"])
+            namespace[name] = _wire_call(function, wire if name == "SUBMIT" else prompts, spec["session"])
     for name, value in TYPING_NAMES.items():
         namespace.setdefault(name, value)
     namespace.update(namespace["__dspy_types"])
 
 
 _WIRE_CALLS = ("SUBMIT", "llm_query", "llm_query_batched")
+
+
+def _readable_text(value: Any) -> str:
+    """The text of a value in an ``llm_query`` prompt. One that only names an object's address in memory, as a PIL
+    image's does, is refused: the sub-LLM would answer without having seen the value."""
+    text = str(value)
+    if re.fullmatch(r"<.* at 0x[0-9a-fA-F]+>", text, re.DOTALL):
+        name = f"{type(value).__module__}.{type(value).__qualname__}"
+        raise TypeError(f"The sub-LLM can't read a {name}. Pass its content as text, or an image as dspy.Image(image).")
+    return text
 
 
 def _wire_call(function: Callable[..., Any], wire: Wire, session: str) -> Callable[..., Any]:

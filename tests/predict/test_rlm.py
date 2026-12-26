@@ -3235,6 +3235,41 @@ class TestRLMImages:
         assert [part.type for part in parts] == ["text", "image"]
 
     @pytest.mark.parametrize("factory", _INTERPRETERS)
+    def test_llm_query_refuses_a_value_without_readable_content(self, factory):
+        sub_lm = DummyLM([{"answer": "red"}])
+        rlm = RLM("q -> answer: list", sub_lm=sub_lm, max_iters=1, interpreter_factory=factory)
+        code = """
+import dspy
+
+class Crop:  # like a PIL image: its text is only its address
+    pass
+
+class Table:  # like a numpy array: its text is its content
+    def __str__(self):
+        return "<1 2 3>"
+
+errors = []
+for call in (
+    lambda: llm_query(["What color?", Crop()]),
+    lambda: llm_query(Crop()),
+    lambda: llm_query([{"crop": [Crop()]}]),
+    lambda: llm_query_batched([["What color?", Crop()], "Plain text?"]),
+):
+    try:
+        call()
+    except Exception as e:
+        errors.append(str(e))
+llm_query(["Read this", Table(), "<a at 0x1f>", (n for n in range(3))])
+SUBMIT(errors)
+"""
+        rlm.generate_action = make_mock_predictor([{"reasoning": "Ask", "code": code}])
+
+        errors = rlm(q="x").answer
+        assert len(errors) == 4 and all("Crop. Pass its content as text, or an image as dspy.Image(image)" in e for e in errors)
+        (call,) = sub_lm.history  # the refused ones reached no LM
+        assert [part.text for part in call["request"].messages[-1].parts] == ["Read this", "<1 2 3>", "<a at 0x1f>", "[0, 1, 2]"]
+
+    @pytest.mark.parametrize("factory", _INTERPRETERS)
     def test_llm_query_reads_json_that_looks_like_a_wire_value_as_json(self, factory):
         pytest.importorskip("PIL")
         for signature, inputs in [("q -> answer", {"q": "x"}), ("photo: dspy.Image -> answer", {"photo": _png(2, 2)})]:
