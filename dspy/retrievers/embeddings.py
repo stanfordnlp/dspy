@@ -193,26 +193,24 @@ class Embeddings:
             if field not in config:
                 raise ValueError(f"Invalid config: missing required field '{field}'")
 
-        # Restore configuration
-        self.k = config["k"]
-        self.normalize = config["normalize"]
-        self.corpus = config["corpus"]
-        self.embedder = embedder
-
-        # Load embeddings
-        self.corpus_embeddings = np.load(embeddings_path)
-
-        # Load FAISS index if it was saved and FAISS is available
+        # Read the saved index before replacing the retriever's current state.
+        corpus_embeddings = np.load(embeddings_path)
+        index = None
         faiss_index_path = os.path.join(path, "faiss_index.bin")
         if config["has_faiss_index"] and os.path.exists(faiss_index_path):
             try:
                 import faiss
-                self.index = faiss.read_index(faiss_index_path)
             except ImportError:
-                # If FAISS is not available, fall back to brute force
-                self.index = None
-        else:
-            self.index = None
+                pass  # Fall back to brute force when FAISS is unavailable.
+            else:
+                index = faiss.read_index(faiss_index_path)
+
+        self.k = config["k"]
+        self.normalize = config["normalize"]
+        self.corpus = config["corpus"]
+        self.embedder = embedder
+        self.corpus_embeddings = corpus_embeddings
+        self.index = index
 
         return self
 
