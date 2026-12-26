@@ -42,14 +42,14 @@ Everything the generated code returns crosses back from the sandbox, so `Flex` p
 
 ### 9. The code is state; the interpreter is a runtime dependency
 
-A saved `Flex` is `{"module_src": ..., "lm": ...}` — the code, plus any LM set directly on the module. The internal predictors are not saved: they are derived from the code, and each `forward` reconstructs them from the bound source. The interpreter is a live runtime resource and is not serialized; `save(path, save_program=True)` cloudpickles the program with the bridge excluded, and loading rebuilds it. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox, so you only re-supply the `interpreter_factory` before `load` if you optimized with one passed to the constructor.
+A saved `Flex` is `{"module_src": ..., "lm": ..., "required_tools": [...], "lms": {...}}` — the code, any LM set directly on the module, the names of the tools to supply again when loading, and the named LMs, without their API keys. The internal predictors are not saved: they are derived from the code, and each `forward` reconstructs them from the bound source. The interpreter is a live runtime resource and is not serialized; `save(path, save_program=True)` cloudpickles the program with the bridge excluded, and loading rebuilds it. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox, so you only re-supply the `interpreter_factory` before `load` if you optimized with one passed to the constructor.
 
 ## API walkthrough
 
 ### Defining and running a Flex
 
-**`dspy.Flex(signature, *, tools=None, interpreter_factory=PythonInterpreter, max_predictor_calls=100)`**
-Parses the signature and binds the baseline source — a single `dspy.Predict` over the signature, or a `dspy.RLM` when `tools` are given. Validates `interpreter_factory` as a zero-arg factory and sets up the sandbox bridge. `dspy.configure(interpreter_factory=...)` replaces the default. A factory passed to `Flex` wins, unless it is `PythonInterpreter`.
+**`dspy.Flex(signature, *, tools=None, lms=None, interpreter_factory=PythonInterpreter, max_predictor_calls=100)`**
+Parses the signature and binds the baseline source — a single `dspy.Predict` over the signature, or a `dspy.RLM` when `tools` or `lms` are given. Validates `interpreter_factory` as a zero-arg factory and sets up the sandbox bridge. `dspy.configure(interpreter_factory=...)` replaces the default. A factory passed to `Flex` wins, unless it is `PythonInterpreter`.
 
 **`__call__(**inputs)` / `forward(**inputs)`**
 Runs the currently bound source inside the interpreter, where every LM call goes to the host. Returns a `dspy.Prediction` over the signature's output fields, and accepts keyword inputs only.
@@ -66,12 +66,15 @@ Compiling a program that contains one or more `Flex` submodules optimizes each `
 As with any GEPA metric, the feedback string goes into the prompt handed to the proposer — here, the *code* proposer. Feedback that diagnoses *why* an output was wrong and hints at structure steers rewrites far better than a bare score.
 
 **Trace-aware metrics (`program_trace`)**
-Add `program_trace=None` as a sixth parameter to your metric and GEPA passes the execution trace at scoring time, so you can score against how the answer was produced. For instance, you may use `len(program_trace)` as an LM-call count to fold a small per-call penalty into the score.
+Add `program_trace=None` as a sixth parameter to your metric and GEPA passes the execution trace at scoring time, so you can score against how the answer was produced. For instance, you may use `len(program_trace)` as an LM-call count to fold a small per-call penalty into the score. Each entry is `(predictor, inputs, prediction)`, and `predictor.lm` is the LM that ran the call (`None` for the default one), so a metric can [price each model differently](../api/modules/Flex.md#using-several-lms). The `llm_query` calls of a `dspy.RLM` are not in the trace.
 
 ### Tools and sandboxing
 
 **`tools=[...]`**
 Plain functions or `dspy.Tool` instances, referenced by name in the generated code, so each name must be a valid Python identifier. Providing tools makes the baseline a `dspy.RLM` and tells the code proposer they are in scope — it can wire them into `dspy.RLM`/`dspy.ReAct`, call them directly, or supplement them with its own inline helpers.
+
+**`lms={"name": lm}` or `lms={"name": (lm, "when to use it")}`**
+More LMs for the generated code, called by name as `name(prompt="...")`, which returns text. The description tells the baseline's LM and the code proposer when to call it. Every predictor still runs on the default LM. If a call fails, the host logs the provider's error, and the code gets a dspy error of the same type without the provider's text.
 
 **`interpreter_factory=...`**
 Defaults to `dspy.PythonInterpreter` (sandboxed, needs Deno). `dspy.configure(interpreter_factory=...)` replaces that default on each interpreter session, including for a `Flex` built before the call. Must be a zero-argument callable returning a fresh `CodeInterpreter` for each interpreter session, so parallel evaluations receive isolated sessions. Any interpreter other than `dspy.PythonInterpreter` must let the generated code import the host's `dspy`. As in `dspy.RLM`, a bare interpreter instance is not accepted. This low-level hook does not guarantee source, standard-library portability, or a particular security boundary between different interpreters.
@@ -86,7 +89,8 @@ The optimizer-authored code runs against the real `dspy` package, the same sourc
 - LM calls. Every predictor uses the host's LM through a stand-in that sends each request to the host, and each predictor call is formatted and parsed there by the host's adapter. Generation parameters (`temperature`, `max_tokens`, `n`, …) apply, while LM routing and credential options (`api_base`, `api_key`, headers, `model`) are rejected by the host. The host runs each call on its LM's sync path, an async one in the sandbox too, since the caller's loop waits while the sandbox runs. An LM that only implements async can't serve a sandbox.
 - Provided tools. Each tool passed to `dspy.Flex(tools=...)` is in scope by name as a `dspy.Tool` carrying its host name, description, and arguments, so the code can call it directly or pass it to `dspy.ReAct` or `dspy.RLM`. It runs on the host. Functions the code defines run in the sandbox and can be passed to those modules as well.
 - Custom types of the signature, as described in section 8.
-- The trace. Predictor calls made in the sandbox are added to the host's `dspy.settings.trace`, which is how `program_trace` metrics see them.
+- Named LMs. Each entry of `dspy.Flex(lms=...)` is in scope by name as a tool with one argument, `prompt`. Its calls run on the host and count against `max_predictor_calls`.
+- The trace. Predictor and named LM calls made in the sandbox are added to the host's `dspy.settings.trace`, which is how `program_trace` metrics see them.
 
 The code should build its modules from the primitives the proposer is told about (`dspy.Predict`, `dspy.ChainOfThought`, `dspy.ReAct`, `dspy.RLM`, string or class-based `dspy.Signature`s, `dspy.Tool`, `dspy.Prediction`) and the Python standard library, imported *inside* `forward`. It should not construct LMs or change settings, since the host owns the LM. `dspy.PythonInterpreter` has no filesystem, network, or threads, so `dspy.Parallel` and batched calls run one after another there. Anything that fails when the candidate runs is scored at the failure score, so a mistake costs a search step rather than crashing the run. The proposer-facing version of this list is `dspy/predict/flex/primitives_doc.py`.
 
@@ -96,7 +100,7 @@ The first time a machine runs a `Flex` forward (or a `dspy.RLM` call) on `dspy.P
 ### Saving and loading
 
 **`save(path)` / `load(path)` / `dump_state()` / `load_state(state)`**
-`module_src` travels in the serialized state (along with any LM set on the module), so loading restores the optimized code; the predictors are rebuilt from it on each `forward`. The interpreter is not serialized; reconstructing with `dspy.Flex(signature)` restores the configured sandbox, so re-supply it in the constructor before `load` only if you passed a custom `interpreter_factory` there.
+`module_src` travels in the serialized state (along with any LM set on the module), so loading restores the optimized code. So do the `lms`, without their API keys; one passed to the constructor under the same name replaces the saved one. Tools don't, so pass them to the constructor again, with the same names (`load` raises an error naming any missing one). The predictors are rebuilt from the code on each `forward`. The interpreter is not serialized; reconstructing with `dspy.Flex(signature)` restores the configured sandbox, so re-supply it in the constructor before `load` only if you passed a custom `interpreter_factory` there.
 
 ## Cross-links
 

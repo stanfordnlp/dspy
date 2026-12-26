@@ -1,9 +1,8 @@
 """dspy.Flex accepts tools, hands them to the underlying RLM baseline, exposes them to the
 GEPA code proposer, and round-trips them through save/load.
 
-Tools are callables/dspy.Tool objects — they are NOT serialized. Like the signature, they are
-re-provided at construction; the saved ``module_src`` references them by name and resolves
-against the reconstructed Flex's context at bind time.
+State saves the names of tools, which loading checks against those supplied at construction before
+binding the saved source, and the named LMs, which loading restores.
 
 Flex runs its code through an interpreter (no in-process mode), so tests that only inspect
 ``module_src`` / context use a MockInterpreter (Deno-free), while tests that bind-and-run
@@ -26,7 +25,10 @@ from dspy.primitives.code_interpreter import CodeInterpreterError
 from dspy.teleprompt.gepa.gepa_flex_utils import CodeProposalSignature
 from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
 from dspy.utils.dummies import DummyLM
+from dspy.utils.exceptions import ContextWindowExceededError, LMAuthError
+from tests.flex.test_flex_interpreter import _ExecInterpreter
 from tests.mock_interpreter import MockInterpreter
+from tests.test_utils.engines import failing_lm
 
 deno_required = pytest.mark.skipif(shutil.which("deno") is None, reason="Deno is not installed")
 
@@ -64,13 +66,39 @@ def test_baseline_is_rlm_with_tools() -> None:
     assert "dspy.Predict(" not in src
 
 
-def test_reserved_bridge_tool_names_are_rejected() -> None:
-    # The sandbox bridge registers its own host tool (__dspy_lm__) alongside user tools, and owns
-    # `dspy`/`_dspy*` in the sandbox namespace; a user tool with a reserved name would silently
-    # replace or be shadowed by them.
-    for reserved in ("__dspy_lm__", "_dspy_host", "dspy"):
-        with pytest.raises(ValueError, match="reserved"):
-            Flex(Echo, tools=[dspy.Tool(shout, name=reserved)], interpreter_factory=lambda: MockInterpreter())
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bad-name",
+        "class",
+        "__dspy_lm__",
+        "_dspy_host",
+        "dspy",
+        "llm_query",
+        "q",
+        "__critic",
+        "EchoModule",
+        "self",
+        "super",
+    ],
+)
+def test_tools_and_lms_require_available_baseline_names(name) -> None:
+    with pytest.raises(ValueError, match=re.escape(name)):
+        Flex(Echo, tools=[dspy.Tool(shout, name=name)])
+    with pytest.raises(ValueError, match=re.escape(name)):
+        Flex(Echo, lms={name: DummyLM([])})
+
+
+@pytest.mark.parametrize("name", ["Review", "list", "str"])
+def test_tools_and_lms_cannot_shadow_generated_signature(name) -> None:
+    class Review(dspy.Signature):
+        q: list[str] = dspy.InputField(desc="Questions to review")
+        a: str = dspy.OutputField()
+
+    with pytest.raises(ValueError, match=name):
+        Flex(Review, tools=[dspy.Tool(shout, name=name)])
+    with pytest.raises(ValueError, match=name):
+        Flex(Review, lms={name: DummyLM([])})
 
 
 def test_baseline_is_predict_without_tools() -> None:
@@ -79,6 +107,135 @@ def test_baseline_is_predict_without_tools() -> None:
     assert "dspy.Predict(" in src
     assert "dspy.RLM(" not in src
     assert "tools=[" not in src
+
+
+def test_baseline_can_consult_multiple_named_lms() -> None:
+    draft = DummyLM([{"answer": "first draft"}])
+    critic = DummyLM([{"answer": "approved"}])
+    code = "```python\nSUBMIT(a=critic(prompt=draft(prompt=q)))\n```"
+    default = DummyLM([{"plan": "draft and review", "code": code}])
+    lms = {"draft": draft, "critic": (critic, "Only to check a final draft.")}
+    program = Flex(Echo, lms=lms, interpreter_factory=dspy.LocalInterpreter)
+    program.set_lm(default)
+
+    assert re.search(r"critic\(prompt: str\).*Only to check a final draft\.", program._flex_ctx.render_context_blurb())
+    assert "approved" in program(q="hello").a
+    assert "Only to check a final draft." in str(default.history[0]["messages"])
+    assert len(default.history) == 1
+    assert "hello" in str(draft.history[0]["messages"])
+    assert "first draft" in str(critic.history[0]["messages"])
+
+
+FACTORIES = [
+    _ExecInterpreter,
+    dspy.LocalInterpreter,
+    pytest.param(dspy.PythonInterpreter, marks=[deno_required, pytest.mark.deno]),
+]
+
+
+@pytest.mark.parametrize("factory", FACTORIES)
+def test_trace_tells_which_lm_ran_each_call(factory) -> None:
+    default, critic = DummyLM([{"a": "draft"}]), DummyLM([{"answer": "approved"}])
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=factory)
+    program._bind_code(textwrap.dedent("""
+        class Review(dspy.Module):
+            def __init__(self):
+                self.draft = dspy.Predict("q -> a")
+            def forward(self, q):
+                return dspy.Prediction(a=critic(prompt=self.draft(q=q).a))
+    """))
+    program = program.deepcopy()  # as GEPA does for each candidate
+    with dspy.context(lm=default, trace=[]):
+        answer = program(q="hello").a
+        (draft, _, _), (review, inputs, outputs) = dspy.settings.trace
+    assert draft.lm is None  # the default LM
+    assert review.lm is critic
+    assert review.signature.__name__ == "critic"
+    assert inputs == {"prompt": "draft"}
+    assert outputs.response == answer
+
+
+@deno_required
+@pytest.mark.deno
+def test_trace_has_the_lm_set_on_the_flex() -> None:
+    program = Flex(Echo)
+    program.set_lm(DummyLM([{"a": "hi"}]))
+    with dspy.context(trace=[]):
+        program(q="hello")
+        [(predictor, _, _)] = dspy.settings.trace
+    assert predictor.lm is program.lm
+
+
+@pytest.mark.parametrize("factory", FACTORIES[1:])
+def test_baseline_may_call_a_named_lm_positionally(factory) -> None:
+    default = DummyLM([{"plan": "ask", "code": "```python\nSUBMIT(a=critic(q))\n```"}])
+    critic = DummyLM([{"answer": "approved"}])
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=factory)
+    with dspy.context(lm=default, trace=[]):
+        assert "approved" in program(q="hello").a
+        assert [predictor.lm for predictor, _, _ in dspy.settings.trace] == [None, critic]
+
+
+@pytest.mark.parametrize("factory", FACTORIES)
+def test_named_lm_error_details_stay_on_host(factory, caplog) -> None:
+    error = LMAuthError("provider detail CANARY", model="dummy")
+    program = Flex(Echo, lms={"critic": failing_lm(error)}, interpreter_factory=factory)
+    program._bind_code(TOOL_MODULE.replace("shout(q)", "critic(prompt=q)"))
+
+    with caplog.at_level("WARNING", logger="dspy"), pytest.raises(LMAuthError) as exc:
+        program(q="hello")
+    assert exc.value is error
+    assert "Named LM call failed" in str(exc.value.__cause__)
+    assert "CANARY" not in str(exc.value.__cause__)
+    assert "Named LM 'critic' failed: LMAuthError: [dummy] provider detail CANARY" in caplog.text
+
+
+@pytest.mark.parametrize("factory", FACTORIES)
+def test_generated_code_can_catch_a_named_lm_error_by_type(factory) -> None:
+    error = ContextWindowExceededError(model="dummy", message="CANARY")
+    program = Flex(Echo, lms={"critic": failing_lm(error)}, interpreter_factory=factory)
+    program._bind_code(textwrap.dedent("""
+        class Review(dspy.Module):
+            def forward(self, q):
+                try:
+                    return dspy.Prediction(a=critic(prompt=q))
+                except dspy.ContextWindowExceededError as e:
+                    return dspy.Prediction(a=f"too long: {e}")
+    """))
+    answer = program(q="hello").a
+    assert answer.startswith("too long: ")
+    assert "CANARY" not in answer
+
+
+@pytest.mark.parametrize("factory", FACTORIES[1:])
+def test_nested_rlm_gets_generic_named_lm_failure(factory) -> None:
+    code = "```python\ntry:\n    critic(prompt=q)\nexcept Exception as e:\n    SUBMIT(a=str(e))\n```"
+    critic = failing_lm(RuntimeError("unexpected provider detail CANARY"))
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=factory)
+    with dspy.context(lm=DummyLM([{"plan": "consult critic", "code": code}])):
+        answer = program(q="hello").a
+    assert "Named LM call failed" in answer
+    assert "CANARY" not in answer
+
+
+def test_named_lm_shares_predictor_budget() -> None:
+    critic = DummyLM([{"answer": "unused"}])
+    program = Flex(Echo, lms={"critic": critic}, interpreter_factory=dspy.LocalInterpreter, max_predictor_calls=1)
+    program._bind_code(textwrap.dedent("""
+        class Review(dspy.Module):
+            def forward(self, q):
+                draft = dspy.Predict("q -> a")(q=q).a
+                return dspy.Prediction(a=critic(prompt=draft))
+    """))
+    with dspy.context(lm=DummyLM([{"a": "draft"}])):
+        with pytest.raises(CodeInterpreterError, match="budget"):
+            program(q="hello")
+    assert not critic.history
+
+
+def test_named_lm_cannot_replace_an_existing_tool() -> None:
+    with pytest.raises(ValueError, match="shout"):
+        Flex(Echo, tools=[shout], lms={"shout": DummyLM([])})
 
 
 @deno_required
@@ -104,19 +261,61 @@ def test_save_load_roundtrips_tool_using_code(tmp_path) -> None:
     assert reloaded(q="hi").a == "HI"
 
 
-@deno_required
-def test_load_without_tools_cannot_resolve_them(tmp_path) -> None:
-    # The baseline RLM is built with tools=[shout] in __init__; reconstructing without the
-    # tool can't resolve the name in the sandbox. Loading succeeds (binding is a host-side
-    # syntax check) — the failure surfaces when the code first runs (tools must be re-provided).
+def test_load_reports_missing_tools_before_binding(tmp_path) -> None:
     path = tmp_path / "program.json"
-    program = Flex(Echo, tools=[shout], interpreter_factory=lambda: dspy.PythonInterpreter())
+    program = Flex(Echo, tools=[shout], lms={"critic": dspy.LM("openai/critic")})
+    program._bind_code(TOOL_MODULE)
     program.save(path)
 
-    reloaded = Flex(Echo, interpreter_factory=lambda: dspy.PythonInterpreter())  # tools NOT re-provided
+    # A tool and an LM can't stand in for each other.
+    named_critic = dspy.Tool(shout, name="critic")
+    for tools, error in (([named_critic], r"Missing Flex tools: \['shout'\]"), ([shout, named_critic], "LM named 'critic'")):
+        reloaded = Flex(Echo, tools=tools)
+        original_src = reloaded.module_src
+        with pytest.raises(ValueError, match=error):
+            reloaded.load(path)
+        assert reloaded.module_src == original_src
+
+
+def test_load_restores_named_lms_except_those_given(tmp_path) -> None:
+    path = tmp_path / "program.json"
+    critic = dspy.LM("openai/critic", api_key="CANARY", temperature=0.5)
+    program = Flex(Echo, lms={"critic": (critic, "Only to check."), "draft": dspy.LM("openai/draft")})
+    program.save(path)
+    assert "CANARY" not in path.read_text()
+
+    given = DummyLM([])
+    reloaded = Flex(Echo, lms={"draft": given})
     reloaded.load(path)
-    with pytest.raises(CodeInterpreterError):
-        reloaded(q="hi")
+    lm, description = reloaded._flex_ctx.lms["critic"]
+    assert (lm.model, lm.kwargs["temperature"]) == ("openai/critic", 0.5)
+    assert description.endswith("Only to check.")
+    assert reloaded._flex_ctx.lms["draft"][0] is given
+
+    # Loading another state replaces the restored LMs only.
+    Flex(Echo, lms={"critic": dspy.LM("openai/other"), "draft": dspy.LM("openai/draft")}).save(path)
+    reloaded.load(path)
+    assert reloaded._flex_ctx.lms["critic"][0].model == "openai/other"
+    assert reloaded._flex_ctx.lms["draft"][0] is given
+
+
+def test_manifest_allows_replacements_and_extra_dependencies(tmp_path) -> None:
+    path = tmp_path / "program.json"
+    program = Flex(Echo, tools=[dspy.Tool(shout, name="format_answer")], lms={"critic": dspy.LM("openai/critic")})
+    program._bind_code(TOOL_MODULE.replace("shout(q)", "format_answer(text=critic(prompt=q))"))
+    state = program.dump_state()
+    assert state["required_tools"] == ["format_answer"]
+    assert list(state["lms"]) == ["critic"]
+    program.save(path)
+
+    reloaded = Flex(
+        Echo,
+        tools=[shout, dspy.Tool(shout, name="format_answer")],
+        lms={"critic": DummyLM([{"answer": "new model"}]), "extra": DummyLM([])},
+        interpreter_factory=dspy.LocalInterpreter,
+    )
+    reloaded.load(path)
+    assert "NEW MODEL" in reloaded(q="hi").a
 
 
 # The primitives catalog offers the proposer `dspy.Tool(func)`; wrapping a provided tool again must

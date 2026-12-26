@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import math
 import types
 import typing
@@ -8,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, get_args, get_origin
 
 from dspy.adapters.types.decision import Choice, Noul, Score
-from dspy.primitives.facade import is_reserved_sandbox_name
+from dspy.clients.base_lm import BaseLM
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
 
 
@@ -18,23 +19,19 @@ class FlexContext:
 
     signature_cls: type
     tools: list[Any] = field(default_factory=list)
+    lms: dict[str, tuple[BaseLM, str]] = field(default_factory=dict)  # with the description each is shown by
 
-    def context_names(self) -> dict[str, Any]:
-        """Names to inject into the exec globals for the generated code."""
+    def __deepcopy__(self, memo: dict[int, Any]) -> FlexContext:
+        """A copy calls the same LMs, so metrics can compare a trace's ``predictor.lm`` with one, as GEPA copies programs."""
+        return FlexContext(self.signature_cls, copy.deepcopy(self.tools, memo), dict(self.lms))
+
+    def tools_by_name(self) -> dict[str, Any]:
+        """User-provided tools, before named LMs are exposed as tools."""
         out: dict[str, Any] = {}
         for tool in self.tools:
             name = getattr(tool, "name", None) or getattr(tool, "__name__", None)
-            if not name or not name.isidentifier():
-                raise ValueError(
-                    f"Tool {tool!r} needs a name that is a valid Python identifier — it is "
-                    f"referenced by name in the generated code — but got {name!r}. Use a `def` "
-                    f"function or `dspy.Tool(func, name='my_tool')`."
-                )
-            if is_reserved_sandbox_name(name):
-                raise ValueError(
-                    f"Tool name {name!r} is reserved: 'dspy' and names starting with '_dspy' belong to the "
-                    "sandbox. Rename it, e.g. `dspy.Tool(func, name='my_tool')`."
-                )
+            if name in out or name in self.lms:
+                raise ValueError(f"Duplicate tool name '{name}'")
             out[name] = tool
         return out
 
@@ -122,12 +119,21 @@ class FlexContext:
         parts: list[str] = []
         if self.tools:
             tool_lines: list[str] = []
-            for tool in self.tools:
-                tname = getattr(tool, "name", None) or getattr(tool, "__name__", "?")
+            for tname, tool in self.tools_by_name().items():
                 tdesc = getattr(tool, "desc", None) or getattr(tool, "__doc__", "") or ""
                 tdesc = tdesc.strip().splitlines()[0] if tdesc else ""
                 tool_lines.append(f"  - {tname}: {tdesc}")
             parts.append("Available tools (in scope by name):\n" + "\n".join(tool_lines))
+        if self.lms:
+            lm_lines = [f"  - {name}(prompt: str) -> str: {desc}" for name, (_, desc) in self.lms.items()]
+            parts.append(
+                "Other LMs (functions in scope by name):\n" + "\n".join(lm_lines) + "\n"
+                "Every predictor runs on the default LM; these functions are the only way to use another one. Call one "
+                "where its description or the feedback says it helps, not by default: each call is an LM call. It sees "
+                "only the prompt you write, so put the instructions, the data and the answer format in it, and parse "
+                "the text it returns. To let a `dspy.RLM` or `dspy.ReAct` decide when to call it, pass it in `tools=[...]`; "
+                "it can't be an RLM's `sub_lm`."
+            )
         if sandboxed:
             parts.append(
                 "This module runs in a sandbox: the tools listed above run on the host, and functions you "

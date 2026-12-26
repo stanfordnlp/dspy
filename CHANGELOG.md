@@ -69,6 +69,12 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.LM` can now reload saved custom engines that subclass `dict` without mistaking the restored engine for a second serialized record.
 - On first use, DSPy now requests the upstream LiteLLM model metadata map gzip-compressed (about 0.4 MB instead of 6.6 MB) and waits at most 2 seconds in total for it, DNS included. Previously the 5-second timeout applied to each socket operation, so a dropped connection cost 5 seconds and a slow link could take much longer. If the download doesn't finish in time, the bundled snapshot is used for the rest of the process, as it already was when the download failed. `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. ([#11204](https://github.com/stanfordnlp/dspy/pull/11204))
 - `dspy.track_usage()` now counts LM calls made in the worker threads of `dspy.Evaluate`, `dspy.Parallel` and `Module.batch`. While an item runs, `dspy.settings.usage_tracker` holds only that item's usage, no longer what was used before it.
+- `dspy.Flex` now rejects duplicate tool names, and tool names that its baseline can't use (keywords, input fields, `print`, `SUBMIT`, ...), when it is constructed. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
+- A `dspy.LMError` raised by a tool given to `dspy.Flex` or `dspy.RLM` now reaches sandboxed code as the same dspy error instead of a `RuntimeError`, so `except RuntimeError` no longer catches it. A tool called directly in a `dspy.LocalInterpreter` REPL still raises `RuntimeError`. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
+
+### Saved State & Caches
+
+- `dspy.Flex` state now records the names of its tools, and loading it into a `Flex` that lacks one raises `ValueError` instead of failing when the code first runs. State saved before still loads. ([#11087](https://github.com/stanfordnlp/dspy/pull/11087))
 
 ### Deprecations
 

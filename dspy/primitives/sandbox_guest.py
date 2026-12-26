@@ -543,7 +543,7 @@ class HostTool(Tool):
         name = spec["name"]
 
         def func(**kwargs: Any) -> Any:
-            return wire.decode(call(tool=name, arguments=wire.encode(kwargs)))
+            return wire.decode(_raise_lm_error(call(tool=name, arguments=wire.encode(kwargs))))
 
         func.__name__ = func.__qualname__ = name
         func.__dspy_host_tool__ = name  # kept by wrappers, so a nested interpreter calls the host tool directly
@@ -551,10 +551,15 @@ class HostTool(Tool):
         self.has_kwargs = spec["has_kwargs"]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        # Generated code may call a tool positionally, in the order the host declares its arguments.
-        if len(args) > len(self.args):
-            raise TypeError(f"{self.name} accepts at most {len(self.args)} positional arguments, got {len(args)}")
-        return super().__call__(**dict(zip(self.args, args, strict=False)), **kwargs)
+        return super().__call__(**name_args(self, args), **kwargs)
+
+
+def name_args(tool: Tool, args: tuple) -> dict[str, Any]:
+    """Positional ``args`` by name, in the order ``tool`` declares them: a ``dspy.Tool`` takes only keywords, and
+    generated code may call one positionally."""
+    if len(args) > len(tool.args):
+        raise TypeError(f"{tool.name} accepts at most {len(tool.args)} positional arguments, got {len(args)}")
+    return dict(zip(tool.args, args, strict=False))
 
 
 # -- interpreters for code-executing modules built in the sandbox ----------------------------------------------------

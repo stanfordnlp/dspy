@@ -118,6 +118,33 @@ solve = dspy.Flex("order: str -> total_cents: int", tools=[lookup_sku])
 
 The optimizer can then wire your tools into `dspy.RLM(..., tools=[...])` / `dspy.ReAct(..., tools=[...])`, or call them directly from `forward`.
 
+## Using Several LMs
+
+Pass `lms` to give the program more models than its default one. Each is a name and an LM, or a name and an `(LM, when to use it)` pair:
+
+```python
+dspy.configure(lm=dspy.LM("openai/gpt-5-mini"))  # runs every predictor
+
+solve = dspy.Flex(
+    "invoice: str -> total_cents: int",
+    lms={"expert": (dspy.LM("openai/gpt-5"), "Expensive. Only for invoices with discounts or several currencies.")},
+)
+```
+
+The code calls each one by name, as in `expert(prompt="...")`, which returns its text. Like `tools`, `lms` makes the baseline a `dspy.RLM`, whose LM decides at run time when to call them. When you optimize, GEPA's reflection LM reads the descriptions and writes the calls, and their conditions, into the code. Two things steer it: the description says when a model should be used, and your metric scores whether using it paid off.
+
+Each entry of `program_trace` tells which LM ran the call. For a named LM, `predictor.lm` is the LM and `predictor.signature.__name__` is its name, which tells apart two entries on the same model. For a call on the default LM, `dspy.settings.lm`, `predictor.lm` is `None`. A metric can price each model differently:
+
+```python
+PRICE = {"openai/gpt-5-mini": 0.01, "openai/gpt-5": 0.10}
+
+def metric(gold, pred, trace=None, pred_name=None, pred_trace=None, program_trace=None):
+    correct = pred.total_cents == gold.total_cents
+    models = [(predictor.lm or dspy.settings.lm).model for predictor, _, _ in program_trace or []]
+    score = max(0.0, float(correct) - sum(PRICE[model] for model in models))
+    return dspy.Prediction(score=score, feedback=f"{'Correct' if correct else 'Wrong'}. LM calls: {models}.")
+```
+
 ## Saving and Loading
 
 A `Flex` serializes its `module_src`, so saving and loading a program restores the optimized code:
@@ -129,7 +156,19 @@ restored = dspy.Flex("invoice: str -> total_cents: int")
 restored.load("solver.json")  # rebinds the saved module_src
 ```
 
-The interpreter is a **runtime dependency and is not serialized**. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox automatically; if you optimized with an `interpreter_factory` passed to the constructor, pass the same one when you reconstruct the module before calling `load`.
+The interpreter is a **runtime dependency and is not serialized**. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox automatically; if you optimized with an `interpreter_factory` passed to the constructor, pass the same one when you reconstruct the module before calling `load`. Tools aren't serialized either, only their names: pass them again, or `load` raises an error naming the missing ones.
+
+The `lms` are saved with the code and restored, as a predictor's LM is: the model and its settings, but never an API key passed to it, so set the provider's key in the environment. To use another model, or one with its own key or endpoint, pass it under the same name, and it replaces the saved one:
+
+```python
+restored = dspy.Flex("invoice: str -> total_cents: int", lms={"expert": dspy.LM("openai/gpt-5", api_key=...)})
+restored.load("solver.json")
+```
+
+`load` ignores a saved endpoint (`api_base`) with a warning and refuses a custom LM class, unless you trust the file and pass `allow_unsafe_lm_state=True`.
+
+!!! warning "Credentials in saved files"
+    Only `api_key` is left out of the saved state. Other credentials set on an LM, such as `aws_secret_access_key` or an `extra_headers` token, are written to the file, and `save(path, save_program=True)` pickles the API key too. Keep credentials in the environment if you share saved programs.
 
 ## Constructor Parameters
 
@@ -137,6 +176,7 @@ The interpreter is a **runtime dependency and is not serialized**. Reconstructin
 |-----------|------|---------|-------------|
 | `signature` | `str \| Signature` | required | Declares the module's inputs and outputs (e.g. `"invoice -> total_cents: int"`). |
 | `tools` | `list[Callable \| dspy.Tool]` | `None` | Tools the generated code may call. With tools, the baseline is a `dspy.RLM`; without, a `dspy.Predict`. |
+| `lms` | `dict[str, BaseLM \| tuple[BaseLM, str]]` | `None` | Extra LMs the generated code may call by name, each with an optional description of when to use it. With `lms`, the baseline is a `dspy.RLM`. |
 | `interpreter_factory` | `Callable[[], CodeInterpreter]` | `PythonInterpreter` | Zero-arg factory returning a fresh `CodeInterpreter` for each interpreter session; defaults to `dspy.PythonInterpreter` (needs Deno), and `dspy.configure(interpreter_factory=...)` replaces that default. A bare interpreter instance is not accepted. Supported Python, libraries, and security boundaries are interpreter-dependent. |
 | `max_predictor_calls` | `int \| None` | `100` | Maximum number of LM calls the generated code can make in one `forward`, a guard against runaway loops. `None` removes the limit. |
 

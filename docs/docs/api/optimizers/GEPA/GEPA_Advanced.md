@@ -318,7 +318,7 @@ A code proposer is a callable taking five keyword arguments:
 | `reflective_dataset` | A dict keyed by component name. Each value is the list of reflective records for that component from this round's minibatch. Each record is a dict with `Inputs`, `Generated Outputs`, and `Feedback`. |
 | `components_to_update` | A list of the component names to rewrite this round, filtered to `Flex` submodules. |
 | `task_descriptions` | A dict keyed by component name. Each value is a text rendering of that `Flex`'s signature: its name, objective, and input and output fields. |
-| `context_blurbs` | A dict keyed by component name. Each value is a text block listing the tools passed to that `Flex` and the sandbox rules for using them. |
+| `context_blurbs` | A dict keyed by component name. Each value is a text block listing the tools and `lms` passed to that `Flex` and the sandbox rules for using them. |
 
 Note that `candidate` carries **every** component, including instruction components you aren't being asked to touch. `reflective_dataset` covers only the components the component selector picked this round, and omits a code component that produced no records. `components_to_update` is the authoritative list; use `reflective_dataset.get(name, [])` rather than indexing.
 

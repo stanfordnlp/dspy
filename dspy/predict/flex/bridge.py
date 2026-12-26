@@ -29,6 +29,7 @@ import dspy
 from dspy.adapters.utils import annotation_allows_none
 from dspy.primitives.code_interpreter import CodeInterpreterError, _create_interpreter
 from dspy.primitives.facade import SandboxSession, _typed, from_wire
+from dspy.utils.exceptions import LMError
 
 logger = logging.getLogger(__name__)
 
@@ -96,8 +97,10 @@ class BridgeRuntime:
         """A fresh per-forward session over tools, custom types, and the LM-call budget."""
         ctx = self._flex._flex_ctx
         return SandboxSession(
-            ctx.context_names(),
+            ctx.tools_by_name(),
+            named_lms=ctx.lms,
             custom_types=ctx.custom_types(),
+            lm=self._flex.lm,
             reserve=_Budget(self._max_predictor_calls).reserve,
             interpreter_factory=self._factory,
         )
@@ -116,7 +119,7 @@ class BridgeRuntime:
             )
             with session.scope():
                 result = interp.execute(code, variables={_INPUTS_VAR: session.encode(inputs)})
-        except CodeInterpreterError as e:
+        except (CodeInterpreterError, LMError) as e:  # in the host's memory, a sandbox LM error comes unwrapped
             if session.lm_error is not None:
                 lm_error, tag = session.lm_error
                 if tag in str(e):
