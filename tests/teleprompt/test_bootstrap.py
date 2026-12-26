@@ -211,6 +211,38 @@ def test_error_handling_during_bootstrap():
         bootstrap.compile(student, teacher=teacher, trainset=trainset)
 
 
+def test_compile_resets_error_count_between_runs():
+    # max_errors is a per-compile budget. Reusing the same optimizer must not
+    # carry leftover failures into the next compile() call.
+    class FailOnQ0(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.predictor = Predict("input -> output")
+
+        def forward(self, input, **kwargs):
+            if input == "q0":
+                raise ValueError("teacher failed on q0")
+            return self.predictor(input=input)
+
+    trainset = [Example(input=f"q{i}", output="a").with_inputs("input") for i in range(3)]
+    dspy.configure(lm=DummyLM([{"output": "a"}] * 20))
+    student = SimpleModule("input -> output")
+    bootstrap = BootstrapFewShot(
+        metric=lambda example, prediction, trace=None: True,
+        max_bootstrapped_demos=2,
+        max_labeled_demos=0,
+        max_errors=2,
+    )
+
+    first = bootstrap.compile(student, teacher=FailOnQ0(), trainset=trainset)
+    assert bootstrap.error_count == 1
+    assert len(first.predictor.demos) == 2
+
+    second = bootstrap.compile(student, teacher=FailOnQ0(), trainset=trainset)
+    assert bootstrap.error_count == 1
+    assert len(second.predictor.demos) == 2
+
+
 def test_validation_set_usage():
     """
     Test to ensure the validation set is correctly used during bootstrapping

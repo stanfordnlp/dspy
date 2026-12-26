@@ -86,6 +86,8 @@ class BootstrapFewShot(Teleprompter):
 
     def compile(self, student, *, teacher=None, trainset):
         self.trainset = trainset
+        # max_errors is enforced per compile() run, not across reused optimizer instances.
+        self.error_count = 0
 
         self._prepare_student_and_teacher(student, teacher)
         self._prepare_predictor_mappings()
