@@ -107,6 +107,23 @@ dspy.configure(lm=lm)
         dspy.configure(lm=lm)
         ```
 
+    === "Inference.net"
+        [Inference.net](https://inference.net/) provides an OpenAI-compatible API (`https://api.inference.net/v1`) and an Anthropic Messages API (`https://api.inference.net/v1/messages`) for open-weight models with automatic prompt caching (up to 90% off cached input tokens) and default Zero Data Retention (ZDR) on eligible models.
+
+        ```python linenums="1"
+        import os
+        import dspy
+
+        lm = dspy.LM(
+            "openai/moonshotai/kimi-k3.1-pro",
+            api_base="https://api.inference.net/v1",
+            api_key=os.environ["INFERENCE_API_KEY"],
+        )
+        dspy.configure(lm=lm)
+        ```
+
+        Other available model IDs include `deepseek-v4.1-flash`, `glm-5.3`, `kimi-k3.1-pro-cyber`, and `deepseek-v4.1-flash-1017-cyber`. Browse the live catalog and pricing at [https://inference.net/models.json](https://inference.net/models.json).
+
     === "Other providers"
         DSPy's native lm15 registry does not cover every LiteLLM provider prefix. Install `dspy[litellm]` for optional compatibility routes. An unlisted provider with a supported wire dialect can also be [registered explicitly](../../tutorials/custom_lm_engines/index.md#declaring-a-provider-instead-of-writing-an-engine); a custom engine is another option for other protocols or authentication flows.
 
