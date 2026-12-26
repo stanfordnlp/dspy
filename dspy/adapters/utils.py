@@ -248,6 +248,12 @@ def parse_value(value, annotation):
         if v.startswith(("Literal[", "str[")) and v.endswith("]"):
             v = v[v.find("[") + 1 : -1]
         if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'":
+            try:
+                parsed = ast.literal_eval(v)
+            except (ValueError, SyntaxError):
+                parsed = None
+            if isinstance(parsed, str) and parsed in allowed:
+                return parsed
             v = v[1:-1]
 
         if v in allowed:
@@ -368,19 +374,4 @@ def _quoted_string_for_literal_type_annotation(s: str) -> str:
     """
     Return the specified string quoted for inclusion in a literal type annotation.
     """
-    has_single = "'" in s
-    has_double = '"' in s
-
-    if has_single and not has_double:
-        # Only single quotes => enclose in double quotes
-        return f'"{s}"'
-    elif has_double and not has_single:
-        # Only double quotes => enclose in single quotes
-        return f"'{s}'"
-    elif has_single and has_double:
-        # Both => enclose in single quotes; escape each single quote with \'
-        escaped = s.replace("'", "\\'")
-        return f"'{escaped}'"
-    else:
-        # Neither => enclose in single quotes
-        return f"'{s}'"
+    return repr(s)
