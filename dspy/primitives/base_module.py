@@ -159,24 +159,25 @@ class BaseModule:
 
         return new_instance
 
-    def named_libraries(self):
+    def named_libraries(self, skip_compiled=True):
         """The ``dspy.Libraries`` attributes of this module and its sub-modules, by attribute path.
 
         They are saved with the module's state and checked when it is loaded. A ``dspy.Flex`` inside this module saves
-        its own, so they are not listed here."""
+        its own, so they are not listed here. Neither are those of pre-compiled sub-modules, which a state leaves out,
+        unless ``skip_compiled`` is false."""
         from dspy.primitives.libraries import Libraries
 
         return [
             (f"{prefix}{name}", value)
-            for prefix, module in self._library_owners()
+            for prefix, module in self._library_owners(skip_compiled)
             for name, value in module.__dict__.items()
             if isinstance(value, Libraries)
         ]
 
-    def _library_owners(self):
+    def _library_owners(self, skip_compiled=True):
         """This module and the sub-modules whose libraries its state holds, by path prefix (``""``, ``"quote."``,
-        ``"steps[0]."``), walked as ``named_parameters`` walks them: not inside a leaf module, which saves its own, or a
-        pre-compiled one, which is kept frozen."""
+        ``"steps[0]."``), walked as ``named_parameters`` walks them: not inside a leaf module, which saves its own, or,
+        with ``skip_compiled``, a pre-compiled one, which is kept frozen."""
         import dspy
         from dspy.predict.parameter import Parameter
 
@@ -187,8 +188,8 @@ class BaseModule:
         def add(name, value):
             if isinstance(value, dspy.Module) and not isinstance(value, Parameter):
                 # When a sub-module is pre-compiled, keep it frozen.
-                if not getattr(value, "_compiled", False):
-                    owners.extend((f"{name}.{prefix}", module) for prefix, module in value._library_owners())
+                if not (skip_compiled and getattr(value, "_compiled", False)):
+                    owners.extend((f"{name}.{prefix}", module) for prefix, module in value._library_owners(skip_compiled))
 
         for name, value in self.__dict__.items():
             if isinstance(value, (list, tuple)):
@@ -228,14 +229,15 @@ class BaseModule:
                         "again."
                     )
 
-    def _library_records(self):
+    def _library_records(self, skip_compiled=True):
         """For each module that declares libraries, what they are in this environment: the Python version, the
         versions of the packages they reach, hashes of the project's own files they reach (``libraries.describe``),
-        and hashes of their wheels. Saved with a program, so that loading it can tell what changed since."""
+        and hashes of their wheels. Saved with a program, so that loading it can tell what changed since. A program
+        saved whole holds its pre-compiled sub-modules too, a state does not."""
         from dspy.primitives import libraries
 
         records = {}
-        for name, declared in self.named_libraries():
+        for name, declared in self.named_libraries(skip_compiled):
             if not declared:
                 continue
             try:
@@ -250,11 +252,11 @@ class BaseModule:
             records[name] = record
         return records
 
-    def _warn_of_library_changes(self, records):
+    def _warn_of_library_changes(self, records, skip_compiled=True):
         """Warn of what changed in the libraries of each module that ``records`` (``_library_records``) lists."""
         from dspy.primitives import libraries
 
-        declared = dict(self.named_libraries())
+        declared = dict(self.named_libraries(skip_compiled))
         for name, record in (records or {}).items():
             if name not in declared:
                 continue
@@ -316,7 +318,7 @@ class BaseModule:
         """
         metadata = {}
         metadata["dependency_versions"] = get_dependency_versions()
-        if records := self._library_records():
+        if records := self._library_records(skip_compiled=not save_program):
             metadata["libraries"] = records
         path = Path(path)
 

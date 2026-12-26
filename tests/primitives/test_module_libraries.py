@@ -231,6 +231,31 @@ def test_loading_warns_when_a_modules_libraries_changed_since_it_was_saved(shop,
     assert warnings_seen.text.count(changed) == 2
 
 
+class Nested(dspy.Module):
+    """A program with a pre-compiled sub-module, which a state leaves out and a program saved whole holds."""
+
+    def __init__(self, shop, compiled=True):
+        super().__init__()
+        self.rate = Rate(shop)
+        self.rate._compiled = compiled
+
+
+def test_loading_a_whole_program_warns_of_a_pre_compiled_sub_modules_libraries(shop, tmp_path, warnings_seen):
+    Nested(shop).save(tmp_path / "whole", save_program=True)
+    Nested(shop).save(tmp_path / "frozen.json")
+    assert "libraries" not in json.loads((tmp_path / "frozen.json").read_text())["metadata"]
+    Nested(shop, compiled=False).save(tmp_path / "state.json")
+    vat = tmp_path / "flexshop" / "vat.py"
+    vat.write_text(vat.read_text().replace("0.19", "0.21"))
+
+    Nested(shop).load(tmp_path / "state.json")  # leaves the sub-module as it is
+    assert "other versions of its libraries" not in warnings_seen.text
+    dspy.load(tmp_path / "whole", allow_pickle=True)
+    assert "rate.libraries: this program was saved with other versions of its libraries (flexshop/vat.py changed)" in (
+        warnings_seen.text
+    )
+
+
 def test_a_module_without_libraries_saves_no_library_record(tmp_path):
     class WithFlex(dspy.Module):
         def __init__(self):
