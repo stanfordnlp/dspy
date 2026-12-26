@@ -274,9 +274,10 @@ class PythonInterpreter:
                    Defaults to the ``DSPY_SANDBOX_CACHE`` environment variable, where ``0`` turns it off.
             sandbox_packages: Packages Pyodide ships (by the names in its package list) that a sandbox with dspy
                    (``provide_dspy``, as in ``dspy.RLM`` and ``dspy.Flex``) gets, with what they need, so its code can
-                   import them. The default, Pillow, is what ``dspy.Image.to_pil()`` needs. ``()`` leaves it out, for
-                   a smaller bundle that starts a little faster; images still pass through the sandbox, and
-                   ``to_pil()`` raises ``ImportError``. Each package makes the sandbox start a little slower.
+                   import them. They are Pyodide's builds, even if your environment has other versions. The default,
+                   Pillow, is what ``dspy.Image.to_pil()`` needs. ``()`` leaves it out, for a smaller bundle that
+                   starts a little faster; images still pass through the sandbox, and ``to_pil()`` raises
+                   ``ImportError``. Each package makes the sandbox start a little slower.
             execution_timeout: Maximum seconds for one execution, including host tool calls but not the sandbox's
                    start. A timeout stops the sandbox, so its state is lost. Python cannot stop a running host
                    function, so a tool that is still running finishes in a background thread, and its result is
@@ -374,7 +375,8 @@ class PythonInterpreter:
         self._busy = False  # whether the sandbox still owes a response
 
     def provide_dspy(self) -> None:
-        """Make ``import dspy`` work in the sandbox, with the host's dspy and Pyodide builds of its dependencies.
+        """Make ``import dspy`` work in the sandbox, with the host's dspy and its dependencies, as this environment
+        has them where Pyodide can run them, otherwise as Pyodide builds them.
 
         The first call for a dspy source tree fetches the dependencies, byte-compiles the bundle, and records the
         memory of a sandbox that has imported it (see ``dspy.primitives.sandbox_bundle``). The sandbox restores that
