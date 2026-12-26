@@ -67,6 +67,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - `Predict` and `Evaluate` now export nested examples and Pydantic models with fields such as `HttpUrl` to JSON instead of raising `TypeError`.
 - `dspy.LM` now matches OpenAI Chat compatibility overrides against the resolved model, not the provider prefix. For example, `gateway/reasoner` uses the reasoning settings for `reasoner`, just as capability checks do.
 - `dspy.LM` can now reload saved custom engines that subclass `dict` without mistaking the restored engine for a second serialized record.
+- On first use, DSPy now requests the upstream LiteLLM model metadata map gzip-compressed (about 0.4 MB instead of 6.6 MB) and waits at most 2 seconds in total for it, DNS included. Previously the 5-second timeout applied to each socket operation, so a dropped connection cost 5 seconds and a slow link could take much longer. If the download doesn't finish in time, the bundled snapshot is used for the rest of the process, as it already was when the download failed. `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. ([#11204](https://github.com/stanfordnlp/dspy/pull/11204))
 
 ### Deprecations
 
