@@ -18,6 +18,42 @@ from dspy.utils.saving import get_dependency_versions
 logger = logging.getLogger(__name__)
 
 
+def _copy_value(value, memo):
+    # Discard partial copies left in the memo if a nested value cannot be copied.
+    local = memo.copy()
+    try:
+        result = copy.deepcopy(value, local)
+    except Exception:
+        pass
+    else:
+        memo.update(local)
+        return result
+
+    if isinstance(value, BaseModule):
+        copied = memo[id(value)] = type(value).__new__(type(value))
+        for name, item in vars(value).items():
+            setattr(copied, name, _copy_value(item, memo))
+        return copied
+    if isinstance(value, tuple):
+        items = tuple.__new__(type(value), (_copy_value(item, memo) for item in value))
+        return memo.setdefault(id(value), items)
+
+    # Keep subclass behavior (for example, a defaultdict's factory).
+    try:
+        copied = memo[id(value)] = copy.copy(value)
+    except Exception:
+        logger.warning("Cannot copy %s; keeping the original reference.", type(value).__name__)
+        return value
+    if copied is not value and isinstance(value, (list, dict)):
+        copied.clear()
+        if isinstance(value, list):
+            copied.extend(_copy_value(item, memo) for item in value)
+        else:
+            for key, item in value.items():
+                copied[_copy_value(key, memo)] = _copy_value(item, memo)
+    return copied
+
+
 class BaseModule:
     def __init__(self):
         pass
@@ -110,41 +146,8 @@ class BaseModule:
         return [param for _, param in self.named_parameters()]
 
     def deepcopy(self):
-        """Deep copy the module.
-
-        This is a tweak to the default python deepcopy that only deep copies `self.parameters()`, and for other
-        attributes, we just do the shallow copy.
-        """
-        try:
-            # If the instance itself is copyable, we can just deep copy it.
-            # Otherwise we will have to create a new instance and copy over the attributes one by one.
-            return copy.deepcopy(self)
-        except Exception:
-            pass
-
-        # Create an empty instance.
-        new_instance = self.__class__.__new__(self.__class__)
-        # Set attribuetes of the copied instance.
-        for attr, value in self.__dict__.items():
-            if isinstance(value, BaseModule):
-                setattr(new_instance, attr, value.deepcopy())
-            else:
-                try:
-                    # Try to deep copy the attribute
-                    setattr(new_instance, attr, copy.deepcopy(value))
-                except Exception:
-                    logging.warning(
-                        f"Failed to deep copy attribute '{attr}' of {self.__class__.__name__}, "
-                        "falling back to shallow copy or reference copy."
-                    )
-                    try:
-                        # Fallback to shallow copy if deep copy fails
-                        setattr(new_instance, attr, copy.copy(value))
-                    except Exception:
-                        # If even the shallow copy fails, we just copy over the reference.
-                        setattr(new_instance, attr, value)
-
-        return new_instance
+        """Copy the module graph, falling back to shallow copies for uncopyable leaves."""
+        return _copy_value(self, {})
 
     def reset_copy(self):
         """Deep copy the module and reset all parameters."""
