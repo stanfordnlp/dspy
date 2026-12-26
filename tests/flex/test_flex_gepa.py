@@ -23,6 +23,7 @@ from dspy.teleprompt.bootstrap_trace import FailedPrediction
 from dspy.teleprompt.gepa.gepa import DspyGEPAResult
 from dspy.teleprompt.gepa.gepa_flex_utils import enumerate_flex_submodules
 from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
+from dspy.utils.callback import BaseCallback
 from dspy.utils.dummies import DummyLM
 from dspy.utils.exceptions import LMRateLimitError
 
@@ -664,9 +665,8 @@ def test_gepa_plain_module_requires_trainset() -> None:
 
 
 def test_metric_exception_scores_failure_instead_of_aborting() -> None:
-    """Parity with non-Flex GEPA scoring: there the metric runs inside Evaluate's executor, so a
-    raising metric costs that example failure_score. The flex path calls the metric directly and
-    must convert the exception the same way rather than aborting the whole optimization."""
+    """Parity with non-Flex GEPA scoring: a raising metric costs that example failure_score rather
+    than aborting the whole optimization. So does a metric that returns no score."""
     from dspy.teleprompt.gepa.gepa_flex_utils import evaluate_with_trace
 
     class Echo2(dspy.Module):
@@ -676,9 +676,9 @@ def test_metric_exception_scores_failure_instead_of_aborting() -> None:
     def metric(example, pred, trace=None):
         if example.q == "bad":
             raise RuntimeError("metric bug on this example")
-        return 1.0
+        return None if example.q == "unscored" else 1.0
 
-    batch = [dspy.Example(q="good").with_inputs("q"), dspy.Example(q="bad").with_inputs("q")]
+    batch = [dspy.Example(q=q).with_inputs("q") for q in ("good", "bad", "unscored")]
     result = evaluate_with_trace(
         Echo2(),
         batch,
@@ -688,5 +688,31 @@ def test_metric_exception_scores_failure_instead_of_aborting() -> None:
         callback_metadata=None,
         capture_traces=True,
     )
-    assert result.scores == [1.0, 0.0]  # the raising example scores failure_score, the rest still count
+    assert result.scores == [1.0, 0.0, 0.0]  # those two score failure_score, the rest still count
     assert result.outputs[0].a == "good"
+
+
+def test_flex_evaluation_reports_metric_scores_to_callbacks() -> None:
+    """Experiment trackers read a candidate's score from `on_evaluate_end`, so it must be the
+    metric's average and not the share of examples that ran."""
+    reported = []
+
+    class Recorder(BaseCallback):
+        def on_evaluate_end(self, call_id, outputs, exception=None):
+            reported.append(outputs.score)
+
+    class EchoWithFlex(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.flex = dspy.Flex(Echo)  # its presence selects the Flex scoring path
+
+        def forward(self, q):
+            return dspy.Prediction(a=q)
+
+    batch = [dspy.Example(q=q, a="yes").with_inputs("q") for q in ("yes", "no", "no", "no")]
+    adapter = DspyAdapter(student_module=EchoWithFlex(), metric_fn=_metric, feedback_map={})
+    with dspy.context(callbacks=[Recorder()]):
+        result = adapter.evaluate(batch, {})
+
+    assert result.scores == [1.0, 0.0, 0.0, 0.0]
+    assert reported == [25.0]
