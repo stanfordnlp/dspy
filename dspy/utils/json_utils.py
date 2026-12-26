@@ -3,6 +3,7 @@ import datetime
 import enum
 import functools
 import json
+import math
 import re
 import uuid
 from typing import Any
@@ -26,11 +27,14 @@ def _format_small_float(match: re.Match[str]) -> str:
     return f"{mantissa}e-{exponent}"
 
 
-def _sorted(obj: Any) -> Any:
+def _prepare(obj: Any, sort_keys: bool) -> Any:
     if isinstance(obj, dict):
-        return {key: _sorted(obj[key]) for key in sorted(obj)}
+        keys = sorted(obj) if sort_keys else obj
+        return {key: _prepare(obj[key], sort_keys) for key in keys}
     if isinstance(obj, (list, tuple)):
-        return [_sorted(value) for value in obj]
+        return [_prepare(value, sort_keys) for value in obj]
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
     return obj
 
 
@@ -40,11 +44,14 @@ def _default(obj: Any, sort_keys: bool) -> Any:
     if isinstance(obj, uuid.UUID):
         return str(obj)
     if isinstance(obj, enum.Enum):
-        return _sorted(obj.value) if sort_keys else obj.value
+        return _prepare(obj.value, sort_keys)
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         # Like orjson: skip private fields and keep declaration order, even when sorting keys.
-        data = {field.name: getattr(obj, field.name) for field in dataclasses.fields(obj) if not field.name.startswith("_")}
-        return {key: _sorted(value) for key, value in data.items()} if sort_keys else data
+        return {
+            field.name: _prepare(getattr(obj, field.name), sort_keys)
+            for field in dataclasses.fields(obj)
+            if not field.name.startswith("_")
+        }
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
@@ -53,11 +60,13 @@ def dumps(obj: Any, *, indent: int | None = None, sort_keys: bool = False) -> st
 
     Output is compact (or indented with `indent`), keeps non-ASCII characters as-is, and serializes
     datetimes, dates, times, UUIDs, enums, dataclasses, and small-exponent floats like orjson did.
-    Cache keys hash this output, so changing its format invalidates existing caches.
+    Non-finite floats become JSON null. Cache keys hash this output, so changing its format
+    invalidates existing caches.
     """
     result = json.dumps(
-        _sorted(obj) if sort_keys else obj,
+        _prepare(obj, sort_keys),
         ensure_ascii=False,
+        allow_nan=False,
         indent=indent,
         separators=None if indent else (",", ":"),
         default=functools.partial(_default, sort_keys=sort_keys),
