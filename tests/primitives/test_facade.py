@@ -9,6 +9,8 @@ import inspect
 import json
 import math
 import sys
+import threading
+import time
 import types
 import typing
 import uuid
@@ -476,6 +478,59 @@ def test_a_nested_interpreter_refuses_a_resume_with_no_call_waiting():
             nested.resume({"value": 1})  # the execution is done
     finally:
         nested.close()
+
+
+def test_a_nested_interpreter_closes_while_its_code_runs():
+    # As when the parent sandbox times out: one thread still waits for the nested code while another closes.
+    from dspy.primitives.facade import _NestedInterpreter
+
+    nested = _NestedInterpreter(dspy.LocalInterpreter(), {}, HostValues())
+    assert nested.execute("1 + 1", {}, {}, None) == {"output": 2}
+    results = []
+    waiting = threading.Thread(target=lambda: results.append(nested.execute("while True: pass", {}, {}, None)), daemon=True)
+    waiting.start()
+    while not nested._waiting:
+        time.sleep(0.01)
+    closing = threading.Thread(target=nested.close, daemon=True)
+    closing.start()
+    closing.join(10)
+    waiting.join(10)
+    assert not closing.is_alive() and not waiting.is_alive()
+    assert results[0]["error"]["type"] == "CodeInterpreterError"
+
+
+def test_a_nested_interpreter_closes_while_its_code_waits_for_the_parent():
+    from dspy.primitives.facade import _NestedInterpreter
+
+    nested = _NestedInterpreter(dspy.LocalInterpreter(), {}, HostValues())
+    code = "for _ in range(3):\n    try: helper()\n    except Exception: pass"
+    assert nested.execute(code, {}, {"helper": {}}, None)["call"]["name"] == "helper"
+    closing = threading.Thread(target=nested.close, daemon=True)
+    closing.start()
+    closing.join(10)
+    assert not closing.is_alive()
+
+
+def test_an_rlm_returns_when_it_times_out_during_a_nested_rlm():
+    lm = DummyLM([
+        {"plan": "delegate", "code": "import dspy\ndspy.RLM('task -> answer')(task='slow')"},
+        {"plan": "work", "code": "while True: pass"},
+    ])
+    rlm = dspy.RLM("task -> answer", interpreter_factory=lambda: dspy.LocalInterpreter(execution_timeout=2))
+    errors = []
+
+    def call():
+        with dspy.context(lm=lm):
+            try:
+                rlm(task="outer")
+            except CodeInterpreterError as e:
+                errors.append(str(e))
+
+    calling = threading.Thread(target=call, daemon=True)
+    calling.start()
+    calling.join(20)
+    assert not calling.is_alive()
+    assert "execution timeout of 2 seconds" in errors[0]
 
 
 def test_stand_ins_for_sandbox_functions_take_their_parameter_kinds_by_name():
