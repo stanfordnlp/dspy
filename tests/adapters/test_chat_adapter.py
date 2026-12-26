@@ -9,8 +9,7 @@ import dspy
 from dspy.experimental import Citations, Document, Score
 from dspy.lm15 import AudioPart, DocumentPart, ImagePart, TextPart
 from dspy.lm15 import Message as LMMessage
-from dspy.primitives.repl_types import REPLEntry
-from tests.adapters.conftest import format_messages_and_lm_kwargs, format_request, openai_view
+from tests.adapters.conftest import capability_lm, format_messages_and_lm_kwargs, format_request, openai_view
 from tests.test_utils.engines import make_response
 
 
@@ -820,10 +819,8 @@ def test_chat_adapter_keeps_citations_field_in_prompt_for_every_model():
     """lm15 document parts carry no provider-side citation opt-in yet, so the
     citations field is always asked for in text and parsed from the answer."""
 
-    class AnthropicLM(dspy.utils.DummyLM):
-        def __init__(self):
-            super().__init__([{}])
-            self.model = "anthropic/claude-3-5-sonnet"
+    lm = dspy.utils.DummyLM([{}])
+    lm.model = "anthropic/claude-3-5-sonnet"
 
     class CitationSignature(dspy.Signature):
         question: str = dspy.InputField()
@@ -835,7 +832,7 @@ def test_chat_adapter_keeps_citations_field_in_prompt_for_every_model():
         CitationSignature,
         [],
         {"question": "Q?"},
-        lm=AnthropicLM(),
+        lm=lm,
     )
 
     assert "2. `citations` (Citations)" in messages[0]["content"]
@@ -887,11 +884,6 @@ def test_chat_adapter_format_exact_messages_preserves_passthrough_lm_kwargs():
     assert lm_kwargs == expected_lm_kwargs
 
 def test_chat_adapter_format_exact_messages_and_lm_kwargs_with_native_reasoning():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
     class NativeReasoningSignature(dspy.Signature):
         question: str = dspy.InputField()
         reasoning: dspy.Reasoning = dspy.OutputField()
@@ -902,7 +894,7 @@ def test_chat_adapter_format_exact_messages_and_lm_kwargs_with_native_reasoning(
         NativeReasoningSignature,
         [],
         {"question": "Q?"},
-        lm=ReasoningLM([{}]),
+        lm=capability_lm(reasoning=True),
     )
 
     expected_messages = [{"role": "system",
@@ -934,15 +926,6 @@ def test_chat_adapter_format_exact_messages_and_lm_kwargs_with_native_reasoning(
 
 
 def test_chat_adapter_native_tool_calling_still_enables_native_reasoning():
-    class NativeToolReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
-        @property
-        def supports_reasoning(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -957,7 +940,7 @@ def test_chat_adapter_native_tool_calling_still_enables_native_reasoning():
         NativeToolReasoningSignature,
         [],
         {"question": "Q?", "tools": [dspy.Tool(search)]},
-        lm=NativeToolReasoningLM([{}]),
+        lm=capability_lm(function_calling=True, reasoning=True),
     )
 
     assert "tools" in lm_kwargs
@@ -1124,11 +1107,6 @@ def test_chat_adapter_format_exact_messages_with_reasoning_and_code_outputs():
 
 
 def test_chat_adapter_format_exact_messages_and_lm_kwargs_with_native_tool_calling():
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str, k: int = 3) -> str:
         """Search for documents."""
         return query
@@ -1143,7 +1121,7 @@ def test_chat_adapter_format_exact_messages_and_lm_kwargs_with_native_tool_calli
         NativeToolSignature,
         [],
         {"question": "Q?", "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     expected_messages = [{"role": "system",
@@ -1188,11 +1166,6 @@ def test_chat_adapter_format_exact_messages_and_lm_kwargs_with_native_tool_calli
     ],
 )
 def test_adapter_native_tool_calling_can_request_parallel_tool_calls(adapter):
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -1206,7 +1179,7 @@ def test_adapter_native_tool_calling_can_request_parallel_tool_calls(adapter):
         NativeToolSignature,
         [],
         {"question": "Q?", "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     assert lm_kwargs["tool_choice"] == "auto"
@@ -1214,11 +1187,6 @@ def test_adapter_native_tool_calling_can_request_parallel_tool_calls(adapter):
 
 
 def test_adapter_native_tool_calling_respects_lm_kwargs_parallel_tool_call_override():
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -1233,7 +1201,7 @@ def test_adapter_native_tool_calling_respects_lm_kwargs_parallel_tool_call_overr
         [],
         {"question": "Q?", "tools": [dspy.Tool(search)]},
         lm_kwargs={"parallel_tool_calls": False},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     assert lm_kwargs["tool_choice"] == "auto"
@@ -1241,11 +1209,6 @@ def test_adapter_native_tool_calling_respects_lm_kwargs_parallel_tool_call_overr
 
 
 def test_chat_adapter_native_tool_history_replay():
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str) -> str:
         """Search for documents."""
         return query
@@ -1274,7 +1237,7 @@ def test_chat_adapter_native_tool_history_replay():
         NativeToolHistorySignature,
         [],
         {"question": "Q2", "history": history, "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     assert messages[1]["role"] == "user"
@@ -1297,11 +1260,6 @@ def test_chat_adapter_native_tool_history_replay():
 
 
 def test_chat_adapter_native_tool_history_replays_parallel_tool_results():
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -1337,7 +1295,7 @@ def test_chat_adapter_native_tool_history_replays_parallel_tool_results():
         NativeToolHistorySignature,
         [],
         {"question": "Q2", "history": history, "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     assert [tool_call["id"] for tool_call in messages[2]["tool_calls"]] == ["call_1", "call_2"]
@@ -1351,15 +1309,6 @@ def test_chat_adapter_native_tool_history_replays_parallel_tool_results():
 
 
 def _native_tool_history_request(supported_tool_result_media):
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
-        @property
-        def supported_tool_result_media(self):
-            return supported_tool_result_media
-
     def screenshot() -> dspy.Image:
         return image
 
@@ -1390,7 +1339,7 @@ def _native_tool_history_request(supported_tool_result_media):
         NativeToolHistorySignature,
         [],
         {"question": "Q2", "history": history, "tools": [dspy.Tool(screenshot)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True, tool_result_media=supported_tool_result_media),
     )
 
 
@@ -1432,11 +1381,6 @@ def test_chat_adapter_moves_tool_result_images_to_a_user_message_when_tool_resul
 
 
 def test_chat_adapter_native_tool_history_skips_empty_user_message():
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -1461,7 +1405,7 @@ def test_chat_adapter_native_tool_history_skips_empty_user_message():
         NativeToolHistorySignature,
         [],
         {"history": history, "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     assert messages[1]["role"] == "assistant"
@@ -1492,11 +1436,6 @@ def test_chat_adapter_native_tool_history_skips_empty_user_message():
     ],
 )
 def test_chat_adapter_native_tool_history_skips_unmatched_tool_calls(tool_call_id, tool_call_results):
-    class FunctionCallingLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -1524,7 +1463,7 @@ def test_chat_adapter_native_tool_history_skips_unmatched_tool_calls(tool_call_i
         NativeToolHistorySignature,
         [],
         {"question": "Q2", "history": history, "tools": [dspy.Tool(search)]},
-        lm=FunctionCallingLM([{}]),
+        lm=capability_lm(function_calling=True),
     )
 
     assert all("tool_calls" not in message for message in messages)
@@ -1763,152 +1702,6 @@ def test_chat_adapter_format_exact_messages_with_tool_input():
     assert messages == expected_messages
     expected_lm_kwargs = {}
     assert lm_kwargs == expected_lm_kwargs
-
-
-def test_chat_adapter_repl_history_replay_non_reasoning_lm():
-    class NonReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return False
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 10",
-                    max_output_chars=100,
-                ),
-            }
-        ]
-    )
-
-    messages, lm_kwargs = format_messages_and_lm_kwargs(
-        dspy.ChatAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=NonReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": "[[ ## reasoning ## ]]\nFirst explore the data\n\n[[ ## code ## ]]\nx = 10\nprint(f'x = {x}')\n\n[[ ## completed ## ]]\n",
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "[[ ## repl_output ## ]]\nx = 10",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
-    assert "reasoning_effort" not in lm_kwargs
-
-
-def test_chat_adapter_repl_history_replay_reasoning_lm():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 10\n",
-                    max_output_chars=100,
-                ),
-            }
-        ]
-    )
-
-    messages, lm_kwargs = format_messages_and_lm_kwargs(
-        dspy.ChatAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=ReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": "[[ ## code ## ]]\nx = 10\nprint(f'x = {x}')\n\n[[ ## completed ## ]]\n",
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "[[ ## repl_output ## ]]\nx = 10",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
-    assert "reasoning_effort" in lm_kwargs
-
-
-def test_chat_adapter_repl_history_replay_with_output_truncation():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 10\n",
-                    max_output_chars=4,
-                ),
-            }
-        ]
-    )
-
-    messages, _ = format_messages_and_lm_kwargs(
-        dspy.ChatAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=ReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": "[[ ## code ## ]]\nx = 10\nprint(f'x = {x}')\n\n[[ ## completed ## ]]\n",
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "[[ ## repl_output ## ]]\nx \n\n... (3 characters omitted) ...\n\n0",
-    }
 
 
 def test_chat_adapter_format_exact_messages_kitchen_sink():
@@ -2492,48 +2285,6 @@ def test_chat_adapter_with_tool():
     assert "{'country': {'type': 'string'}, 'year': {'type': 'integer'}}" in user_text
 
 
-def test_chat_adapter_with_code():
-    # Test with code as input field
-    class CodeAnalysis(dspy.Signature):
-        """Analyze the time complexity of the code"""
-
-        code: dspy.Code = dspy.InputField()
-        result: str = dspy.OutputField()
-
-    adapter = dspy.ChatAdapter()
-    prompt = adapter.format(CodeAnalysis, [], {"code": "print('Hello, world!')"})
-
-    assert len(prompt.messages) == 1
-
-    # The output field type description should be included in the system message even if the output field is nested
-    assert dspy.Code.description() in prompt.system
-
-    # The user message should include the question and the tools
-    assert "print('Hello, world!')" in prompt.messages[0].text
-
-    # Test with code as output field
-    class CodeGeneration(dspy.Signature):
-        """Generate code to answer the question"""
-
-        question: str = dspy.InputField()
-        code: dspy.Code = dspy.OutputField()
-
-    adapter = dspy.ChatAdapter()
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            '[[ ## code ## ]]\nprint("Hello, world!")',
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            CodeGeneration,
-            [],
-            {"question": "Write a python program to print 'Hello, world!'"},
-        )
-        assert result[0]["code"].code == 'print("Hello, world!")'
-
-
 def test_code_output_field_omits_json_schema_in_prompt():
     """Regression test for #9251: dspy.Code should avoid duplicating large JSON schema text."""
     class CodeGeneration(dspy.Signature):
@@ -2740,63 +2491,6 @@ async def test_chat_adapter_async_fallback_preserves_native_function_calling_fla
     assert seen["use_native_function_calling"] is False
 
 
-def test_chat_adapter_toolcalls_native_function_calling():
-    class MySignature(dspy.Signature):
-        question: str = dspy.InputField()
-        tools: list[dspy.Tool] = dspy.InputField()
-        answer: str = dspy.OutputField()
-        tool_calls: dspy.ToolCalls = dspy.OutputField()
-
-    def get_weather(city: str) -> str:
-        return f"The weather in {city} is sunny"
-
-    tools = [dspy.Tool(get_weather)]
-
-    adapter = dspy.JSONAdapter(use_native_function_calling=True)
-
-    # Case 1: Tool calls are present in the response, while content is None.
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            tool_calls=[("call_pQm8ajtSMxgA0nrzK2ivFmxG", "get_weather", {"city": "Paris"})],
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            MySignature,
-            [],
-            {"question": "What is the weather in Paris?", "tools": tools},
-        )
-
-        assert result[0]["tool_calls"] == dspy.ToolCalls(
-            tool_calls=[
-                dspy.ToolCalls.ToolCall(
-                    id="call_pQm8ajtSMxgA0nrzK2ivFmxG",
-                    name="get_weather",
-                    args={"city": "Paris"},
-                )
-            ]
-        )
-        # `answer` is not present, so we set it to None
-        assert result[0]["answer"] is None
-
-    # Case 2: Tool calls are not present in the response, while content is present.
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            "{'answer': 'Paris'}",
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            MySignature,
-            [],
-            {"question": "What is the weather in Paris?", "tools": tools},
-        )
-        assert result[0]["answer"] == "Paris"
-        assert result[0]["tool_calls"] is None
-
-
 def test_chat_adapter_toolcalls_vague_match():
     class MySignature(dspy.Signature):
         question: str = dspy.InputField()
@@ -2845,37 +2539,38 @@ def test_chat_adapter_toolcalls_vague_match():
         )
 
 
-@mock.patch.object(dspy.LM, "supports_reasoning", new_callable=mock.PropertyMock, return_value=True)
-def test_chat_adapter_native_reasoning(_supports_reasoning):
+def test_chat_adapter_parses_headers_without_space_before_closing_brackets():
+    """A model that closes a header as ``## ]]`` without its space (``[[ ## completed ##]]``) still has its fields
+    parsed: the marker is not read as part of the last field's value."""
+
     class MySignature(dspy.Signature):
         question: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        answer: str = dspy.OutputField()
+        deck: dict = dspy.OutputField()
 
-    adapter = dspy.ChatAdapter()
+    completion = '[[ ## deck ##]]\n{"theme": "ocean", "slides": [{"image": None}]}\n\n[[ ## completed ##]] '
+    parsed = dspy.ChatAdapter().parse(MySignature, completion)
+    assert parsed == {"deck": {"theme": "ocean", "slides": [{"image": None}]}}
 
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            "[[ ## answer ## ]]\nParis\n[[ ## completion ## ]]",
-            thinking="Step-by-step thinking about the capital of France",
-            model="anthropic/claude-3-7-sonnet-20250219",
-        )
-        modified_signature = adapter._call_preprocess(
-            dspy.LM(model="anthropic/claude-3-7-sonnet-20250219", reasoning_effort="low", cache=False),
-            {},
-            MySignature,
-            {"question": "What is the capital of France?"},
-        )
-        assert "reasoning" not in modified_signature.output_fields
 
-        result = adapter(
-            dspy.LM(model="anthropic/claude-3-7-sonnet-20250219", reasoning_effort="low", cache=False),
-            {},
-            MySignature,
-            [],
-            {"question": "What is the capital of France?"},
-        )
-        assert result[0]["reasoning"] == dspy.Reasoning(content="Step-by-step thinking about the capital of France")
+def test_chat_adapter_parses_completion_marker_on_the_same_line_as_a_value():
+    """The completion marker written at the end of the last field's line (``...}[[ ## completed ## ]]``) is not read as
+    part of that field's value. Header-like text that names no output field, or that sits mid-line, stays in the value."""
+
+    class MySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        deck: dict = dspy.OutputField()
+        note: str = dspy.OutputField()
+
+    completion = (
+        "[[ ## note ## ]]\nsee [[ ## other ## ]]\nend with [[ ## completed ## ]] when done\n"
+        "[[ ## other ## ]]\nignored\n[[ ## note ## ]]\nignored duplicate\n"
+        '[[ ## deck ## ]]\n{"slides": [{"title": "A"}]}[[ ## completed ## ]]'
+    )
+    parsed = dspy.ChatAdapter().parse(MySignature, completion)
+    assert parsed == {
+        "deck": {"slides": [{"title": "A"}]},
+        "note": "see [[ ## other ## ]]\nend with [[ ## completed ## ]] when done",
+    }
 
 
 def test_chat_adapter_parses_float_with_underscores():

@@ -440,6 +440,51 @@ def test_react_native_tool_loop_replays_tool_result_with_provider_id(adapter, ma
     )
 
 
+def test_react_json_adapter_uses_native_tools_without_competing_response_format():
+    class SchemaPreferringEngine(_ToolCallEngine):
+        supports_response_schema = True
+        supported_params = frozenset({"response_format", "tools"})
+
+        def complete(self, request):
+            if request.config.response_format is not None:
+                self.requests.append(request)
+                return make_response('{"next_thought": "I should use a tool."}', model=request.model)
+            return super().complete(request)
+
+    def lookup(query: str) -> str:
+        return f"found {query}"
+
+    engine = SchemaPreferringEngine([("call_provider_1", "lookup", {"query": "cats"})], "found cats")
+    lm = _ToolCallLM("custom/model", engine=engine, cache=False)
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter()):
+        pred = dspy.ReAct("question -> answer", tools=[lookup])(question="cats")
+
+    assert pred.answer == "found cats"
+    assert pred.termination_reason == "submit"
+    assert len(engine.requests) == 2
+    assert all(request.tools and request.config.response_format is None for request in engine.requests)
+
+
+def test_react_json_adapter_keeps_text_tool_calls_when_native_tools_are_unavailable():
+    def lookup(query: str) -> str:
+        return f"found {query}"
+
+    lm = recording_lm([
+        '{"next_thought": "Look up cats.", "tool_calls": {"tool_calls": [{"name": "lookup", "args": {"query": "cats"}}]}}',
+        '{"next_thought": "Submit the result.", "tool_calls": {"tool_calls": [{"name": "submit", "args": {"answer": "found cats"}}]}}',
+    ])
+    lm.engine.supports_function_calling = False
+    lm.engine.supports_reasoning = False
+    with dspy.context(lm=lm, adapter=dspy.JSONAdapter()):
+        pred = dspy.ReAct("question -> answer", tools=[lookup])(question="cats")
+
+    assert pred.answer == "found cats"
+    assert pred.termination_reason == "submit"
+    assert len(lm.engine.requests) == 2
+    assert all(not request.tools and request.config.response_format["type"] == "json_object"
+               for request in lm.engine.requests)
+
+
 @pytest.mark.parametrize(
     "adapter",
     [None, dspy.ChatAdapter(use_native_function_calling=True, parallel_tool_calls=True)],
