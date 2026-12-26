@@ -282,9 +282,8 @@ def test_a_saved_program_warns_once_when_your_code_changed_under_it(shop, tmp_pa
     vat = tmp_path / "flexshop" / "vat.py"
     vat.write_text(vat.read_text().replace("0.19", "0.21"))  # what it does, not how it is called
     os.utime(vat, (time.time() + 60,) * 2)  # Python takes a file of the same size and second for unchanged
-    flex_module._checked.clear()  # as in another process
 
-    assert loaded(lines=LINES, country="DE").total_cents == 1210
+    assert loaded(lines=LINES, country="DE").total_cents == 1210  # in this process, as in a notebook
     assert "validated against another environment (flexshop/vat.py changed)" in warnings_seen.text
     assert loaded.check_environment() == ["flexshop/vat.py changed"]
     warnings_seen.clear()

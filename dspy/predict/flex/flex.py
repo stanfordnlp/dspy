@@ -24,7 +24,7 @@ from dspy.primitives.code_interpreter import (
     _validate_interpreter_factory,
     resolve_interpreter_factory,
 )
-from dspy.primitives.libraries import Libraries, differences, wheel_changes, wheel_digest, with_types
+from dspy.primitives.libraries import Libraries, differences, snapshot, wheel_changes, wheel_digest, with_types
 from dspy.primitives.module import Module
 from dspy.primitives.python_interpreter import PythonInterpreter
 from dspy.signatures.signature import Signature, ensure_signature
@@ -276,12 +276,14 @@ class Flex(Module, Parameter):
         return changes
 
     def _comparison(self) -> tuple[str, Any]:
-        """What the outcome of ``_changes`` depends on: the record, the libraries and tools this module has now, and
-        where its interpreters come from. Two modules alike in all of these would be told the same."""
+        """What the outcome of ``_changes`` depends on: the record, the libraries and tools this module has now, what
+        the record lists as this machine has it now, and where its interpreters come from. Two modules alike in all of
+        these would be told the same."""
         tools = {name: _fingerprint(tool) for name, tool in self._flex_ctx.tools_by_name().items()}
         wheels = {wheel.name: wheel_digest(wheel) for wheel in self._libraries.wheels if wheel.is_file()}
+        here = snapshot(self._environment or {})
         described = json.dumps(
-            [self._environment, self._libraries.declaration(), wheels, tools], sort_keys=True, default=str
+            [self._environment, self._libraries.declaration(), here, wheels, tools], sort_keys=True, default=str
         )
         factory = resolve_interpreter_factory(self._interpreter_factory)
         try:
