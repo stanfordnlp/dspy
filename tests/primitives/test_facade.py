@@ -511,12 +511,16 @@ def test_a_nested_interpreter_closes_while_its_code_waits_for_the_parent():
     assert not closing.is_alive()
 
 
-def test_an_rlm_returns_when_it_times_out_during_a_nested_rlm():
+@pytest.mark.parametrize(
+    "interpreter_type",
+    [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=pytest.mark.deno)],
+)
+def test_an_rlm_returns_when_it_times_out_during_a_nested_rlm(interpreter_type):
     lm = DummyLM([
         {"plan": "delegate", "code": "import dspy\ndspy.RLM('task -> answer')(task='slow')"},
         {"plan": "work", "code": "while True: pass"},
     ])
-    rlm = dspy.RLM("task -> answer", interpreter_factory=lambda: dspy.LocalInterpreter(execution_timeout=2))
+    rlm = dspy.RLM("task -> answer", interpreter_factory=lambda: interpreter_type(execution_timeout=2))
     errors = []
 
     def call():
