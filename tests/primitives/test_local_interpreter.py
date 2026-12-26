@@ -1,8 +1,10 @@
 import contextvars
+import io
 import os
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -79,6 +81,15 @@ def test_shutdown_terminates_descendant_processes():
     finally:
         interpreter.shutdown()
         path.unlink(missing_ok=True)
+
+
+def test_a_closed_worker_output_reads_as_the_end_of_the_worker():
+    # Another thread can stop the worker and close its output mid-read; an execution would wait forever without the end.
+    output = io.StringIO()
+    output.close()
+    interpreter = dspy.LocalInterpreter()
+    interpreter._read_responses(types.SimpleNamespace(stdout=output))
+    assert interpreter._responses.get_nowait() is None
 
 
 def test_tools_and_typed_submit():

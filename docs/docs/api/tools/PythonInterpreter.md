@@ -44,6 +44,23 @@ plain one. To start interpreters before they are needed, see [`InterpreterPool`]
 `provide(libraries)` adds your own [`libraries`](Libraries.md) to the sandbox. Call it before the interpreter starts.
 After that, a library the interpreter lacks raises an error.
 
+## Execution Timeout
+
+By default, code can run forever: a `while True: pass` never returns. `execution_timeout` limits each execution, in
+seconds. Time spent in host tools and LM calls counts, starting the sandbox doesn't. In `dspy.Flex`, one execution is
+the whole `forward()`, so leave room for its LM calls.
+
+```python
+rlm = dspy.RLM(
+    "question -> answer",
+    interpreter_factory=lambda: dspy.PythonInterpreter(execution_timeout=60),
+)
+```
+
+At the limit, DSPy stops the sandbox and raises `CodeInterpreterError`, which ends the RLM call. The sandbox's state is
+lost. Python cannot stop a host tool that is still running: it finishes in a background thread, and its result is
+discarded.
+
 ## Execution Instructions
 
 `PythonInterpreter.execution_instructions` describes stable constraints of its Pyodide execution environment. It

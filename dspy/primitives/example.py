@@ -338,21 +338,31 @@ class Example:
             >>> dspy.Example(question="Why?", answer="Because.").toDict()
             {'question': 'Why?', 'answer': 'Because.'}
         """
-        def convert_to_serializable(value):
-            if hasattr(value, "toDict"):
+        return _serialize(self._store, json_mode=False)
+
+
+def _serialize(obj, *, json_mode: bool, convert_examples: bool = True):
+    """Walk example fields, preserving Example objects for prompts and pickle state."""
+
+    def convert(value):
+        if convert_examples and hasattr(value, "toDict"):
+            if not json_mode:
                 return value.toDict()
-            elif isinstance(value, BaseModel):
-                # Handle Pydantic models (e.g., dspy.History)
-                return value.model_dump()
-            elif isinstance(value, list):
-                return [convert_to_serializable(item) for item in value]
-            elif isinstance(value, dict):
-                return {k: convert_to_serializable(v) for k, v in value.items()}
-            else:
-                return value
+            if isinstance(value, Example):
+                if type(value).toDict is Example.toDict:
+                    return convert(value._store)
+                # Overrides can call super().toDict(), so prepare their fields first.
+                value = value.copy()
+                value._store = convert(value._store)
+            return convert(value.toDict())
+        if isinstance(value, BaseModel):
+            return value.model_dump(mode="json") if json_mode else value.model_dump()
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if json_mode and isinstance(value, tuple):
+            return tuple(convert(item) for item in value)
+        if isinstance(value, dict):
+            return {key: convert(item) for key, item in value.items()}
+        return value
 
-        serializable_store = {}
-        for k, v in self._store.items():
-            serializable_store[k] = convert_to_serializable(v)
-
-        return serializable_store
+    return convert(obj)

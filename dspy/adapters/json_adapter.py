@@ -7,14 +7,12 @@ import pydantic
 import regex
 from pydantic.fields import FieldInfo
 
-from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
+from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _has_output_fields, _StreamBoundary, _type_info
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
-    format_field_value,
+    _complete_fields,
     format_tool_calls,
-    get_annotation_name,
     parse_value,
     serialize_for_json,
     translate_field_type,
@@ -54,12 +52,16 @@ class JSONAdapter(ChatAdapter):
             parallel_tool_calls=parallel_tool_calls,
         )
 
+    @staticmethod
+    def _stream_boundary(field_name: str) -> _StreamBoundary:
+        return _StreamBoundary(f'"{field_name}":', None, ('"', '",', '" ', '"}'), "}")
+
     def _prepare_response_format(self, lm, lm_kwargs, signature):
         """Choose a format before execution; schema fallback never encloses an LM call."""
         if "response_format" not in lm.supported_params:
             return
         has_tool_calls = any(field.annotation == ToolCalls for field in signature.output_fields.values())
-        if _has_open_ended_mapping(signature) or (not self.use_native_function_calling and has_tool_calls) or not lm.supports_response_schema:
+        if _has_open_ended_mapping(signature) or has_tool_calls or not lm.supports_response_schema:
             lm_kwargs["response_format"] = {"type": "json_object"}
             return
         try:
@@ -76,8 +78,12 @@ class JSONAdapter(ChatAdapter):
         signature: type[Signature],
         inputs: dict[str, Any],
     ) -> type[Signature]:
+        tool_call_field = self._get_tool_call_output_field_name(signature)
         signature = super()._call_preprocess(lm, lm_kwargs, signature, inputs)
-        self._prepare_response_format(lm, lm_kwargs, signature)
+        if tool_call_field and tool_call_field not in signature.output_fields:
+            lm_kwargs["response_format"] = None
+        else:
+            self._prepare_response_format(lm, lm_kwargs, signature)
         return signature
 
     def format_field_structure(self, signature: type[Signature]) -> str:
@@ -100,17 +106,8 @@ class JSONAdapter(ChatAdapter):
         return "\n\n".join(parts).strip()
 
     def user_message_output_requirements(self, signature: type[Signature]) -> str:
-        def type_info(v):
-            if v.annotation == ToolCalls:
-                return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
-            return (
-                f" (must be formatted as a valid Python {get_annotation_name(v.annotation)})"
-                if v.annotation is not str
-                else ""
-            )
-
         message = "Respond with a JSON object in the following order of fields: "
-        message += ", then ".join(f"`{f}`{type_info(v)}" for f, v in signature.output_fields.items())
+        message += ", then ".join(f"`{f}`{_type_info(v)}" for f, v in signature.output_fields.items())
         message += "."
         return message
 
@@ -120,11 +117,8 @@ class JSONAdapter(ChatAdapter):
         outputs: dict[str, Any],
         missing_field_message=None,
     ) -> str:
-        fields_with_values = {
-            FieldInfoWithName(name=k, info=v): outputs.get(k, missing_field_message)
-            for k, v in signature.output_fields.items()
-        }
-        return self.format_field_with_value(fields_with_values, role="assistant")
+        fields = {FieldInfoWithName(k, v): outputs.get(k, missing_field_message) for k, v in signature.output_fields.items()}
+        return self.format_field_with_value(fields, role="assistant")
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         fields = json_repair.loads(completion)
@@ -144,21 +138,19 @@ class JSONAdapter(ChatAdapter):
                 message="LM response cannot be serialized to a JSON object.",
             )
 
-        fields = {k: v for k, v in fields.items() if k in signature.output_fields}
-
-        # Attempt to cast each value to type signature.output_fields[k].annotation.
+        outputs = signature.output_fields
+        fields = {k: v for k, v in fields.items() if k in outputs}
         for k, v in fields.items():
-            if k in signature.output_fields:
-                try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as exc:
-                    raise AdapterParseError(
-                        adapter_name=type(self).__name__, signature=signature, lm_response=completion,
-                        message=f"Failed to parse field {k}: {exc}", parsed_result=fields,
-                    ) from exc
+            try:
+                fields[k] = parse_value(v, outputs[k].annotation)
+            except ValueError as exc:
+                raise AdapterParseError(
+                    adapter_name=type(self).__name__, signature=signature, lm_response=completion,
+                    message=f"Failed to parse field {k}: {exc}", parsed_result=fields,
+                ) from exc
 
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="JSONAdapter",
                 signature=signature,
@@ -168,27 +160,19 @@ class JSONAdapter(ChatAdapter):
 
         return fields
 
-    def format_field_with_value(self, fields_with_values: dict[FieldInfoWithName, Any], role: str = "user") -> str:
-        """
-        Formats the values of the specified fields according to the field's DSPy type (input or output),
-        annotation (e.g. str, int, etc.), and the type of the value itself. Joins the formatted values
-        into a single string, which is a multiline string if there are multiple fields.
+    def format_field_with_value(self, fields_with_values: dict[FieldInfoWithName, Any], role: str | None = None) -> str:
+        """Render user fields as chat sections and assistant fields as a JSON object.
 
         Args:
             fields_with_values: A dictionary mapping information about a field to its corresponding value.
-        Returns:
-            The joined formatted values of the fields, represented as a string.
+            role: Defaults to "assistant" if any field is an output, otherwise "user".
         """
+        if role is None:
+            role = "assistant" if _has_output_fields(fields_with_values) else "user"
         if role == "user":
-            output = []
-            for field, field_value in fields_with_values.items():
-                formatted_field_value = format_field_value(field_info=field.info, value=field_value)
-                output.append(f"[[ ## {field.name} ## ]]\n{formatted_field_value}")
-            return "\n\n".join(output).strip()
-        else:
-            d = fields_with_values.items()
-            d = {k.name: format_tool_calls(k.info, v) for k, v in d}
-            return json.dumps(serialize_for_json(d), indent=2, ensure_ascii=False)
+            return super().format_field_with_value(fields_with_values)
+        values = {field.name: format_tool_calls(field.info, value) for field, value in fields_with_values.items()}
+        return json.dumps(serialize_for_json(values), indent=2, ensure_ascii=False)
 
     def format_finetune_data(
         self, signature: type[Signature], demos: list[dict[str, Any]], inputs: dict[str, Any], outputs: dict[str, Any]
