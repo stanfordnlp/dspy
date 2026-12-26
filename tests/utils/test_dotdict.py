@@ -27,11 +27,12 @@ def test_dotdict_deepcopy_list_self_reference():
 
 
 def test_dotdict_deepcopy_nested_values():
-    state = dotdict(nested=dotdict(items=[1, 2]))
+    state = dotdict(nested=dotdict(entries=[1, 2]))
 
     cloned = deepcopy(state)
 
     assert isinstance(cloned.nested, dotdict)
     assert cloned.nested is not state.nested
-    assert cloned.nested.items is not state.nested.items
+    assert cloned.nested.entries is not state.nested.entries
+    assert cloned.nested["entries"] is not state.nested["entries"]
     assert cloned == state
