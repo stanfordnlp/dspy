@@ -10,6 +10,8 @@ import pytest
 
 import dspy
 from dspy.adapters.types import Type
+from dspy.clients.call_result import attributes
+from dspy.clients.engines.streaming import EngineChunk
 from dspy.experimental import Citations, Document
 from dspy.streaming import StatusMessage, StatusMessageProvider, StreamResponse, streaming_response
 from dspy.streaming.messages import sync_send_to_stream
@@ -1999,6 +2001,24 @@ async def test_json_adapter_multiple_fields_detection():
 
     assert "first response" in first_content
     assert "second response" in second_content
+
+
+def test_json_listener_recognizes_closing_quote_across_split_escapes():
+    listener = dspy.streaming.StreamListener("answer", predict_name="p", allow_reuse=True)
+
+    def receive(text):
+        return listener.receive(EngineChunk(choices=[attributes({"delta": {"content": text}})]))
+
+    with dspy.context(adapter=dspy.JSONAdapter()):
+        for _ in range(2):
+            assert receive('{"answer":') is None
+            assert receive(" ") is None
+            assert receive('"A\\') == StreamResponse("p", "answer", '"A\\', False)
+            assert receive('"') is None  # Escaped by the previous chunk.
+            assert receive("}B\\") is None
+            assert receive("\\") is None  # An even number of backslashes leaves the next quote unescaped.
+            assert receive('"}') == StreamResponse("p", "answer", '"}B\\\\"', True)
+            assert listener.finalize() is None
 
 
 def test_stream_listener_could_form_end_identifier_chat_adapter():

@@ -68,7 +68,8 @@ class StreamListener:
         self.stream_start = False
         self.stream_end = False
         self.cache_hit = False
-        self.json_adapter_state = {"field_accumulated_messages": ""}
+        self._json_buffer = bytearray()
+        self._json_state = "start"
         self.value_started = False
         self.held_whitespace = ""
         self.xml_parser = None
@@ -201,11 +202,8 @@ class StreamListener:
                 chunk_message = concat_message[value_start_index:].lstrip()
 
                 if isinstance(adapter, JSONAdapter):
-                    # For JSONAdapter, we rely on partial json parsing to detect the end of the field we are listening
-                    # to, so we need to maintain a few extra states to help us with that.
-                    # We add an extra "{" to the beginning of the field_accumulated_messages, so we can detect the
-                    # appearance of the next key.
-                    self.json_adapter_state["field_accumulated_messages"] += "{" + start_identifier
+                    # Parse from the target field as if it were the first key in the object.
+                    self._json_buffer.extend(("{" + start_identifier).encode())
 
             elif self._buffered_message_end_with_start_identifier(concat_message.strip(), start_identifier):
                 # If the buffered message ends with part of the start_identifier, we keep looking for the
@@ -296,49 +294,50 @@ class StreamListener:
             self.xml_parser = None
 
     def _json_adapter_handle_stream_chunk(self, token: str, chunk_message: str) -> StreamResponse | None:
-        self.json_adapter_state["field_accumulated_messages"] += chunk_message
-        if self.json_adapter_state["field_accumulated_messages"].rstrip().endswith("}"):
-            # When the accumulated tokens end with a curly bracket, that means the streaming for the `dspy.Predict` we
-            # are listening to is probably finished, we need to run a check and decide whether to end the stream.
-            try:
-                # If the parse doesn't raise an error, that means the accumulated tokens is a valid json object. Because
-                # we add an extra "{" to the beginning of the field_accumulated_messages, so we know the streaming is
-                # finished.
-                from_json(self.json_adapter_state["field_accumulated_messages"].encode("utf-8"))
-                self.stream_end = True
-                last_token = self.flush()
-                right_curly_bracket_index = last_token.rfind("}")
-                token = (
-                    token + last_token[:right_curly_bracket_index] if token else last_token[:right_curly_bracket_index]
-                )
-                return StreamResponse(
-                    self.predict_name, self.signature_field_name, token, is_last_chunk=self.stream_end
-                )
-            except ValueError:
-                pass
-
         try:
-            parsed = from_json(
-                self.json_adapter_state["field_accumulated_messages"].encode("utf-8"),
-                allow_partial="trailing-strings",
-            )
-            if len(parsed) > 1:
-                # If partial json parsing finds a second key, that means the streaming for the field we are listening to
-                # is finished.
-                self.stream_end = True
-                last_token = self.flush()
+            self._json_buffer.extend(chunk_message.encode())
+        except UnicodeEncodeError:
+            # An unpaired surrogate makes this and all following prefixes unparseable.
+            self._json_state = "invalid"
 
-                keys = list(parsed.keys())
-                next_field_name = None
-                for key in keys:
-                    if key != self._wire_field_name:
-                        next_field_name = key
-                        break
+        # The object can't end or gain a second key while the first string value is open.
+        # Track escapes across chunks rather than reparsing the entire prefix for every token.
+        for char in chunk_message:
+            if self._json_state == "start":
+                if char.isspace():
+                    continue
+                self._json_state = "string" if char == '"' else "parse"
+            elif self._json_state == "escape":
+                self._json_state = "string"
+            elif self._json_state == "string":
+                if char == "\\":
+                    self._json_state = "escape"
+                elif char == '"':
+                    self._json_state = "parse"
+            if self._json_state in ("parse", "invalid"):
+                break
 
-                last_token_index = last_token.find(next_field_name)
-                token = token + last_token[:last_token_index] if token else last_token[:last_token_index]
-        except ValueError:
-            pass
+        if self._json_state == "parse":
+            if self._json_buffer.rstrip().endswith(b"}"):
+                try:
+                    from_json(self._json_buffer)
+                    self.stream_end = True
+                    last_token = self.flush()
+                    token = (token or "") + last_token[: last_token.rfind("}")]
+                except ValueError:
+                    pass
+
+            if not self.stream_end:
+                try:
+                    parsed = from_json(self._json_buffer, allow_partial="trailing-strings")
+                    if len(parsed) > 1:
+                        # A second key also ends the target field, even if the object is incomplete.
+                        self.stream_end = True
+                        last_token = self.flush()
+                        next_field_name = next(key for key in parsed if key != self._wire_field_name)
+                        token = (token or "") + last_token[: last_token.find(next_field_name)]
+                except ValueError:
+                    pass
 
         if token or self.stream_end:
             return StreamResponse(
