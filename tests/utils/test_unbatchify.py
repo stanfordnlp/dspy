@@ -1,10 +1,14 @@
+import gc
 import queue
 import threading
 import time
+import weakref
 from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 import dspy.utils.unbatchify as unbatchify_module
 from dspy.utils.unbatchify import Unbatchify
@@ -113,3 +117,48 @@ def test_unbatchify_honors_max_wait_time_under_trickling_input(monkeypatch):
     # The arrival at 16 belongs to the next window. Re-arming the full timeout
     # would instead include it in the first batch and flush that batch at 16.
     assert batches == [([1, 2], 10.0), ([3], 20.0)]
+
+
+@pytest.mark.parametrize("batch_fails", [False, True])
+def test_unbatchify_worker_does_not_keep_batch_fn_owner_alive(monkeypatch, batch_fails):
+    """An owner that passes its own method as batch_fn, as Embeddings does, must be collectable once dropped.
+
+    After a failed batch, the exception's traceback holds batch_fn's frame, and through it the owner.
+    """
+    waiting_for_input = threading.Event()
+
+    class SignalingQueue(queue.Queue):
+        def get(self, block=True, timeout=None):
+            if block:
+                waiting_for_input.set()
+            return super().get(block, timeout)
+
+    monkeypatch.setattr(unbatchify_module, "queue", SimpleNamespace(Queue=SignalingQueue, Empty=queue.Empty))
+
+    class Owner:
+        def __init__(self):
+            self.unbatcher = Unbatchify(batch_fn=self.process, max_wait_time=0.01)
+
+        def process(self, batch):
+            if batch_fails:
+                raise ValueError("backend unavailable")
+            return simple_batch_processor(batch)
+
+    owner = Owner()
+    if batch_fails:
+        with pytest.raises(ValueError, match="backend unavailable"):
+            owner.unbatcher(1)
+    else:
+        assert owner.unbatcher(1) == 2
+    owner_ref = weakref.ref(owner)
+    worker = owner.unbatcher.worker_thread
+
+    # Collect only once the worker has finished the batch and is idle again.
+    waiting_for_input.clear()
+    assert waiting_for_input.wait(timeout=2)
+    del owner
+    gc.collect()
+
+    assert owner_ref() is None
+    worker.join(timeout=2)
+    assert not worker.is_alive()
