@@ -573,6 +573,24 @@ def verify(record: dict[str, Any]) -> str:
     return json.dumps({"python": _python(), "versions": versions, "hashes": hashes})
 
 
+def snapshot(record: dict[str, Any]) -> list[Any]:
+    """What changes when something that ``record`` (from ``describe``) lists changes in this environment: each package's
+    version, and each source file's size and time of change. Much cheaper than ``verify``, which tells what changed."""
+    found: list[Any] = []
+    for requirement in record.get("requires") or ():
+        try:
+            found.append(metadata.version(requirement.partition("==")[0]))
+        except metadata.PackageNotFoundError:
+            found.append(None)
+    for top, files in (record.get("sources") or {}).items():
+        _, roots = _resolve(top, {})  # which packages are installed takes long to list, and does not matter here
+        for key in files:
+            path = _locate(roots, key)
+            stat = path.stat() if path is not None else None
+            found.append((stat.st_size, stat.st_mtime_ns) if stat is not None else None)
+    return found
+
+
 def differences(
     record: dict[str, Any], python: str | None, versions: dict[str, Any], hashes: dict[str, Any], limit: int = 10
 ) -> list[str]:
