@@ -11,7 +11,7 @@ import regex
 from pydantic import TypeAdapter
 from typing_extensions import is_typeddict
 
-from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
+from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _StreamBoundary
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.utils import (
     _complete_fields,
@@ -56,6 +56,10 @@ class XMLAdapter(ChatAdapter):
     Text inside fields need not be valid XML, so models can return code, HTML,
     and prose without escaping them.
     """
+
+    @staticmethod
+    def _stream_boundary(field_name: str) -> _StreamBoundary:
+        return _StreamBoundary(f"<{field_name}>", re.compile(rf"</{field_name}>"), ("<", "</"), "</")
 
     def format_field_with_value(self, fields_with_values: dict[FieldInfoWithName, Any]) -> str:
         output = []

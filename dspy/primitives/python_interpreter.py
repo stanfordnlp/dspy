@@ -29,9 +29,9 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from dspy.primitives.code_interpreter import SIMPLE_TYPES, CodeExecutionError, CodeInterpreterError, FinalOutput
 from dspy.primitives.deno_utils import deno_subprocess_env
-from dspy.primitives.local_interpreter import _await_in_sync
 from dspy.primitives.sandbox_bundle import bundle_root, sandbox_cache_env_enabled
 from dspy.utils.callback import BaseCallback, with_callbacks
+from dspy.utils.syncify import run_async
 
 __all__ = ["PythonInterpreter", "FinalOutput", "CodeExecutionError", "CodeInterpreterError"]
 
@@ -230,6 +230,10 @@ class PythonInterpreter:
         ```
     """
 
+    _last_registration = "{}"  # A fresh sandbox has no tools and the default SUBMIT.
+    _last_tools: tuple[tuple[str, Callable], ...] = ()
+    _last_outputs: list[dict] | None = None
+
     def __init__(
         self,
         deno_command: list[str] | None = None,
@@ -293,7 +297,6 @@ class PythonInterpreter:
         if isinstance(sandbox_packages, str):
             raise TypeError(f"sandbox_packages must be a list of package names, like [{sandbox_packages!r}]")
         self.sandbox_packages = tuple(sandbox_packages)
-        self._tools_registered = False
         # TODO later on add enable_run (--allow-run) by proxying subprocess.run through Deno.run() to fix 'emscripten does not support processes' error
 
         self._uses_default_deno_command = not deno_command
@@ -553,32 +556,30 @@ class PythonInterpreter:
         return params
 
     def _register_tools(self) -> None:
-        """Register tools and output fields with the sandbox."""
-        if self._tools_registered:
+        """Refresh sandbox wrappers only when their signatures change."""
+        # Avoid inspecting every tool on each iteration. Compare by identity, not callable equality.
+        if (
+            self.output_fields == self._last_outputs
+            and len(self.tools) == len(self._last_tools)
+            and all(self.tools.get(name) is fn for name, fn in self._last_tools)
+        ):
             return
 
-        # Build registration params with typed tool signatures
         params = {}
-
         if self.tools:
-            tools_info = []
-            for name, fn in self.tools.items():
-                tools_info.append({
-                    "name": name,
-                    "parameters": self._extract_parameters(fn)
-                })
-            params["tools"] = tools_info
-
+            params["tools"] = [
+                {"name": name, "parameters": self._extract_parameters(fn)} for name, fn in self.tools.items()
+            ]
         if self.output_fields is not None:
             params["outputs"] = self.output_fields
 
-        # Skip if nothing to register
-        if not params:
-            self._tools_registered = True
-            return
-
-        self._send_request("register", params, "registering tools/outputs")
-        self._tools_registered = True
+        # A replacement callable with the same signature can reuse the sandbox wrapper.
+        registration = json.dumps(params)
+        if registration != self._last_registration:
+            self._send_request("register", params, "registering tools/outputs")
+            self._last_registration = registration
+        self._last_tools = tuple(self.tools.items())
+        self._last_outputs = None if self.output_fields is None else [field.copy() for field in self.output_fields]
 
     def _handle_tool_call(self, request: dict) -> None:
         """Handle a tool call request from the sandbox."""
@@ -613,7 +614,7 @@ class PythonInterpreter:
         if tool_name not in self.tools:
             raise CodeInterpreterError(f"Unknown tool: {tool_name}")
         result = self.tools[tool_name](**kwargs)
-        return _await_in_sync(result) if asyncio.iscoroutine(result) else result
+        return run_async(result) if asyncio.iscoroutine(result) else result
 
     def _ensure_deno_process(self) -> None:
         self._check_session_active()
@@ -721,11 +722,10 @@ class PythonInterpreter:
         logger.log(level, "Skipping out-of-band sandbox message %s: %s", context, self._last_diagnostic)
         return True
 
-    def _send_request(self, method: str, params: dict, context: str) -> dict:
-        """Send a JSON-RPC request and return the parsed response.
+    def _exchange(self, method: str, params: dict, context: str, *, user_execution: bool = False) -> dict:
+        """Send a JSON-RPC request and return its matching result or error response.
 
-        Non-JSON lines (e.g. Pyodide package loading messages) are skipped,
-        up to ``_MAX_SKIP_LINES`` to prevent unbounded blocking.
+        Only user code can call tools. The health check also uses the execute method.
         """
         request_id = self._next_request_id()
         msg = _jsonrpc_request(method, params, request_id)
@@ -735,24 +735,35 @@ class PythonInterpreter:
         while skipped <= self._MAX_SKIP_LINES:
             response_line = self._read_response_line(context)
             response = self._parse_response_line(response_line, context)
+            if user_execution and response is not None and response.get("method") == "tool_call":
+                self._handle_tool_call(response)
+                continue
             if response is None or self._handle_out_of_band_message(response, context):
                 skipped += 1
                 continue
 
+            if user_execution and "result" not in response and "error" not in response:
+                self._raise_terminal_error(f"Unexpected message format from sandbox: {response}")
             if response.get("id") != request_id:
+                suffix = "" if user_execution else f" {context}"
                 self._raise_terminal_error(
-                    f"Response ID mismatch {context}: expected {request_id}, got {response.get('id')}"
+                    f"Response ID mismatch{suffix}: expected {request_id}, got {response.get('id')}"
                 )
-            if "error" in response:
-                error = response["error"]
-                if not isinstance(error, dict):
-                    self._raise_terminal_error(f"Malformed error response {context}: {response}")
-                self._raise_terminal_error(f"Error {context}: {error.get('message', 'Unknown error')}")
-            if "result" not in response:
-                self._raise_terminal_error(f"Unexpected response {context}: {response}")
             return response
 
         self._raise_terminal_error(f"Too many skipped lines ({skipped}) {context}")
+
+    def _send_request(self, method: str, params: dict, context: str) -> dict:
+        """Setup requests must succeed or end the session."""
+        response = self._exchange(method, params, context)
+        if "error" in response:
+            error = response["error"]
+            if not isinstance(error, dict):
+                self._raise_terminal_error(f"Malformed error response {context}: {response}")
+            self._raise_terminal_error(f"Error {context}: {error.get('message', 'Unknown error')}")
+        if "result" not in response:
+            self._raise_terminal_error(f"Unexpected response {context}: {response}")
+        return response
 
     def _health_check(self) -> None:
         """Verify the subprocess is alive by executing a simple expression."""
@@ -877,72 +888,32 @@ class PythonInterpreter:
         for name, value in self._pending_large_vars.items():
             self._inject_large_var(name, value)
 
-        # Send the code as JSON-RPC request
-        execute_request_id = self._next_request_id()
-        input_data = _jsonrpc_request("execute", {"code": code}, execute_request_id)
-        self._write_message(input_data, "during execution")
+        msg = self._exchange("execute", {"code": code}, "during execution", user_execution=True)
+        if "result" in msg:
+            result = msg["result"]
+            if not isinstance(result, dict):
+                self._raise_terminal_error(f"Malformed execution result: {msg}")
+            self._sync_files()
+            # Check for SUBMIT (encoded as success with "final" field)
+            if "final" in result:
+                return FinalOutput(result["final"])
+            return result.get("output", None)
 
-        # Read and handle messages until we get the final output.
-        # Loop is needed because tool calls require back-and-forth communication.
-        skipped = 0
-        while skipped <= self._MAX_SKIP_LINES:
-            output_line = self._read_response_line("during execution")
-            msg = self._parse_response_line(output_line, "during execution")
-            if msg is None:
-                skipped += 1
-                continue
+        error = msg["error"]
+        if not isinstance(error, dict):
+            self._raise_terminal_error(f"Malformed execution error: {msg}")
+        error_code = error.get("code", JSONRPC_APP_ERRORS["Unknown"])
+        error_message = error.get("message", "Unknown error")
+        error_data = error.get("data", {})
+        if not isinstance(error_data, dict):
+            self._raise_terminal_error(f"Malformed execution error data: {msg}")
+        error_type = error_data.get("type", "Error")
 
-            # Handle incoming requests (tool calls from sandbox)
-            if "method" in msg:
-                if msg["method"] == "tool_call":
-                    self._handle_tool_call(msg)
-                    continue
-
-            if self._handle_out_of_band_message(msg, "during execution"):
-                skipped += 1
-                continue
-
-            # Handle success response
-            if "result" in msg:
-                if msg.get("id") != execute_request_id:
-                    self._raise_terminal_error(
-                        f"Response ID mismatch: expected {execute_request_id}, got {msg.get('id')}"
-                    )
-                result = msg["result"]
-                if not isinstance(result, dict):
-                    self._raise_terminal_error(f"Malformed execution result: {msg}")
-                self._sync_files()
-                # Check for SUBMIT (encoded as success with "final" field)
-                if "final" in result:
-                    return FinalOutput(result["final"])
-                return result.get("output", None)
-
-            # Handle error response
-            if "error" in msg:
-                if msg.get("id") != execute_request_id:
-                    self._raise_terminal_error(
-                        f"Response ID mismatch: expected {execute_request_id}, got {msg.get('id')}"
-                    )
-                error = msg["error"]
-                if not isinstance(error, dict):
-                    self._raise_terminal_error(f"Malformed execution error: {msg}")
-                error_code = error.get("code", JSONRPC_APP_ERRORS["Unknown"])
-                error_message = error.get("message", "Unknown error")
-                error_data = error.get("data", {})
-                if not isinstance(error_data, dict):
-                    self._raise_terminal_error(f"Malformed execution error data: {msg}")
-                error_type = error_data.get("type", "Error")
-
-                if error_code == JSONRPC_APP_ERRORS["SyntaxError"]:
-                    raise SyntaxError(f"Invalid Python syntax. message: {error_message}")
-                if error_code in JSONRPC_APP_ERRORS.values():
-                    raise CodeExecutionError(f"{error_type}: {error_data.get('args') or error_message}")
-                self._raise_terminal_error(f"{error_type}: {error_data.get('args') or error_message}")
-
-            # Unexpected message format - neither a recognized method nor a response
-            self._raise_terminal_error(f"Unexpected message format from sandbox: {msg}")
-
-        self._raise_terminal_error(f"Too many skipped lines ({skipped}) during execution")
+        if error_code == JSONRPC_APP_ERRORS["SyntaxError"]:
+            raise SyntaxError(f"Invalid Python syntax. message: {error_message}")
+        if error_code in JSONRPC_APP_ERRORS.values():
+            raise CodeExecutionError(f"{error_type}: {error_data.get('args') or error_message}")
+        self._raise_terminal_error(f"{error_type}: {error_data.get('args') or error_message}")
 
     @with_callbacks
     def start(self) -> None:

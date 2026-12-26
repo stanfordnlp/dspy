@@ -260,6 +260,17 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
                 capture_traces=capture_traces,
             )
 
+        from inspect import signature
+
+        def score(gold, pred, trace=None):
+            return self.metric_fn(gold, pred, trace, None, None)
+
+        # Direct adapter callers can supply shorter metrics that bypass GEPA's validation.
+        try:
+            signature(self.metric_fn).bind(None, None, None, None, None)
+        except (TypeError, ValueError):
+            score = self.metric_fn
+
         if capture_traces:
             # bootstrap_trace_data-like flow with trace capture
             from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
@@ -267,7 +278,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
             trajs = bootstrap_trace_module.bootstrap_trace_data(
                 program=program,
                 dataset=batch,
-                metric=self.metric_fn,
+                metric=score,
                 num_threads=num_threads,
                 raise_on_error=False,
                 capture_failed_parses=True,
@@ -287,7 +298,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         else:
             evaluator = Evaluate(
                 devset=batch,
-                metric=self.metric_fn,
+                metric=score,
                 num_threads=num_threads,
                 return_all_scores=True,
                 failure_score=self.failure_score,
