@@ -1,3 +1,6 @@
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from dspy.datasets.dataloader import DataLoader
@@ -10,7 +13,8 @@ def test_from_huggingface_propagates_split_iteration_errors(monkeypatch):
         def __iter__(self):
             raise AttributeError("decoder failed")
 
-    monkeypatch.setattr("datasets.load_dataset", lambda name: {"train": BrokenSplit()})
+    datasets = SimpleNamespace(load_dataset=lambda name: {"train": BrokenSplit()})
+    monkeypatch.setitem(sys.modules, "datasets", datasets)
 
     with pytest.raises(AttributeError, match="decoder failed"):
         DataLoader().from_huggingface("local", fields=("q",))
