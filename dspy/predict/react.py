@@ -136,10 +136,21 @@ class ReAct(Module):
 
         return dspy.Signature(fields, instructions)
 
+    def _resolve_pending_inputs(self, input_args: dict) -> dict:
+        pending_inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
+        for name, field in self.signature.input_fields.items():
+            if name in pending_inputs:
+                continue
+            if field.default_factory is not None:
+                pending_inputs[name] = field.default_factory()
+            elif not field.is_required():
+                pending_inputs[name] = field.default
+        return pending_inputs
+
     def forward(self, **input_args):
         max_iters = input_args.pop("max_iters", self.max_iters)
         history = _coerce_history(input_args.pop("history", None))
-        pending_inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
+        pending_inputs = self._resolve_pending_inputs(input_args)
 
         break_reason = "max_iters"
         for turn_index in range(max_iters):
@@ -180,7 +191,7 @@ class ReAct(Module):
     async def aforward(self, **input_args):
         max_iters = input_args.pop("max_iters", self.max_iters)
         history = _coerce_history(input_args.pop("history", None))
-        pending_inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
+        pending_inputs = self._resolve_pending_inputs(input_args)
 
         break_reason = "max_iters"
         for turn_index in range(max_iters):
