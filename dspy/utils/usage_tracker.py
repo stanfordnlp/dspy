@@ -28,7 +28,9 @@ class UsageTracker:
         for key, value in usage_entry.items():
             if isinstance(value, BaseModel):
                 # Convert provider SDK Pydantic usage models to dictionaries.
-                result[key] = value.model_dump()
+                result[key] = self._flatten_usage_entry(value.model_dump())
+            elif isinstance(value, dict):
+                result[key] = self._flatten_usage_entry(value)
             else:
                 result[key] = value
         return result

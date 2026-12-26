@@ -575,3 +575,22 @@ async def test_nested_usage_trackers_support_async_work():
         "completion_tokens": total_completion_tokens,
         "total_tokens": total_tokens,
     }
+
+
+def test_flatten_nested_pydantic_models_in_usage_entry():
+    """Test that Pydantic BaseModel instances nested inside dicts are recursively flattened and summed."""
+
+    class SubUsage(BaseModel):
+        cached_tokens: int
+        audio_tokens: int = 0
+
+    tracker = UsageTracker()
+    tracker.add_usage("gpt-4o-mini", {"prompt_tokens": 100, "details": {"sub": SubUsage(cached_tokens=10, audio_tokens=2)}})
+    tracker.add_usage("gpt-4o-mini", {"prompt_tokens": 50, "details": {"sub": SubUsage(cached_tokens=20, audio_tokens=3)}})
+
+    assert tracker.usage_data["gpt-4o-mini"][0]["details"]["sub"] == {"cached_tokens": 10, "audio_tokens": 2}
+    totals = tracker.get_total_tokens()
+    assert totals["gpt-4o-mini"] == {
+        "prompt_tokens": 150,
+        "details": {"sub": {"cached_tokens": 30, "audio_tokens": 5}},
+    }
