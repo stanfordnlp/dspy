@@ -67,10 +67,18 @@ def parse_integer_answer(answer, only_first_line=True):
         # find the last token that has a number in it
         answer = [token for token in answer.split() if any(c.isdigit() for c in token)][-1]
         answer = answer.split(".")[0]
-        answer = "".join([c for c in answer if c.isdigit()])
-        answer = int(answer)
+        first_digit_idx = next(i for i, c in enumerate(answer) if c.isdigit())
+        prefix = answer[:first_digit_idx].rstrip("$£€¥")
+        minus_chars = ("-", "\u2212")
+        is_negative = bool(
+            prefix
+            and prefix[-1] in minus_chars
+            and (len(prefix) == 1 or not (prefix[-2].isalnum() or prefix[-2] in minus_chars))
+        )
+        answer = "".join(c for c in answer if c.isdigit())
+        answer = -int(answer) if is_negative else int(answer)
 
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, StopIteration):
         answer = 0
 
     return answer
