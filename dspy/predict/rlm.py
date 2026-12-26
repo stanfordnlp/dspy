@@ -79,7 +79,7 @@ You have access to a Python REPL environment. Write Python code and it will be e
 {interpreter_rules}
 Available:
 - Variables: {inputs} (your input data)
-- `llm_query(prompt)` - query a sub-LLM (~500K char capacity) for semantic analysis. `prompt` is a string, or a list of strings and DSPy values such as images to show them to the sub-LLM
+- `llm_query(prompt)` - query a sub-LLM (~500K char capacity) for semantic analysis. `prompt` is a string, or a list of strings and DSPy values such as images (`dspy.Image(pil_image)`) to show them to the sub-LLM
 - `llm_query_batched(prompts)` - query multiple prompts concurrently (much faster for multiple queries)
 - `print()` - ALWAYS print to see results
 - `SUBMIT({final_output_names})` - submit final output when done
@@ -125,12 +125,17 @@ _REBIND = (
     'if "__dspy_guest_spec" in globals(): '
     '__import__("sys").modules["dspy.primitives.sandbox_guest"].bind(globals())\n'
 )
+# Run before code that mentions dspy or llm_query, so that ``llm_query`` reads dspy's values and refuses unreadable ones
+# from its first call. An argument that imports dspy, as in ``llm_query(["...", dspy.Image(image)])``, does so too late.
+_LOAD = "try:\n    import dspy\nexcept ImportError:\n    pass\n"
 
 
 def _with_prelude(prelude: str, code: str) -> str:
     """``code`` with ``prelude`` run first: after its ``from __future__`` imports, which must come first."""
     if not prelude:
         return code
+    if "dspy" in code or "llm_query" in code:
+        prelude = _LOAD + prelude
     try:
         body = ast.parse(code).body
     except SyntaxError:
