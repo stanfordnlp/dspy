@@ -153,6 +153,17 @@ def test_with_updated_field():
     assert signature1.instructions == signature2.instructions
 
 
+def test_load_state_after_many_field_updates():
+    original = Signature("question -> answer")
+    updated = original
+    for i in range(200):
+        updated = updated.with_updated_fields("answer", desc=f"Answer {i}")
+
+    restored = updated.load_state(original.dump_state())
+    assert restored.equals(original)
+    assert updated.output_fields["answer"].json_schema_extra["desc"] == "Answer 199"
+
+
 def test_empty_signature():
     with pytest.raises(ValueError):
         Signature("")
