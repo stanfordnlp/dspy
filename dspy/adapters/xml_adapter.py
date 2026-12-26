@@ -8,13 +8,14 @@ from xml.sax.saxutils import quoteattr
 
 import pydantic
 import regex
-from pydantic import TypeAdapter
 from typing_extensions import is_typeddict
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _StreamBoundary
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.utils import (
     _complete_fields,
+    _json_schema,
+    _type_adapter,
     format_field_value,
     format_tool_calls,
     parse_value,
@@ -135,7 +136,7 @@ class XMLAdapter(ChatAdapter):
         for field in signature.output_fields.values():
             if field.annotation in (str, int, float, bool):
                 continue  # Scalar leaves cannot introduce nulls or dictionary keys.
-            schema = TypeAdapter(field.annotation).json_schema()
+            schema = _json_schema(field.annotation)
             if self._uses_nested_xml(field.annotation):
                 nodes.append(schema)
             else:
@@ -166,7 +167,7 @@ class XMLAdapter(ChatAdapter):
         text = completion.strip()
         literals = _literal_fields(outputs, text)
         if literals is None:
-            schemas = {name: TypeAdapter(field.annotation).json_schema(by_alias=False) for name, field in outputs.items()}
+            schemas = {name: _json_schema(field.annotation, by_alias=False) for name, field in outputs.items()}
         try:
             if literals is not None:
                 for name, value in literals.items():
@@ -200,7 +201,7 @@ class XMLAdapter(ChatAdapter):
                     try:
                         value = self._elements_to_value(elements[name], candidate, field_schema.get("$defs", {}))
                         if isinstance(value, (dict, list)):
-                            fields[name] = TypeAdapter(field.annotation).validate_python(value, by_name=True, strict=False)
+                            fields[name] = _type_adapter(field.annotation).validate_python(value, by_name=True, strict=False)
                         else:
                             fields[name] = parse_value(value, field.annotation)
                         break
@@ -291,7 +292,7 @@ class XMLAdapter(ChatAdapter):
 
     @classmethod
     def _xml_schema(cls, tag: str, annotation: Any) -> str:
-        schema = TypeAdapter(annotation).json_schema(by_alias=False)
+        schema = _json_schema(annotation, by_alias=False)
 
         def example(node, seen=frozenset()):
             if ref := node.get("$ref"):
