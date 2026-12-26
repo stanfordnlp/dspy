@@ -83,12 +83,15 @@ class COPRO(Teleprompter):
         if len(p1_list) != len(p2_list):
             return False
         for p1, p2 in zip(p1_list, p2_list, strict=True):
-            if self._get_signature(p1).instructions != self._get_signature(p2).instructions:
+            sig1 = self._get_signature(p1)
+            sig2 = self._get_signature(p2)
+            if sig1.instructions != sig2.instructions:
                 return False
-            *_, p1_last_field = self._get_signature(p1).fields.values()
-            *_, p2_last_field = self._get_signature(p2).fields.values()
-            if p1_last_field.json_schema_extra != p2_last_field.json_schema_extra:
+            if len(sig1.fields) != len(sig2.fields):
                 return False
+            for (name1, f1), (name2, f2) in zip(sig1.fields.items(), sig2.fields.items(), strict=True):
+                if name1 != name2 or f1.json_schema_extra != f2.json_schema_extra:
+                    return False
         return True
 
     def _drop_duplicates(self, candidates):

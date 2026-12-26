@@ -243,3 +243,25 @@ def test_compile_deduplicates_multi_predictor_candidates():
     ]
     assert len(signatures) == len(set(signatures))
     assert len(optimized.candidate_programs) == 3
+
+
+def test_check_candidates_equal_all_fields_and_empty_signature():
+    optimizer = COPRO(metric=simple_metric, breadth=2, depth=1)
+
+    # Differences on non-final fields must be detected
+    p1 = dspy.Predict("input -> output")
+    p1.signature = p1.signature.with_instructions("Solve cleanly").with_updated_fields("input", prefix="Question:")
+
+    p2 = dspy.Predict("input -> output")
+    p2.signature = p2.signature.with_instructions("Solve cleanly").with_updated_fields("input", prefix="Query:")
+
+    assert not optimizer._check_candidates_equal({"program": p1}, {"program": p2})
+
+    # Signatures with zero fields must not raise ValueError
+    class EmptySig(dspy.Signature):
+        """No fields."""
+
+    e1 = dspy.Predict(EmptySig)
+    e2 = dspy.Predict(EmptySig)
+    assert optimizer._check_candidates_equal({"program": e1}, {"program": e2})
+    assert not optimizer._check_candidates_equal({"program": e1}, {"program": p1})
