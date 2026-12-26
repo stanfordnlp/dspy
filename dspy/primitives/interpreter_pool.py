@@ -9,6 +9,7 @@ import weakref
 from typing import Any, Callable
 
 from dspy.primitives.code_interpreter import CodeInterpreter
+from dspy.primitives.libraries import Libraries
 from dspy.primitives.python_interpreter import PythonInterpreter
 
 logger = logging.getLogger(__name__)
@@ -17,11 +18,10 @@ logger = logging.getLogger(__name__)
 class InterpreterPool:
     """An ``interpreter_factory`` that keeps interpreters started ahead of need.
 
-    Each call returns a fresh interpreter from ``factory`` that has run no code, as ``factory()`` would, except that
-    it is usually already started: the pool starts ``size`` interpreters in the background and starts a replacement
-    whenever it hands one out, or after a start failed. When none is ready, a call returns a new, unstarted
-    interpreter instead. A pooled ``PythonInterpreter`` has dspy installed, and usually already imported, which is
-    what ``dspy.Flex`` imports first.
+    Each call returns a fresh interpreter from ``factory`` that has started and has run no code. The pool starts ``size``
+    interpreters in the background and replaces each one it hands out. When none is ready, a call starts one itself. If
+    that fails, the call returns it unstarted, so that the caller can handle the failure. A pooled ``PythonInterpreter``
+    has dspy installed, and usually already imported, which is what ``dspy.Flex`` imports first.
 
     Pass it wherever an ``interpreter_factory`` goes:
 
@@ -35,13 +35,19 @@ class InterpreterPool:
     calls than a sandbox takes to start; calls that run back to back, or in parallel threads, need one per call in
     flight. ``factory`` must return interchangeable interpreters, since the pool calls it ahead of time. Idle
     interpreters are shut down by ``close()``, when the pool is garbage-collected, and at exit.
+
+    If your modules use ``libraries``, give them to the pool too: ``dspy.InterpreterPool(libraries=shop)``. Its
+    interpreters start with them. A module that needs a library the pool lacks raises an error.
     """
 
-    def __init__(self, factory: Callable[[], CodeInterpreter] = PythonInterpreter, size: int = 1) -> None:
+    def __init__(
+        self, factory: Callable[[], CodeInterpreter] = PythonInterpreter, size: int = 1, libraries: Libraries | Any = ()
+    ) -> None:
         if size < 1:
             raise ValueError("size must be at least 1")
         self._factory = factory
         self._size = size
+        self._libraries = Libraries(libraries)
         self._starting = 0
         self._ready: queue.Queue[CodeInterpreter] = queue.Queue()
         self._lock = threading.Lock()
@@ -60,7 +66,7 @@ class InterpreterPool:
         except queue.Empty:
             interpreter = None
         self._refill()
-        return interpreter if interpreter is not None else self._factory()
+        return interpreter if interpreter is not None else self._cold()
 
     def close(self) -> None:
         """Shut down the idle interpreters and stop starting new ones."""
@@ -79,7 +85,7 @@ class InterpreterPool:
 
     def __reduce__(self) -> tuple:
         # Saved with a program: its interpreters are processes, so loading it makes a new pool like this one.
-        return type(self), (self._factory, self._size)
+        return type(self), (self._factory, self._size, *([self._libraries] if self._libraries else []))
 
     def __exit__(self, *_: Any) -> None:
         self.close()
@@ -93,18 +99,11 @@ class InterpreterPool:
             threading.Thread(target=self._start_one, name="dspy-interpreter-pool", daemon=True).start()
 
     def _start_one(self) -> None:
-        interpreter = None
         try:
-            interpreter = self._factory()
-            if isinstance(interpreter, PythonInterpreter):
-                # Flex and RLM add the dspy bundle to their interpreters, which must happen before one starts.
-                interpreter.provide_dspy()
-            interpreter.start()
+            interpreter = self._started()
         except Exception:
-            # A call that finds no interpreter ready makes its own, and surfaces the failure there.
+            # A call that finds no interpreter ready starts its own, and surfaces the failure there.
             logger.debug("InterpreterPool could not start an interpreter", exc_info=True)
-            if interpreter is not None:
-                _shut_down(interpreter)
             with self._lock:
                 self._starting -= 1
             return
@@ -114,6 +113,38 @@ class InterpreterPool:
                 self._ready.put(interpreter)
                 return
         _shut_down(interpreter)
+
+    def _cold(self) -> CodeInterpreter:
+        """A new interpreter for a call that found none ready: started, like the others, unless it cannot be. Then it
+        is handed out as the factory makes it, for the caller to start and handle the failure, as an RLM does by
+        running without dspy."""
+        try:
+            return self._started()
+        except Exception:
+            logger.debug("InterpreterPool could not start an interpreter for a call", exc_info=True)
+            return self._new()
+
+    def _started(self) -> CodeInterpreter:
+        """A new interpreter, started. The interpreters the pool hands out have started, so one that lacks a module's
+        libraries is refused by every module that needs them, not only by those that got a pre-started one."""
+        interpreter = self._new()
+        try:
+            if isinstance(interpreter, PythonInterpreter):
+                # Flex and RLM add the dspy bundle to their interpreters, which must happen before one starts.
+                interpreter.provide_dspy()
+            interpreter.start()
+        except BaseException:
+            _shut_down(interpreter)
+            raise
+        return interpreter
+
+    def _new(self) -> CodeInterpreter:
+        """An interpreter from the factory, given the pool's libraries."""
+        interpreter = self._factory()
+        provide = getattr(interpreter, "provide", None)
+        if self._libraries and callable(provide):
+            provide(self._libraries)
+        return interpreter
 
 
 def _shut_down_idle(ready: queue.Queue[CodeInterpreter]) -> None:

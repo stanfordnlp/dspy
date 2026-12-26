@@ -241,4 +241,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # The folders the interpreter's libraries are imported from, which isolated mode leaves out. As in most programs, the
+    # project's own modules come before installed ones of the same name.
+    folders = [path for path in sys.argv[1:] if path not in sys.path]
+    installed = [i for i, path in enumerate(sys.path) if path.endswith(("site-packages", "dist-packages"))]
+    at = installed[0] if installed else len(sys.path)
+    sys.path[at:at] = folders
     main()

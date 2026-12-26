@@ -1,8 +1,8 @@
 # dspy.InterpreterPool
 
 `InterpreterPool` is an `interpreter_factory` that keeps interpreters started ahead of need. Each call still returns
-a fresh interpreter that has run no code, but usually one that has already started, so a `dspy.Flex` forward or a
-`dspy.RLM` call doesn't wait for a sandbox to boot. With the default `PythonInterpreter`, a pooled interpreter has also
+a fresh interpreter that has started and has run no code, so a `dspy.Flex` forward or a `dspy.RLM` call rarely waits
+for a sandbox to boot. With the default `PythonInterpreter`, a pooled interpreter has also
 loaded dspy, which is the first thing a `Flex` forward imports.
 
 ```python
@@ -26,6 +26,9 @@ as `dspy.Evaluate(num_threads=...)`, need one for each call in flight.
 
 `factory` must return interchangeable interpreters, because the pool calls it before the interpreter is needed. A
 factory whose interpreters depend on when it is called, for example on the current input, should not be pooled.
+
+If your modules use [`libraries`](Libraries.md), give them to the pool too: `dspy.InterpreterPool(libraries=shop)`. Its
+interpreters start with them. A module that needs a library the pool lacks raises an error.
 
 <!-- START_API_REF -->
 ::: dspy.InterpreterPool
