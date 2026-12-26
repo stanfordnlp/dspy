@@ -26,11 +26,12 @@ import token
 import tokenize
 import types
 import typing
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, Iterator
 
 from pydantic import BaseModel, Field, create_model
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from dspy.signatures.field import InputField, OutputField
 from dspy.utils.constants import IS_TYPE_UNDEFINED
@@ -639,6 +640,11 @@ def make_signature(
             raise ValueError(f"Field types must be types, but received: {type_} of type {type(type_)}.")
         if not isinstance(field, FieldInfo):
             raise ValueError(f"Field values must be Field instances, but received: {field}.")
+        # Pydantic keeps the assigned field for rebuilds. Drop its prior assignment on a copy
+        # so repeated signature edits don't leave deepcopy traversing every previous field.
+        if isinstance(getattr(field, "_original_assignment", None), FieldInfo):
+            field = copy(field)
+            field._original_assignment = PydanticUndefined
         fixed_fields[name] = (type_, field)
 
     # SignatureMeta derives default instructions from the final fields.
