@@ -25,7 +25,7 @@ import inspect
 import sys
 import threading
 import types
-from typing import Any
+from typing import Any, NoReturn, TypedDict
 
 
 def _detect_dspy_dist() -> str:
@@ -36,6 +36,7 @@ def _detect_dspy_dist() -> str:
         except importlib.metadata.PackageNotFoundError:
             continue
     return "dspy"
+
 
 _INSTALL_HINTS: dict[str, str] = {
     "optuna": "optuna",
@@ -57,6 +58,13 @@ def _get_lazy_module_lock(module: str) -> threading.RLock:
         return _lazy_module_locks.setdefault(module, threading.RLock())
 
 
+class _FrameData(TypedDict):
+    filename: str
+    lineno: int
+    function: str
+    code_context: list[str] | None
+
+
 class _MissingModule(types.ModuleType):
     """Stand-in returned by `require()` when a package is not installed.
 
@@ -64,12 +72,12 @@ class _MissingModule(types.ModuleType):
     Records the original call site so the traceback is actionable.
     """
 
-    def __init__(self, module: str, message: str, frame_data: dict):
+    def __init__(self, module: str, message: str, frame_data: _FrameData) -> None:
         super().__init__(module)
         self._message = message
         self._frame_data = frame_data
 
-    def __getattr__(self, attr: str):
+    def __getattr__(self, name: str) -> NoReturn:
         fd = self._frame_data
         raise ImportError(
             f"{self._message}\n\n"
@@ -85,7 +93,7 @@ class _LazyModule(types.ModuleType):
     Attribute assignment also materializes the real module so configuration writes apply to the real dependency.
     """
 
-    def __init__(self, module: str, spec: importlib.machinery.ModuleSpec, lock: threading.RLock):
+    def __init__(self, module: str, spec: importlib.machinery.ModuleSpec, lock: threading.RLock) -> None:
         super().__init__(module)
         self.__spec__ = spec
         self.__loader__ = spec.loader
@@ -108,14 +116,14 @@ class _LazyModule(types.ModuleType):
                 self._dspy_lazy_module = module
             return module
 
-    def __getattr__(self, attr: str) -> Any:
-        return getattr(self._load(), attr)
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._load(), name)
 
-    def __setattr__(self, attr: str, value: Any) -> None:
-        if attr.startswith("_dspy_lazy_") or attr in {"__spec__", "__loader__", "__package__", "__path__"}:
-            super().__setattr__(attr, value)
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_dspy_lazy_") or name in {"__spec__", "__loader__", "__package__", "__path__"}:
+            super().__setattr__(name, value)
         else:
-            setattr(self._load(), attr, value)
+            setattr(self._load(), name, value)
 
     def __dir__(self) -> list[str]:
         return dir(self._load())
@@ -130,7 +138,7 @@ def is_available(module: str) -> bool:
         return False
 
 
-def require(module: str, *, extra: str | None = None, feature: str | None = None) -> Any:
+def require(module: str, *, extra: str | None = None, feature: str | None = None) -> types.ModuleType:
     """Return a lazily-loaded module, or a stub that raises on access.
 
     Safe to call at module level:
@@ -160,12 +168,9 @@ def require(module: str, *, extra: str | None = None, feature: str | None = None
         feat = feature or "this feature"
         ext = extra or _INSTALL_HINTS.get(top, top)
         dist = _detect_dspy_dist()
-        message = (
-            f"{top} is required to use {feat}. "
-            f"Install with `pip install {dist}[{ext}]` or `pip install {top}`."
-        )
+        message = f"{top} is required to use {feat}. Install with `pip install {dist}[{ext}]` or `pip install {top}`."
         parent = inspect.getframeinfo(sys._getframe(1))
-        frame_data = {
+        frame_data: _FrameData = {
             "filename": parent.filename,
             "lineno": parent.lineno,
             "function": parent.function,
