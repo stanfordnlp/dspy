@@ -733,7 +733,7 @@ def test_sandbox_wheel_download_retry_policy(monkeypatch, tmp_path, failure, fai
             raise reply
         return reply
 
-    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(requests.Session, "get", get)
     with PythonInterpreter() as interpreter:
         if expected_error:
             with pytest.raises(sandbox_bundle.SandboxBundleError, match=expected_error):
@@ -2132,7 +2132,7 @@ def test_sandbox_packages_choose_the_pyodide_packages_in_the_dspy_bundle(monkeyp
     lock["pillow"]["depends"] = ["libwebp"]
     fetched = set()
 
-    def fetch_wheel(root, info, deno_dir):  # an empty wheel, without the network
+    def fetch_wheel(root, info, deno_dir, session=None):  # an empty wheel, without the network
         fetched.add(info["file_name"].removesuffix(".whl"))
         zipfile.ZipFile(root / info["file_name"], "w").close()
         return info["file_name"]
