@@ -674,6 +674,15 @@ def _parse_signature(signature: str, names=None) -> dict[str, tuple[type, Any]]:
 
     input_fields = list(_parse_field_string(inputs_str, names))
     output_fields = list(_parse_field_string(outputs_str, names))
+    for side_name, side_fields in (("input", input_fields), ("output", output_fields)):
+        seen: set[str] = set()
+        dups: set[str] = set()
+        for field_name, *_ in side_fields:
+            if field_name in seen:
+                dups.add(field_name)
+            seen.add(field_name)
+        if dups:
+            raise ValueError(f"Duplicate {side_name} field names are not allowed: '{', '.join(sorted(dups))}'.")
     duplicate_field_names = sorted({field_name for field_name, *_ in input_fields}.intersection(
         field_name for field_name, *_ in output_fields
     ))
@@ -700,7 +709,13 @@ def _parse_field_string(field_string: str, names=None) -> Iterator[tuple[str, ty
     fields and types.
     """
 
-    args = ast.parse(f"def f({field_string}): pass").body[0].args.args
+    func_args = ast.parse(f"def f({field_string}): pass").body[0].args
+    if func_args.posonlyargs or func_args.kwonlyargs or func_args.vararg or func_args.kwarg:
+        raise ValueError(
+            f"Invalid field string '{field_string}': positional-only (/), keyword-only (*), "
+            "*args, and **kwargs syntax are not supported in string signatures."
+        )
+    args = func_args.args
     field_names: list[str] = [arg.arg for arg in args]
     types_list: list[type] = [str if arg.annotation is None else _parse_type_node(arg.annotation, names) for arg in args]
     is_type_undefined: list[bool] = [True if arg.annotation is None else False for arg in args]
