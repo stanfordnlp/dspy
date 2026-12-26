@@ -10,6 +10,7 @@ import functools
 import io
 import json
 import logging
+import subprocess
 import sys
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -3090,6 +3091,33 @@ class TestSandboxValues:
             ]
         )
         assert rlm(q="x").answer == dspy.Image("https://example.com/a.png")
+
+    @pytest.mark.parametrize("factory", _INTERPRETERS)
+    def test_values_made_in_the_repl_keep_types_the_host_has_not_used(self, factory):
+        # In a process of its own: dspy loads its types on first use, and other tests use them.
+        script = """
+import sys
+import dspy
+from dspy.utils import DummyLM
+
+code = '''
+import dspy
+from dspy.experimental import Document
+photo = dspy.Image("https://example.com/a.png")
+llm_query(["What color?", photo])
+dspy.Predict("photo: dspy.Image -> answer")(photo=photo)
+SUBMIT([photo, dspy.Audio(data="AAAA", audio_format="wav"), dspy.File(file_id="f"), Document(data="d")])
+'''
+sub_lm = DummyLM([{"answer": "red"}] * 2)
+rlm = dspy.RLM("q -> answer: list", sub_lm=sub_lm, max_iters=1, interpreter_factory=getattr(dspy, sys.argv[1]))
+with dspy.context(lm=DummyLM([{"plan": "p", "code": code}])):
+    answer = rlm(q="x").answer
+assert [type(value).__name__ for value in answer] == ["Image", "Audio", "File", "Document"], answer
+parts = [[part.type for part in call["request"].messages[-1].parts] for call in sub_lm.history]
+assert parts == [["text", "image"], ["text", "image", "text"]], parts
+"""
+        result = subprocess.run([sys.executable, "-c", script, factory.__name__], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
 
     def test_an_interpreter_in_the_host_memory_rebuilds_inputs_in_its_namespace(self):
         rlm = RLM("nums, query -> answer", max_iters=1, interpreter_factory=_InProcessInterpreter)

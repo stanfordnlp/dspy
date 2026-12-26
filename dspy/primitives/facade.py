@@ -48,7 +48,9 @@ from pydantic.json_schema import GenerateJsonSchema
 import dspy
 from dspy._vendor.lm15 import serde
 from dspy.adapters.decision import resolve_adapter
+from dspy.adapters.types import Audio, File, Image  # noqa: F401 (for _loaded_class)
 from dspy.adapters.types.decision import Choice, Noul, Score
+from dspy.adapters.types.document import Document  # noqa: F401 (for _loaded_class)
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import _get_adapter, parse_value
 from dspy.clients.base_lm import BaseLM
@@ -929,7 +931,8 @@ def _import_path(t: Any) -> str | None:
 def _loaded_class(path: str) -> type:
     """The class ``path`` names in a module the host has already imported, as a type a signature recorded in the
     sandbox names (``dspy.Reasoning``, ``decimal.Decimal``, ``dspy.ToolCalls.ToolCall``...) resolves on the host:
-    without importing anything."""
+    without importing anything. dspy's own types load on first use, so this module imports them up front, before any
+    sandboxed code runs."""
     parts = path.split(".")
     split = next((n for n in range(len(parts) - 1, 0, -1) if ".".join(parts[:n]) in sys.modules), 0)
     module = ".".join(parts[:split])
