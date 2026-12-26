@@ -17,6 +17,8 @@ from typing import Any
 _protocol_output = os.fdopen(os.dup(sys.__stdout__.fileno()), "w", encoding="utf-8")
 os.set_inheritable(_protocol_output.fileno(), False)
 _worker_stdout, _worker_stderr = sys.stdout, sys.stderr
+_worker_stdout.reconfigure(encoding="utf-8")
+_worker_stderr.reconfigure(encoding="utf-8")
 _sink = os.open(os.devnull, os.O_WRONLY)
 os.dup2(_sink, 1)
 os.dup2(_sink, 2)
