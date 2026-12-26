@@ -103,19 +103,29 @@ def test_flex_forward_from_interpreter_pool(benchmark):
         assert result.result == 4
 
 
+RLM_SCRIPT = [
+    {"plan": "Measure.", "code": "n = len(context)\nprint(n)"},
+    {"plan": "Double.", "code": "m = n * 2\nprint(m)"},
+    {"plan": "Submit.", "code": "SUBMIT(str(m))"},
+]
+
+
+def rlm_call(rlm, lm):
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        return rlm(context="hello world " * 100)
+
+
 @pytest.mark.parametrize("interpreter_cls", INTERPRETERS)
 def test_rlm_forward(benchmark, interpreter_cls):
-    lm = cycling_lm(
-        [
-            {"plan": "Measure.", "code": "n = len(context)\nprint(n)"},
-            {"plan": "Double.", "code": "m = n * 2\nprint(m)"},
-            {"plan": "Submit.", "code": "SUBMIT(str(m))"},
-        ]
-    )
     rlm = dspy.RLM("context -> answer", max_iters=3, interpreter_factory=interpreter_cls)
+    assert benchmark(rlm_call, rlm, cycling_lm(RLM_SCRIPT)).answer == "2400"
 
-    def call():
-        with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
-            return rlm(context="hello world " * 100)
 
-    assert benchmark(call).answer == "2400"
+@pytest.mark.deno
+def test_rlm_forward_from_reusing_interpreter_pool(benchmark):
+    # The pool resets the interpreter each call used and hands it to the next, so no call waits for a sandbox to boot.
+    with dspy.InterpreterPool(PythonInterpreter, reuse=True) as pool:
+        rlm = dspy.RLM("context -> answer", max_iters=3, interpreter_factory=pool)
+        lm = cycling_lm(RLM_SCRIPT)
+        rlm_call(rlm, lm)  # starts the interpreter the rounds reuse
+        assert benchmark(rlm_call, rlm, lm).answer == "2400"
