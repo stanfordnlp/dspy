@@ -25,6 +25,9 @@ def majority(prediction_or_completions, normalize=default_normalize, field=None)
     else:
         completions = prediction_or_completions
 
+    if not completions:
+        raise ValueError("Cannot compute majority over empty completions.")
+
     try:
         signature = completions.signature
     except Exception:
@@ -41,12 +44,22 @@ def majority(prediction_or_completions, normalize=default_normalize, field=None)
     normalized_values = [normalize(completion[field]) for completion in completions]
     normalized_values_ = [x for x in normalized_values if x is not None]
 
-    # Count
-    value_counts = {}
+    # Count, supporting unhashable structured values such as lists or dicts.
+    counts: list[tuple[Any, int]] = []
+    hashable_counts: dict[Any, int] = {}
     for value in normalized_values_ or normalized_values:
-        value_counts[value] = value_counts.get(value, 0) + 1
+        try:
+            hashable_counts[value] = hashable_counts.get(value, 0) + 1
+        except TypeError:
+            for idx, (existing, cnt) in enumerate(counts):
+                if existing == value:
+                    counts[idx] = (existing, cnt + 1)
+                    break
+            else:
+                counts.append((value, 1))
 
-    majority_value = max(value_counts, key=value_counts.get)
+    all_counts = list(hashable_counts.items()) + counts
+    majority_value, _ = max(all_counts, key=lambda item: item[1])
 
     # Return the first completion with the majority value in the field
     for completion in completions:

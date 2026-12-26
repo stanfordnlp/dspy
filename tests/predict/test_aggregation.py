@@ -57,3 +57,18 @@ def test_majority_skips_none_values():
     completions = [{"answer": None}, {"answer": 7}, {"answer": None}]
     result = majority(completions)
     assert result.completions[0]["answer"] == 7
+
+
+def test_majority_unhashable_values_and_empty_completions():
+    import pytest
+
+    completions = [
+        {"answer": ["a", "b"]},
+        {"answer": ["c"]},
+        {"answer": ["a", "b"]},
+    ]
+    result = majority(completions)
+    assert result.completions[0]["answer"] == ["a", "b"]
+
+    with pytest.raises(ValueError, match="empty"):
+        majority([])
