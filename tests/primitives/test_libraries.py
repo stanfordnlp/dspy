@@ -751,6 +751,19 @@ def test_a_wheel_brings_what_it_requires(site, tmp_path, monkeypatch, warnings_s
     assert "no build of flexsite-gone, which flexwheel can import" in warnings_seen.text
 
 
+def test_a_library_gets_pyodides_build_of_a_package_asked_for_by_name(site, monkeypatch):
+    installed, _ = site
+    install(installed, "flexsite_helper")
+    importlib.invalidate_caches()
+    lock = {"flexsite-helper": {"depends": [], "file_name": "helper.whl", "version": "9"}}
+    monkeypatch.setattr(sandbox_bundle, "_distributions", lambda: [])
+
+    needed, files, _ = sandbox_bundle._library_plan(lock, ("flexsite_helper",))
+    assert needed == [] and "flexsite_helper/__init__.py" in {name for _, name in files}
+    needed, files, _ = sandbox_bundle._library_plan(lock, ("flexsite_helper",), (), ("flexsite-helper",))
+    assert needed == ["flexsite-helper"] and files == []
+
+
 def test_a_local_interpreter_has_packages_that_only_this_processes_path_has(site):
     installed, project = site
     install(installed, "flexsite_vendored", files={"flexsite_vendored.py": "RATE = 7\n"})
