@@ -42,13 +42,13 @@ Everything the generated code returns crosses back from the sandbox, so `Flex` p
 
 ### 9. The code is state; the interpreter is a runtime dependency
 
-A saved `Flex` is `{"module_src": ..., "lm": ..., "required_tools": [...], "lms": {...}}` — the code, any LM set directly on the module, the names of the tools to supply again when loading, and the named LMs, without their API keys. The internal predictors are not saved: they are derived from the code, and each `forward` reconstructs them from the bound source. The interpreter is a live runtime resource and is not serialized; `save(path, save_program=True)` cloudpickles the program with the bridge excluded, and loading rebuilds it. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox, so you only re-supply the `interpreter_factory` before `load` if you optimized with one passed to the constructor.
+A saved `Flex` is `{"module_src": ..., "lm": ..., "required_tools": [...], "lms": {...}}` — the code, any LM set directly on the module, the names of the tools to supply again when loading, and the named LMs, without their API keys. A `Flex` with `libraries` also saves their names, and loading checks them. An optimized or pinned `Flex` also saves the `environment` its code was validated against. The internal predictors are not saved: they are derived from the code, and each `forward` reconstructs them from the bound source. The interpreter is a live runtime resource and is not serialized; `save(path, save_program=True)` cloudpickles the program with the bridge excluded, and loading rebuilds it. Reconstructing with `dspy.Flex(signature)` restores the configured sandbox, so you only re-supply the `interpreter_factory` before `load` if you optimized with one passed to the constructor.
 
 ## API walkthrough
 
 ### Defining and running a Flex
 
-**`dspy.Flex(signature, *, tools=None, lms=None, interpreter_factory=PythonInterpreter, max_predictor_calls=100)`**
+**`dspy.Flex(signature, *, tools=None, lms=None, libraries=(), interpreter_factory=PythonInterpreter, max_predictor_calls=100)`**
 Parses the signature and binds the baseline source — a single `dspy.Predict` over the signature, or a `dspy.RLM` when `tools` or `lms` are given. Validates `interpreter_factory` as a zero-arg factory and sets up the sandbox bridge. `dspy.configure(interpreter_factory=...)` replaces the default. A factory passed to `Flex` wins, unless it is `PythonInterpreter`.
 
 **`__call__(**inputs)` / `forward(**inputs)`**
