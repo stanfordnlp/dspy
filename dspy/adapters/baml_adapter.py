@@ -10,12 +10,22 @@ from typing import Any, Literal, Union, get_args, get_origin
 from pydantic import BaseModel
 
 from dspy.adapters.json_adapter import JSONAdapter
-from dspy.adapters.utils import format_field_value as original_format_field_value
 from dspy.signatures.signature import Signature
 
 # Changing the comment symbol to Python's # rather than other languages' // seems to help
 COMMENT_SYMBOL = "#"
 INDENTATION = "  "
+
+
+def _render_literal_member(member: Any) -> str:
+    """Render a Literal member as the JSON value the model is expected to emit."""
+    if isinstance(member, str):
+        return f'"{member}"'
+    if isinstance(member, bool):
+        return "true" if member else "false"
+    if member is None:
+        return "null"
+    return str(member)
 
 
 def _render_type_str(
@@ -61,7 +71,7 @@ def _render_type_str(
 
     # Literal[T1, T2, ...]
     if origin is Literal:
-        return " or ".join(f'"{arg}"' for arg in args)
+        return " or ".join(_render_literal_member(arg) for arg in args)
 
     # list[T]
     if origin is list:
@@ -175,7 +185,7 @@ class BAMLAdapter(JSONAdapter):
     import dspy
     from pydantic import BaseModel, Field
     from typing import Literal
-    from baml_adapter import BAMLAdapter  # Import from your module
+    from dspy.adapters.baml_adapter import BAMLAdapter
 
     # 1. Define your Pydantic models
     class PatientAddress(BaseModel):
@@ -195,7 +205,7 @@ class BAMLAdapter(JSONAdapter):
         patient_info: PatientDetails = dspy.OutputField()
 
     # 3. Configure dspy to use the new adapter
-    llm = dspy.OpenAI(model="gpt-4.1-mini")
+    llm = dspy.LM("openai/gpt-4.1-mini")
     dspy.configure(lm=llm, adapter=BAMLAdapter())
 
     # 4. Run your program
@@ -247,24 +257,10 @@ class BAMLAdapter(JSONAdapter):
         main_request: bool = False,
     ) -> str:
         """Overrides the base method to render Pydantic input instances as clean JSON."""
-        messages = [prefix]
-        for key, field_info in signature.input_fields.items():
-            if key in inputs:
-                value = inputs.get(key)
-                formatted_value = ""
-                if isinstance(value, BaseModel):
-                    # Use clean, indented JSON for Pydantic instances
-                    formatted_value = value.model_dump_json(indent=2, by_alias=True)
-                else:
-                    # Fallback to the original dspy formatter for other types
-                    formatted_value = original_format_field_value(field_info=field_info, value=value)
-
-                messages.append(f"[[ ## {key} ## ]]\n{formatted_value}")
-
-        if main_request:
-            output_requirements = self.user_message_output_requirements(signature)
-            if output_requirements is not None:
-                messages.append(output_requirements)
-
-        messages.append(suffix)
-        return "\n\n".join(m for m in messages if m).strip()
+        input_fields = signature.input_fields
+        inputs = {
+            key: value.model_dump_json(indent=2, by_alias=True) if isinstance(value, BaseModel) else value
+            for key, value in inputs.items()
+            if key in input_fields
+        }
+        return super().format_user_message_content(signature, inputs, prefix, suffix, main_request)

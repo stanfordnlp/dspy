@@ -2,25 +2,34 @@ from __future__ import annotations
 
 import inspect
 import re
+import xml.etree.ElementTree as ET
 from collections import defaultdict
+from functools import lru_cache
 from queue import Queue
 from typing import TYPE_CHECKING, Any
 
-import jiter
+from pydantic import TypeAdapter
+from pydantic_core import from_json
 
-from dspy.adapters.chat_adapter import ChatAdapter
+from dspy.adapters.chat_adapter import ChatAdapter, field_header_pattern
 from dspy.adapters.json_adapter import JSONAdapter
 from dspy.adapters.types import Type
-from dspy.adapters.xml_adapter import XMLAdapter
-from dspy.dsp.utils.settings import settings
+from dspy.adapters.types.reasoning import Reasoning
+from dspy.adapters.utils import _get_adapter
+from dspy.adapters.xml_adapter import XMLAdapter, _XMLParser, _XMLPrefixParser, _XMLScalarParser
 from dspy.streaming.messages import StreamResponse
 
 if TYPE_CHECKING:
-    from litellm import ModelResponseStream
-
+    from dspy.clients.engines.streaming import EngineChunk
     from dspy.primitives.module import Module
 
 ADAPTER_SUPPORT_STREAMING = [ChatAdapter, XMLAdapter, JSONAdapter]
+_STREAMING_ADAPTERS = {adapter.__name__: adapter for adapter in ADAPTER_SUPPORT_STREAMING}
+
+
+@lru_cache
+def _stream_boundary(adapter_name: str, field_name: str):
+    return _STREAMING_ADAPTERS[adapter_name]._stream_boundary(field_name)
 
 
 class StreamListener:
@@ -44,41 +53,27 @@ class StreamListener:
                 hurt the performance because the same stream chunk is sent to multiple listeners.
         """
         self.signature_field_name = signature_field_name
+        self._boundary_field_name = signature_field_name
+        self._wire_signature = None
+        self._use_native_reasoning = True
         self.predict = predict
         self.predict_name = predict_name
+        self.allow_reuse = allow_reuse
+        self._reset()
 
+    def _reset(self):
+        """Clear response state independently of whether the target field was present."""
         self.field_start_queue = []
         self.field_end_queue = Queue()
         self.stream_start = False
         self.stream_end = False
         self.cache_hit = False
-        self.allow_reuse = allow_reuse
-
         self.json_adapter_state = {"field_accumulated_messages": ""}
-
-        self.adapter_identifiers = {
-            "ChatAdapter": {
-                "start_identifier": f"[[ ## {self.signature_field_name} ## ]]",
-                "end_identifier": re.compile(r"\[\[ ## (\w+) ## \]\]"),
-                "start_indicator": "[",
-                "end_pattern_prefixes": ["[", "[[", "[[ ", "[[ #", "[[ ##"],
-                "end_pattern_contains": "[[ ##",
-            },
-            "JSONAdapter": {
-                "start_identifier": f'"{self.signature_field_name}":',
-                "end_identifier": re.compile(r"\w*\"(,|\s*})"),
-                "start_indicator": '"',
-                "end_pattern_prefixes": ['"', '",', '" ', '"}'],
-                "end_pattern_contains": "}",
-            },
-            "XMLAdapter": {
-                "start_identifier": f"<{self.signature_field_name}>",
-                "end_identifier": re.compile(rf"</{self.signature_field_name}>"),
-                "start_indicator": "<",
-                "end_pattern_prefixes": ["<", "</"],
-                "end_pattern_contains": "</",  # Any closing tag start
-            },
-        }
+        self.value_started = False
+        self.held_whitespace = ""
+        self.xml_parser = None
+        self.xml_prefix = None
+        self.xml_response_complete = False
 
     def _buffered_message_end_with_start_identifier(self, concat_message: str, start_identifier: str) -> str:
         for i in range(len(concat_message)):
@@ -100,41 +95,46 @@ class StreamListener:
         Returns:
             True if the message could potentially form part of the end identifier
         """
-        adapter_config = self.adapter_identifiers[adapter_name]
-        end_pattern_prefixes = adapter_config.get("end_pattern_prefixes", [])
-        end_pattern_contains = adapter_config.get("end_pattern_contains")
+        boundary = _stream_boundary(adapter_name, self._boundary_field_name)
+        return concat_message.endswith(boundary.end_pattern_prefixes) or boundary.end_pattern_contains in concat_message
 
-        # First check: does it end with a potential start of the pattern?
-        if any(concat_message.endswith(prefix) for prefix in end_pattern_prefixes):
-            return True
+    @property
+    def _wire_field_name(self) -> str:
+        # When a reused listener switches to native reasoning, the field is absent from the wire
+        # signature. Keep the last explicit text boundaries, but reset the parser's field name.
+        return self.signature_field_name if self._use_native_reasoning else self._boundary_field_name
 
-        # Second check: if there's a pattern marker, check if message contains it
-        # This handles cases like "[[ ## com" where we have partial field name
-        if end_pattern_contains and end_pattern_contains in concat_message:
-            return True
+    def _set_signature(self, signature):
+        # Use the adapter's decision, after per-call overrides and native adaptation.
+        self._wire_signature = signature
+        self._use_native_reasoning = True
+        for name, field in signature.output_fields.items():
+            if field.json_schema_extra.get("__dspy_reasoning_field", name) == self.signature_field_name:
+                self._use_native_reasoning = False
+                self._boundary_field_name = name
+                break
 
-        return False
-
-    def receive(self, chunk: ModelResponseStream):
-        adapter_name = settings.adapter.__class__.__name__ if settings.adapter else "ChatAdapter"
-        if adapter_name not in self.adapter_identifiers:
+    def receive(self, chunk: EngineChunk):
+        adapter = _get_adapter()
+        adapter_name = adapter.__class__.__name__
+        if adapter_name not in _STREAMING_ADAPTERS:
             raise ValueError(
                 f"Unsupported adapter for streaming: {adapter_name}, please use one of the following adapters: "
                 f"{', '.join([a.__name__ for a in ADAPTER_SUPPORT_STREAMING])}"
             )
-        start_identifier = self.adapter_identifiers[adapter_name]["start_identifier"]
-        end_identifier = self.adapter_identifiers[adapter_name]["end_identifier"]
-        start_indicator = self.adapter_identifiers[adapter_name]["start_indicator"]
+        boundary = _stream_boundary(adapter_name, self._boundary_field_name)
+        start_identifier = boundary.start_identifier
+        end_identifier = boundary.end_identifier
+        start_indicator = start_identifier[0]
 
         if self.stream_end:
             if self.allow_reuse:
+                if isinstance(adapter, XMLAdapter) and not self.xml_response_complete:
+                    # A field can end before its response's trailing XML/Markdown framing.
+                    self.xml_response_complete = chunk.choices[0].finish_reason is not None
+                    return
                 # Clear up the state for the next stream.
-                self.stream_end = False
-                self.cache_hit = False
-                self.field_start_queue = []
-                self.field_end_queue = Queue()
-                self.json_adapter_state["field_accumulated_messages"] = ""
-                self.stream_start = False
+                self._reset()
             else:
                 return
 
@@ -144,6 +144,7 @@ class StreamListener:
             and inspect.isclass(self._output_type)
             and issubclass(self._output_type, Type)
             and self._output_type.is_streamable()
+            and (self._output_type is not Reasoning or self._use_native_reasoning)
         ):
             if parsed_chunk := self._output_type.parse_stream_chunk(chunk):
                 return StreamResponse(
@@ -153,15 +154,21 @@ class StreamListener:
                     is_last_chunk=self.stream_end,
                 )
 
-        # For non-custom streamable types, the streaming chunks come from the content field of the ModelResponseStream.
+        # For non-custom streamable types, the streamed text is the chunk's delta content.
         try:
             chunk_message = chunk.choices[0].delta.content
-            if chunk_message is None:
-                return
         except Exception:
             return
 
-        if chunk_message and start_identifier in chunk_message and not isinstance(settings.adapter, JSONAdapter):
+        if isinstance(adapter, XMLAdapter) and not adapter._uses_nested_xml(self._output_type):
+            self.xml_response_complete = chunk.choices[0].finish_reason is not None
+            return self._xml_adapter_handle_stream_chunk(
+                chunk_message or "", final=self.xml_response_complete
+            )
+        if chunk_message is None:
+            return
+
+        if chunk_message and start_identifier in chunk_message and end_identifier is not None:
             # If the cache is hit, the chunk_message could be the full response. When it happens we can
             # directly end the stream listening. In some models like gemini, each stream chunk can be multiple
             # tokens, so it's possible that response only has one chunk, we also fall back to this logic.
@@ -175,9 +182,7 @@ class StreamListener:
                 return
 
         if len(self.field_start_queue) == 0 and not self.stream_start and start_indicator in chunk_message:
-            # We look for the pattern of start_identifier, i.e., "[[ ## {self.signature_field_name} ## ]]" for
-            # ChatAdapter to identify the start of the stream of our target field. Once the start_indicator, i.e., "[["
-            # for ChatAdapter, is found, we start checking the next tokens
+            # Buffer from the first possible character of the target field header.
             self.field_start_queue.append(chunk_message)
             return
 
@@ -195,7 +200,7 @@ class StreamListener:
                 value_start_index = concat_message.find(start_identifier) + len(start_identifier)
                 chunk_message = concat_message[value_start_index:].lstrip()
 
-                if isinstance(settings.adapter, JSONAdapter):
+                if isinstance(adapter, JSONAdapter):
                     # For JSONAdapter, we rely on partial json parsing to detect the end of the field we are listening
                     # to, so we need to maintain a few extra states to help us with that.
                     # We add an extra "{" to the beginning of the field_accumulated_messages, so we can detect the
@@ -230,13 +235,65 @@ class StreamListener:
             # TODO: Put adapter streaming handling into individual classes, e.g., `JSONAdapterStreamListener`,
             # `ChatAdapterStreamListener`, `XMLAdapterStreamListener` instead of having many adhoc code in the
             # `StreamListener` class.
-            if isinstance(settings.adapter, JSONAdapter):
+            if isinstance(adapter, JSONAdapter):
                 # JSONAdapter uses partial json parsing to detect the end of the field we are listening to, instead of
                 # relying on the end_identifier.
                 return self._json_adapter_handle_stream_chunk(token, chunk_message)
             else:
                 # Other adapters rely on the end_identifier to detect the end of the field we are listening to.
                 return self._default_handle_stream_chunk(token, end_identifier)
+
+    def _xml_adapter_handle_stream_chunk(self, text: str, final: bool = False) -> StreamResponse | None:
+        signature = self._wire_signature or (self.predict.signature if self.predict else None)
+        fields = signature.output_fields if signature else {self._wire_field_name: None}
+        if self.xml_prefix is None:
+            self.xml_prefix = _XMLPrefixParser(fields)
+        text = self.xml_prefix.feed(text, final=final)
+        if text is None:
+            return None
+        while True:
+            if self.xml_parser is None:
+                self.field_start_queue.append(text)
+                buffered = "".join(self.field_start_queue)
+                names = "|".join(re.escape(name) for name in fields)
+                opening = re.search(rf"<({names})\s*(/?)>", buffered)
+                if not opening:
+                    # Retain only a potentially split field header.
+                    self.field_start_queue = [buffered[buffered.rfind("<") :]] if "<" in buffered else []
+                    return None
+                self.field_start_queue = []
+                self.stream_start = opening[1] == self._wire_field_name
+                text = buffered[opening.end() :]
+                if opening[2]:
+                    if self.stream_start:
+                        self.stream_end = True
+                        return StreamResponse(self.predict_name, self.signature_field_name, "", is_last_chunk=True)
+                    continue
+                boundary = XMLAdapter._scalar_boundary({"properties": fields}, {}, r"(?P<end>[^<]*\Z)")
+                if self.stream_start:
+                    self.xml_parser = _XMLScalarParser(opening[1], boundary)
+                else:
+                    schema = TypeAdapter(fields[opening[1]].annotation).json_schema(by_alias=False)
+                    self.xml_parser = _XMLParser(
+                        ET.Element("root"), {"properties": {opening[1]: schema}}, {}, boundary, single=True
+                    )
+                    text = buffered[opening.start():]
+            try:
+                token = self.xml_parser.feed(text, final=final)
+            except ET.ParseError:
+                # Final adapter postprocessing owns errors, including tolerated text alongside native tool calls.
+                self.stream_end = True
+                return None
+            if self.stream_start:
+                self.stream_end = self.xml_parser.done
+                if token or self.stream_end:
+                    return StreamResponse(self.predict_name, self.signature_field_name, token, is_last_chunk=self.stream_end)
+                return None
+            # Skip preceding fields as complete values, not as arbitrary text containing our field's tag.
+            if not self.xml_parser.done:
+                return None
+            text = self.xml_parser.buffer
+            self.xml_parser = None
 
     def _json_adapter_handle_stream_chunk(self, token: str, chunk_message: str) -> StreamResponse | None:
         self.json_adapter_state["field_accumulated_messages"] += chunk_message
@@ -247,7 +304,7 @@ class StreamListener:
                 # If the parse doesn't raise an error, that means the accumulated tokens is a valid json object. Because
                 # we add an extra "{" to the beginning of the field_accumulated_messages, so we know the streaming is
                 # finished.
-                jiter.from_json(self.json_adapter_state["field_accumulated_messages"].encode("utf-8"))
+                from_json(self.json_adapter_state["field_accumulated_messages"].encode("utf-8"))
                 self.stream_end = True
                 last_token = self.flush()
                 right_curly_bracket_index = last_token.rfind("}")
@@ -261,9 +318,9 @@ class StreamListener:
                 pass
 
         try:
-            parsed = jiter.from_json(
+            parsed = from_json(
                 self.json_adapter_state["field_accumulated_messages"].encode("utf-8"),
-                partial_mode="trailing-strings",
+                allow_partial="trailing-strings",
             )
             if len(parsed) > 1:
                 # If partial json parsing finds a second key, that means the streaming for the field we are listening to
@@ -274,7 +331,7 @@ class StreamListener:
                 keys = list(parsed.keys())
                 next_field_name = None
                 for key in keys:
-                    if key != self.signature_field_name:
+                    if key != self._wire_field_name:
                         next_field_name = key
                         break
 
@@ -301,6 +358,20 @@ class StreamListener:
             token = token + last_token if token else last_token
             token = token.rstrip()  # Remove the trailing \n\n
 
+        # The parsed field value is stripped, so drop leading whitespace and hold back trailing whitespace until more
+        # text arrives. Otherwise the newlines around the field headers leak into the chunks depending on how the
+        # provider splits the stream.
+        if token and not self.value_started:
+            token = token.lstrip()
+        if token:
+            stripped = token.rstrip()
+            if stripped:
+                self.value_started = True
+                token, self.held_whitespace = self.held_whitespace + stripped, token[len(stripped) :]
+            else:
+                self.held_whitespace += token
+                token = ""
+
         if token or self.stream_end:
             return StreamResponse(
                 self.predict_name,
@@ -318,21 +389,21 @@ class StreamListener:
         """
         last_tokens = "".join(self.field_end_queue.queue)
         self.field_end_queue = Queue()
-        if isinstance(settings.adapter, JSONAdapter):
+        adapter = _get_adapter()
+        if isinstance(adapter, JSONAdapter):
             return last_tokens
-        elif isinstance(settings.adapter, XMLAdapter):
-            boundary_index = last_tokens.find(f"</{self.signature_field_name}>")
-            if boundary_index == -1:
-                boundary_index = len(last_tokens)
-            return last_tokens[:boundary_index]
-        elif isinstance(settings.adapter, ChatAdapter) or settings.adapter is None:
-            boundary_index = last_tokens.find("[[")
-            if boundary_index == -1:
-                boundary_index = len(last_tokens)
-            return last_tokens[:boundary_index]
+        elif isinstance(adapter, ChatAdapter):
+            # Cut where ChatAdapter.parse would see the next header, so the two agree on header spacing.
+            pattern = (
+                _stream_boundary(XMLAdapter.__name__, self._boundary_field_name).end_identifier
+                if isinstance(adapter, XMLAdapter)
+                else field_header_pattern
+            )
+            boundary = pattern.search(last_tokens)
+            return last_tokens[: boundary.start()] if boundary else last_tokens
         else:
             raise ValueError(
-                f"Unsupported adapter for streaming: {settings.adapter}, please use one of the following adapters: "
+                f"Unsupported adapter for streaming: {adapter}, please use one of the following adapters: "
                 f"{', '.join([a.__name__ for a in ADAPTER_SUPPORT_STREAMING])}"
             )
 
@@ -346,14 +417,20 @@ class StreamListener:
             A StreamResponse with the remaining buffered tokens and is_last_chunk=True,
             or None if there are no buffered tokens or the stream hasn't started.
         """
-        if self.stream_end or not self.stream_start:
-            # Stream already ended or never started, nothing to finalize
+        self.xml_response_complete = True
+        if self.stream_end:
+            return None
+
+        if self.xml_parser is not None:
+            return self._xml_adapter_handle_stream_chunk("", final=True)
+        if not self.stream_start:
             return None
 
         self.stream_end = True
         if self.field_end_queue.qsize() > 0:
             token = self.flush()
             if token:
+                token = self.held_whitespace + token
                 return StreamResponse(
                     self.predict_name,
                     self.signature_field_name,

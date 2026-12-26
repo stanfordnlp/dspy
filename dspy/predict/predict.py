@@ -1,16 +1,19 @@
+import copy
 import logging
 import random
 import types
+from contextlib import nullcontext
 from typing import Any, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 
-from dspy.adapters.chat_adapter import ChatAdapter
-from dspy.adapters.utils import annotation_allows_none
+from dspy.adapters.decision import resolve_adapter
+from dspy.adapters.decision_state import DecisionState
+from dspy.adapters.utils import _get_adapter, annotation_allows_none
 from dspy.clients.base_lm import BaseLM
-from dspy.dsp.utils.settings import settings
+from dspy.dsp.utils.settings import _extend_trace, settings
 from dspy.predict.parameter import Parameter
+from dspy.primitives.example import _serialize
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
 from dspy.signatures.signature import Signature, ensure_signature
@@ -59,6 +62,7 @@ class Predict(Module, Parameter):
         super().__init__(callbacks=callbacks)
         self.stage = random.randbytes(8).hex()
         self.signature = ensure_signature(signature)
+        self.fields = {}
         self.config = config
         self.reset()
 
@@ -72,20 +76,18 @@ class Predict(Module, Parameter):
         state_keys = ["traces", "train"]
         state = {k: getattr(self, k) for k in state_keys}
 
-        state["demos"] = []
-        for demo in self.demos:
-            demo = demo.copy()
-
-            for field in demo:
-                # FIXME: Saving BaseModels as strings in examples doesn't matter because you never re-access as an object
-                demo[field] = serialize_object(demo[field])
-
-            if isinstance(demo, dict) or not json_mode:
-                state["demos"].append(demo)
-            else:
-                state["demos"].append(demo.toDict())
+        if json_mode:
+            state["demos"] = [_serialize(demo, json_mode=True) for demo in self.demos]
+        else:
+            state["demos"] = [demo.copy() for demo in self.demos]
+            for demo in state["demos"]:
+                for field in demo:
+                    demo[field] = serialize_object(demo[field])
 
         state["signature"] = self.signature.dump_state()
+        if self.fields:
+            DecisionState(self.signature, self.fields)
+            state["fields"] = copy.deepcopy(self.fields)
         state["lm"] = self.lm.dump_state() if self.lm else None
         return state
 
@@ -100,22 +102,25 @@ class Predict(Module, Parameter):
         Returns:
             Self to allow method chaining.
         """
-        excluded_keys = ["signature", "extended_signature", "lm"]
-        for name, value in state.items():
-            # `excluded_keys` are fields that go through special handling.
-            if name not in excluded_keys:
-                setattr(self, name, value)
+        if "extended_signature" in state:  # legacy, up to and including 2.5, for CoT.
+            raise NotImplementedError("Loading extended_signature is no longer supported in DSPy 2.6+")
 
-        self.signature = self.signature.load_state(state["signature"])
+        restored_signature = self.signature.load_state(state["signature"])
+        restored_fields = copy.deepcopy(state.get("fields", {}))
+        DecisionState(restored_signature, restored_fields)
         sanitized_lm_state = _sanitize_lm_state(state["lm"], allow_unsafe_lm_state) if state["lm"] else None
-        self.lm = (
+        restored_lm = (
             BaseLM.load_state(sanitized_lm_state, allow_custom_lm_class=allow_unsafe_lm_state)
             if sanitized_lm_state
             else None
         )
 
-        if "extended_signature" in state:  # legacy, up to and including 2.5, for CoT.
-            raise NotImplementedError("Loading extended_signature is no longer supported in DSPy 2.6+")
+        for name, value in state.items():
+            if name not in ("signature", "lm", "fields"):
+                setattr(self, name, value)
+        self.signature = restored_signature
+        self.fields = restored_fields
+        self.lm = restored_lm
 
         return self
 
@@ -139,7 +144,7 @@ class Predict(Module, Parameter):
 
         return await super().acall(**kwargs)
 
-    def _forward_preprocess(self, **kwargs):
+    def _forward_preprocess(self, kwargs):
         # Extract the three privileged keyword arguments.
         assert "new_signature" not in kwargs, "new_signature is no longer a valid keyword argument."
         signature = ensure_signature(kwargs.pop("signature", self.signature))
@@ -163,11 +168,12 @@ class Predict(Module, Parameter):
                 f"'dspy.configure(lm=\"{lm}\")', please configure the LM like 'dspy.configure(lm=dspy.LM(\"{lm}\"))'"
             )
         elif not isinstance(lm, BaseLM):
-            raise ValueError(f"LM must be an instance of `dspy.BaseLM`, not {type(lm)}. Received `lm={lm}`.")
+            raise ValueError(f"LM must be a dspy.BaseLM, not {type(lm)}.")
 
         # If temperature is unset or <=0.15, and n > 1, set temperature to 0.7 to keep randomness.
-        temperature = config.get("temperature") or lm.kwargs.get("temperature")
-        num_generations = config.get("n") or lm.kwargs.get("n") or lm.kwargs.get("num_generations") or 1
+        defaults = lm.kwargs
+        temperature = config.get("temperature") or defaults.get("temperature")
+        num_generations = config.get("n") or defaults.get("n") or defaults.get("num_generations") or 1
 
         if (temperature is None or temperature <= 0.15) and num_generations > 1:
             config["temperature"] = 0.7
@@ -183,97 +189,88 @@ class Predict(Module, Parameter):
                 # to the lm kwargs.
                 config["prediction"] = kwargs.pop("prediction")
 
-        # Populate default values for missing input fields.
-        for k, v in signature.input_fields.items():
-            if k not in kwargs and v.default is not PydanticUndefined:
-                kwargs[k] = v.default
-
-        # Check and warn for extra fields not in signature
-        extra_fields = [k for k in kwargs if k not in signature.input_fields]
+        inputs = signature.input_fields
+        extra_fields = [k for k in kwargs if k not in inputs]
         if extra_fields:
             logger.warning(
                 "Input contains fields not in signature. These fields will be ignored: %s. "
                 "Expected fields: %s.",
                 extra_fields,
-                list(signature.input_fields.keys()),
+                list(inputs),
             )
 
-        # Validate input field types match signature
-        if settings.warn_on_type_mismatch:
-            for field_name, field_info in signature.input_fields.items():
-                if field_name in kwargs:
-                    value = kwargs[field_name]
-                    expected_type: type = field_info.annotation
+        missing = []
+        warn = settings.warn_on_type_mismatch
+        for name, field in inputs.items():
+            if name not in kwargs:
+                if field.default is PydanticUndefined:
+                    if not annotation_allows_none(field.annotation):
+                        missing.append(name)
+                    continue
+                kwargs[name] = field.default
 
-                    if value is None or field_info.json_schema_extra.get(IS_TYPE_UNDEFINED, False):
-                        continue
+            value = kwargs[name]
+            if not warn or value is None or field.json_schema_extra.get(IS_TYPE_UNDEFINED):
+                continue
+            if not _is_value_compatible_with_type(value, field.annotation):
+                logger.warning(
+                    "Type mismatch for field '%s': expected %s based on given Signature, "
+                    "but the provided value is incompatible: %s.",
+                    name,
+                    _get_type_name(field.annotation),
+                    value,
+                )
 
-                    if not _is_value_compatible_with_type(value, expected_type):
-                        logger.warning(
-                            "Type mismatch for field '%s': expected %s based on given Signature, "
-                            "but the provided value is incompatible: %s.",
-                            field_name,
-                            _get_type_name(expected_type),
-                            value,
-                        )
-
-        missing = [
-            k
-            for k, field_info in signature.input_fields.items()
-            if k not in kwargs and not annotation_allows_none(field_info.annotation)
-        ]
         if missing:
-            present = [k for k in signature.input_fields if k in kwargs]
+            present = [k for k in inputs if k in kwargs]
             logger.warning(
                 "Not all input fields were provided to module. Present: %s. Missing: %s.",
                 present,
                 missing,
             )
-        return lm, config, signature, demos, kwargs
+        adapter = resolve_adapter(lm, _get_adapter(), signature, self.fields, self.signature)
+        return adapter, lm, config, signature, demos
 
-    def _forward_postprocess(self, completions, signature, **kwargs):
+    def _forward_postprocess(self, completions, signature, inputs):
         pred = Prediction.from_completions(completions, signature=signature)
-        if kwargs.pop("_trace", True) and settings.trace is not None and settings.max_trace_size > 0:
-            trace = settings.trace
-            if len(trace) >= settings.max_trace_size:
-                trace.pop(0)
-            trace.append((self, {**kwargs}, pred))
+        if inputs.get("_trace", True) and settings.trace is not None:
+            recorded = inputs.copy()
+            recorded.pop("_trace", None)
+            _extend_trace([(self, recorded, pred)])
         return pred
 
-    def _should_stream(self):
-        stream_listeners = settings.stream_listeners or []
-        should_stream = settings.send_stream is not None
-        if should_stream and len(stream_listeners) > 0:
-            should_stream = any(stream_listener.predict == self for stream_listener in stream_listeners)
-
-        return should_stream
+    def _stream_context(self):
+        if settings.send_stream is None:
+            return nullcontext()
+        listeners = settings.stream_listeners
+        if listeners and not any(listener.predict == self for listener in listeners):
+            return settings.context(send_stream=None)
+        return settings.context(caller_predict=self)
 
     def forward(self, **kwargs):
-        lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
-
-        adapter = settings.adapter or ChatAdapter()
-
-        if self._should_stream():
-            with settings.context(caller_predict=self):
-                completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-        else:
-            with settings.context(send_stream=None):
-                completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-
-        return self._forward_postprocess(completions, signature, **kwargs)
+        adapter, lm, config, signature, demos = self._forward_preprocess(kwargs)
+        with self._stream_context():
+            completions = adapter(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+        return self._forward_postprocess(completions, signature, kwargs)
 
     async def aforward(self, **kwargs):
-        lm, config, signature, demos, kwargs = self._forward_preprocess(**kwargs)
+        adapter, lm, config, signature, demos = self._forward_preprocess(kwargs)
+        with self._stream_context():
+            completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+        return self._forward_postprocess(completions, signature, kwargs)
 
-        adapter = settings.adapter or ChatAdapter()
-        if self._should_stream():
-            with settings.context(caller_predict=self):
-                completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
-        else:
-            with settings.context(send_stream=None):
-                completions = await adapter.acall(lm, lm_kwargs=config, signature=signature, demos=demos, inputs=kwargs)
+    def get_criteria(self, field):
+        """Return copied effective criteria for an experimental decision output."""
+        fields = self.fields.copy()
+        fields.setdefault(field, {})
+        state = DecisionState(self.signature, fields)
+        return state.get_criteria(field)
 
-        return self._forward_postprocess(completions, signature, **kwargs)
+    def set_criteria(self, field, criteria):
+        """Validate and copy experimental per-field decision criteria."""
+        proposed = {**self.fields, field: {**self.fields.get(field, {}), "criteria": criteria}}
+        state = DecisionState(self.signature, proposed)
+        self.fields.setdefault(field, {})["criteria"] = state.fields[field]["criteria"]
 
     def update_config(self, **kwargs):
         self.config = {**self.config, **kwargs}
@@ -323,7 +320,7 @@ def _is_value_compatible_with_type(value: Any, expected: type) -> bool:
 
 def _check_type(value: Any, expected: type) -> bool:
     """Stdlib replacement for typeguard.check_type."""
-    if expected is Any:
+    if expected is Any or type(value) is expected:
         return True
 
     origin = get_origin(expected)
@@ -380,23 +377,10 @@ def _check_type(value: Any, expected: type) -> bool:
 
     return False
 
+
 def serialize_object(obj):
-    """
-    Recursively serialize a given object into a JSON-compatible format.
-    Supports Pydantic models, lists, dicts, and primitive types.
-    """
-    if isinstance(obj, BaseModel):
-        # Use model_dump with mode="json" to ensure all fields (including HttpUrl, datetime, etc.)
-        # are converted to JSON-serializable types (strings)
-        return obj.model_dump(mode="json")
-    elif isinstance(obj, list):
-        return [serialize_object(item) for item in obj]
-    elif isinstance(obj, tuple):
-        return tuple(serialize_object(item) for item in obj)
-    elif isinstance(obj, dict):
-        return {key: serialize_object(value) for key, value in obj.items()}
-    else:
-        return obj
+    """Serialize Pydantic models in containers without converting examples."""
+    return _serialize(obj, json_mode=True, convert_examples=False)
 
 
 # # TODO: FIXME: Hmm, I guess expected behavior is that contexts can

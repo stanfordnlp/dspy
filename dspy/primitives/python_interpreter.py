@@ -20,6 +20,7 @@ import secrets
 import shutil
 import subprocess
 import threading
+from collections.abc import Sequence
 from os import PathLike
 from typing import Any, Callable, NoReturn
 
@@ -27,7 +28,10 @@ from pydantic import BaseModel
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from dspy.primitives.code_interpreter import SIMPLE_TYPES, CodeExecutionError, CodeInterpreterError, FinalOutput
+from dspy.primitives.deno_utils import deno_subprocess_env
+from dspy.primitives.sandbox_bundle import bundle_root, sandbox_cache_env_enabled
 from dspy.utils.callback import BaseCallback, with_callbacks
+from dspy.utils.syncify import run_async
 
 __all__ = ["PythonInterpreter", "FinalOutput", "CodeExecutionError", "CodeInterpreterError"]
 
@@ -94,11 +98,8 @@ def _find_deno_executable() -> str:
         return shutil.which("deno") or "deno"
 
 
-def _deno_subprocess_env() -> dict[str, str]:
-    """Build an environment that prevents ambient package.json discovery."""
-    env = os.environ.copy()
-    env["DENO_NO_PACKAGE_JSON"] = "1"
-    return env
+# runner.js exits with this when it cannot restore its dspy snapshot.
+_SNAPSHOT_REFUSED = 70
 
 
 def _get_deno_version(deno_executable: str) -> tuple[int, int, int] | None:
@@ -108,7 +109,7 @@ def _get_deno_version(deno_executable: str) -> tuple[int, int, int] | None:
             capture_output=True,
             text=True,
             check=False,
-            env=_deno_subprocess_env(),
+            env=deno_subprocess_env(),
             timeout=DENO_PROBE_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -162,17 +163,6 @@ def _jsonrpc_error(code: int, message: str, id: int | str, data: dict | None = N
     if data:
         err["data"] = data
     return json.dumps({"jsonrpc": "2.0", "error": err, "id": id})
-
-
-def _await_in_sync(coroutine: Any) -> Any:
-    """Run a coroutine to completion from a sync caller."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop is None:
-        return asyncio.run(coroutine)
-    return loop.run_until_complete(coroutine)
 
 
 def _dump_pydantic(value: BaseModel) -> Any:
@@ -240,6 +230,10 @@ class PythonInterpreter:
         ```
     """
 
+    _last_registration = "{}"  # A fresh sandbox has no tools and the default SUBMIT.
+    _last_tools: tuple[tuple[str, Callable], ...] = ()
+    _last_outputs: list[dict] | None = None
+
     def __init__(
         self,
         deno_command: list[str] | None = None,
@@ -251,6 +245,8 @@ class PythonInterpreter:
         tools: dict[str, Callable[..., str]] | None = None,
         output_fields: list[dict] | None = None,
         callbacks: list[BaseCallback] | None = None,
+        sandbox_cache: bool | None = None,
+        sandbox_packages: Sequence[str] = ("pillow",),
     ) -> None:
         """
         Args:
@@ -267,6 +263,16 @@ class PythonInterpreter:
             output_fields: List of output field definitions for typed SUBMIT signature.
                    Each dict should have 'name' and optionally 'type' keys.
             callbacks: Optional instance-level callback handlers.
+            sandbox_cache: Whether the interpreter may write DSPy's sandbox cache in ``$DSPY_CACHEDIR/sandbox``: a
+                   byte-compiled copy of Pyodide's standard library, which interpreters start from about four times
+                   faster. With ``False`` nothing is written there, and Pyodide starts from its own standard library.
+                   A sandbox that imports dspy (``provide_dspy``) then gets its bundle built in a temporary directory.
+                   Defaults to the ``DSPY_SANDBOX_CACHE`` environment variable, where ``0`` turns it off.
+            sandbox_packages: Packages Pyodide ships (by the names in its package list) that a sandbox with dspy
+                   (``provide_dspy``, as in ``dspy.RLM`` and ``dspy.Flex``) gets, with what they need, so its code can
+                   import them. The default, Pillow, is what ``dspy.Image.to_pil()`` needs. ``()`` leaves it out, for
+                   a smaller bundle that starts a little faster; images still pass through the sandbox, and
+                   ``to_pil()`` raises ``ImportError``. Each package makes the sandbox start a little slower.
         """
         if isinstance(deno_command, dict):
             raise TypeError("deno_command must be a list of strings, not a dict")
@@ -287,7 +293,10 @@ class PythonInterpreter:
         self.tools = dict(tools) if tools else {}
         self.output_fields = output_fields
         self.callbacks = list(callbacks or [])
-        self._tools_registered = False
+        self.sandbox_cache = sandbox_cache_env_enabled() if sandbox_cache is None else sandbox_cache
+        if isinstance(sandbox_packages, str):
+            raise TypeError(f"sandbox_packages must be a list of package names, like [{sandbox_packages!r}]")
+        self.sandbox_packages = tuple(sandbox_packages)
         # TODO later on add enable_run (--allow-run) by proxying subprocess.run through Deno.run() to fix 'emscripten does not support processes' error
 
         self._uses_default_deno_command = not deno_command
@@ -305,7 +314,12 @@ class PythonInterpreter:
 
             # Also allow reading Deno's cache directory so Pyodide can load its files
             deno_dir = self._get_deno_dir(deno_executable)
-            protected = [_canonicalize_path(self._get_runner_path()), *([_canonicalize_path(deno_dir)] if deno_dir else [])]
+            # The runtime: the runner, Deno's cache, and the archives Pyodide starts from.
+            protected = [
+                _canonicalize_path(self._get_runner_path()),
+                *([_canonicalize_path(deno_dir)] if deno_dir else []),
+                _canonicalize_path(bundle_root()),
+            ]
             if any(_paths_overlap(_canonicalize_path(path), item) for path in self.enable_write_paths for item in protected):
                 raise CodeInterpreterError("Write paths cannot overlap PythonInterpreter runtime files.")
             raw_read_paths = [
@@ -327,6 +341,9 @@ class PythonInterpreter:
             if self.enable_write_paths:
                 args.append(f"--allow-write={','.join(_canonicalize_path(x) for x in self.enable_write_paths)}")
 
+            self._deno_run = args[:5]
+            self._deno_dir = _canonicalize_path(deno_dir) if deno_dir else None
+            self._runner = _canonicalize_path(self._get_runner_path())
             args.append(_canonicalize_path(self._get_runner_path()))
 
             # For runner.js to load in env vars and revoke cache access after startup
@@ -343,9 +360,74 @@ class PythonInterpreter:
         self._pending_large_vars = {}
         self._session_ended = False
 
+    def provide_dspy(self) -> None:
+        """Make ``import dspy`` work in the sandbox, with the host's dspy and Pyodide builds of its dependencies.
+
+        The first call for a dspy source tree fetches the dependencies, byte-compiles the bundle, and records the
+        memory of a sandbox that has imported it (see ``dspy.primitives.sandbox_bundle``). The sandbox restores that
+        snapshot when it starts, so dspy is already imported. Without one, it installs the bundle and imports dspy on
+        first use. Call before the interpreter starts; a second call does nothing. With ``sandbox_cache=False`` the
+        bundle is built in a temporary directory of the process instead of the cache, and no snapshot is recorded.
+        """
+        from dspy.primitives.sandbox_bundle import (
+            SandboxBundleError,
+            prepare_bundle,
+            prepare_snapshot,
+            prepare_stdlib,
+            scratch_root,
+        )
+
+        if any(arg.startswith("--dspy-bundle=") for arg in self.deno_command):
+            return
+        if self.deno_process is not None:
+            raise SandboxBundleError("provide_dspy() must be called before the interpreter starts.")
+        if not self._uses_default_deno_command:
+            raise SandboxBundleError("provide_dspy() needs the default deno_command.")
+        root = None
+        if not self.sandbox_cache:  # nothing in the cache: a bundle of this process's own
+            root = scratch_root()
+            if any(_paths_overlap(_canonicalize_path(path), _canonicalize_path(root)) for path in self.enable_write_paths):
+                raise CodeInterpreterError("Write paths cannot overlap PythonInterpreter runtime files.")
+        bundle = _canonicalize_path(prepare_bundle(self._deno_run, self._deno_dir, self._runner, root, self.sandbox_packages))
+        self._allow_read(bundle)
+        self.deno_command.append(f"--dspy-bundle={bundle}")
+        if root is not None:  # no snapshot, without the cache: each sandbox imports dspy itself
+            return
+        try:
+            stdlib = _canonicalize_path(prepare_stdlib(self._deno_run, self._deno_dir, self._runner))
+            snapshot = prepare_snapshot(self._deno_run, self._deno_dir, self._runner, bundle, stdlib)
+        except SandboxBundleError as e:
+            logger.debug("The sandbox imports dspy itself: %s", e)
+            return
+        snapshot = _canonicalize_path(snapshot)
+        self._allow_read(snapshot)
+        self.deno_command.append(f"--dspy-snapshot={snapshot}")
+
+    def _start_from_compiled_stdlib(self) -> None:
+        """Have Pyodide start from its byte-compiled standard library, built once per Pyodide release (see
+        ``dspy.primitives.sandbox_bundle``). Without it, Pyodide compiles the library on every start."""
+        from dspy.primitives.sandbox_bundle import SandboxBundleError, prepare_stdlib
+
+        if not self.sandbox_cache or not self._uses_default_deno_command:
+            return
+        if any(arg.startswith("--dspy-stdlib=") for arg in self.deno_command):
+            return
+        try:
+            stdlib = _canonicalize_path(prepare_stdlib(self._deno_run, self._deno_dir, self._runner))
+        except SandboxBundleError as e:
+            logger.debug("Starting Pyodide from its source standard library: %s", e)
+            return
+        self._allow_read(stdlib)
+        self.deno_command.append(f"--dspy-stdlib={stdlib}")
+
+    def _allow_read(self, path: str) -> None:
+        read = next(i for i, arg in enumerate(self.deno_command) if arg.startswith("--allow-read="))
+        self.deno_command[read] += f",{path}"
+
     execution_instructions = (
         "Python runs in Pyodide/WebAssembly. State persists across executions, but subprocesses and native "
-        "extensions are unavailable. Host filesystem, environment, and network access require explicit permission."
+        "extensions are unavailable. Python standard libraries such as re, json, collections, and math are available. "
+        "Host filesystem, environment, and network access require explicit permission."
     )
 
     def _check_session_active(self) -> None:
@@ -407,7 +489,7 @@ class PythonInterpreter:
                 capture_output=True,
                 text=True,
                 check=False,
-                env=_deno_subprocess_env(),
+                env=deno_subprocess_env(),
                 timeout=DENO_PROBE_TIMEOUT_SECONDS,
             )
             if result.returncode == 0:
@@ -474,32 +556,30 @@ class PythonInterpreter:
         return params
 
     def _register_tools(self) -> None:
-        """Register tools and output fields with the sandbox."""
-        if self._tools_registered:
+        """Refresh sandbox wrappers only when their signatures change."""
+        # Avoid inspecting every tool on each iteration. Compare by identity, not callable equality.
+        if (
+            self.output_fields == self._last_outputs
+            and len(self.tools) == len(self._last_tools)
+            and all(self.tools.get(name) is fn for name, fn in self._last_tools)
+        ):
             return
 
-        # Build registration params with typed tool signatures
         params = {}
-
         if self.tools:
-            tools_info = []
-            for name, fn in self.tools.items():
-                tools_info.append({
-                    "name": name,
-                    "parameters": self._extract_parameters(fn)
-                })
-            params["tools"] = tools_info
-
-        if self.output_fields:
+            params["tools"] = [
+                {"name": name, "parameters": self._extract_parameters(fn)} for name, fn in self.tools.items()
+            ]
+        if self.output_fields is not None:
             params["outputs"] = self.output_fields
 
-        # Skip if nothing to register
-        if not params:
-            self._tools_registered = True
-            return
-
-        self._send_request("register", params, "registering tools/outputs")
-        self._tools_registered = True
+        # A replacement callable with the same signature can reuse the sandbox wrapper.
+        registration = json.dumps(params)
+        if registration != self._last_registration:
+            self._send_request("register", params, "registering tools/outputs")
+            self._last_registration = registration
+        self._last_tools = tuple(self.tools.items())
+        self._last_outputs = None if self.output_fields is None else [field.copy() for field in self.output_fields]
 
     def _handle_tool_call(self, request: dict) -> None:
         """Handle a tool call request from the sandbox."""
@@ -534,7 +614,7 @@ class PythonInterpreter:
         if tool_name not in self.tools:
             raise CodeInterpreterError(f"Unknown tool: {tool_name}")
         result = self.tools[tool_name](**kwargs)
-        return _await_in_sync(result) if asyncio.iscoroutine(result) else result
+        return run_async(result) if asyncio.iscoroutine(result) else result
 
     def _ensure_deno_process(self) -> None:
         self._check_session_active()
@@ -553,7 +633,24 @@ class PythonInterpreter:
     def _spawn_process(self) -> None:
         if self._uses_default_deno_command:
             _validate_deno_version(self.deno_command[0])
+            self._start_from_compiled_stdlib()
+        self._popen()
+        try:
+            self._health_check()
+        except CodeInterpreterError as e:
+            snapshot = next((arg for arg in self.deno_command if arg.startswith("--dspy-snapshot=")), None)
+            if snapshot is None or self.deno_process.returncode != _SNAPSHOT_REFUSED:
+                raise
+            from dspy.primitives.sandbox_bundle import discard_snapshot
 
+            logger.warning("Starting the sandbox without its dspy snapshot: %s", e)
+            discard_snapshot(snapshot.removeprefix("--dspy-snapshot="))
+            self.deno_command.remove(snapshot)
+            self._session_ended = False
+            self._popen()
+            self._health_check()
+
+    def _popen(self) -> None:
         try:
             self.deno_process = subprocess.Popen(
                 self.deno_command,
@@ -562,7 +659,7 @@ class PythonInterpreter:
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="UTF-8",
-                env=_deno_subprocess_env() if self._uses_default_deno_command else os.environ.copy(),
+                env=deno_subprocess_env() if self._uses_default_deno_command else os.environ.copy(),
             )
         except FileNotFoundError as e:
             install_instructions = (
@@ -575,15 +672,14 @@ class PythonInterpreter:
                 "For additional configurations: https://docs.deno.com/runtime/getting_started/installation/"
             )
             raise CodeInterpreterError(install_instructions) from e
-        self._health_check()
 
     _MAX_SKIP_LINES = 100
 
     def _read_response_line(self, context: str) -> str:
         """Read one stdout line from Deno or raise a process-level error."""
-        response_line = self.deno_process.stdout.readline().strip()
+        response_line = self.deno_process.stdout.readline()
         if response_line:
-            return response_line
+            return response_line.strip() or response_line
 
         diagnostic = f" (last sandbox diagnostic: {self._last_diagnostic})" if self._last_diagnostic else ""
         exit_code = self.deno_process.poll()
@@ -626,11 +722,10 @@ class PythonInterpreter:
         logger.log(level, "Skipping out-of-band sandbox message %s: %s", context, self._last_diagnostic)
         return True
 
-    def _send_request(self, method: str, params: dict, context: str) -> dict:
-        """Send a JSON-RPC request and return the parsed response.
+    def _exchange(self, method: str, params: dict, context: str, *, user_execution: bool = False) -> dict:
+        """Send a JSON-RPC request and return its matching result or error response.
 
-        Non-JSON lines (e.g. Pyodide package loading messages) are skipped,
-        up to ``_MAX_SKIP_LINES`` to prevent unbounded blocking.
+        Only user code can call tools. The health check also uses the execute method.
         """
         request_id = self._next_request_id()
         msg = _jsonrpc_request(method, params, request_id)
@@ -640,24 +735,35 @@ class PythonInterpreter:
         while skipped <= self._MAX_SKIP_LINES:
             response_line = self._read_response_line(context)
             response = self._parse_response_line(response_line, context)
+            if user_execution and response is not None and response.get("method") == "tool_call":
+                self._handle_tool_call(response)
+                continue
             if response is None or self._handle_out_of_band_message(response, context):
                 skipped += 1
                 continue
 
+            if user_execution and "result" not in response and "error" not in response:
+                self._raise_terminal_error(f"Unexpected message format from sandbox: {response}")
             if response.get("id") != request_id:
+                suffix = "" if user_execution else f" {context}"
                 self._raise_terminal_error(
-                    f"Response ID mismatch {context}: expected {request_id}, got {response.get('id')}"
+                    f"Response ID mismatch{suffix}: expected {request_id}, got {response.get('id')}"
                 )
-            if "error" in response:
-                error = response["error"]
-                if not isinstance(error, dict):
-                    self._raise_terminal_error(f"Malformed error response {context}: {response}")
-                self._raise_terminal_error(f"Error {context}: {error.get('message', 'Unknown error')}")
-            if "result" not in response:
-                self._raise_terminal_error(f"Unexpected response {context}: {response}")
             return response
 
         self._raise_terminal_error(f"Too many skipped lines ({skipped}) {context}")
+
+    def _send_request(self, method: str, params: dict, context: str) -> dict:
+        """Setup requests must succeed or end the session."""
+        response = self._exchange(method, params, context)
+        if "error" in response:
+            error = response["error"]
+            if not isinstance(error, dict):
+                self._raise_terminal_error(f"Malformed error response {context}: {response}")
+            self._raise_terminal_error(f"Error {context}: {error.get('message', 'Unknown error')}")
+        if "result" not in response:
+            self._raise_terminal_error(f"Unexpected response {context}: {response}")
+        return response
 
     def _health_check(self) -> None:
         """Verify the subprocess is alive by executing a simple expression."""
@@ -782,72 +888,32 @@ class PythonInterpreter:
         for name, value in self._pending_large_vars.items():
             self._inject_large_var(name, value)
 
-        # Send the code as JSON-RPC request
-        execute_request_id = self._next_request_id()
-        input_data = _jsonrpc_request("execute", {"code": code}, execute_request_id)
-        self._write_message(input_data, "during execution")
+        msg = self._exchange("execute", {"code": code}, "during execution", user_execution=True)
+        if "result" in msg:
+            result = msg["result"]
+            if not isinstance(result, dict):
+                self._raise_terminal_error(f"Malformed execution result: {msg}")
+            self._sync_files()
+            # Check for SUBMIT (encoded as success with "final" field)
+            if "final" in result:
+                return FinalOutput(result["final"])
+            return result.get("output", None)
 
-        # Read and handle messages until we get the final output.
-        # Loop is needed because tool calls require back-and-forth communication.
-        skipped = 0
-        while skipped <= self._MAX_SKIP_LINES:
-            output_line = self._read_response_line("during execution")
-            msg = self._parse_response_line(output_line, "during execution")
-            if msg is None:
-                skipped += 1
-                continue
+        error = msg["error"]
+        if not isinstance(error, dict):
+            self._raise_terminal_error(f"Malformed execution error: {msg}")
+        error_code = error.get("code", JSONRPC_APP_ERRORS["Unknown"])
+        error_message = error.get("message", "Unknown error")
+        error_data = error.get("data", {})
+        if not isinstance(error_data, dict):
+            self._raise_terminal_error(f"Malformed execution error data: {msg}")
+        error_type = error_data.get("type", "Error")
 
-            # Handle incoming requests (tool calls from sandbox)
-            if "method" in msg:
-                if msg["method"] == "tool_call":
-                    self._handle_tool_call(msg)
-                    continue
-
-            if self._handle_out_of_band_message(msg, "during execution"):
-                skipped += 1
-                continue
-
-            # Handle success response
-            if "result" in msg:
-                if msg.get("id") != execute_request_id:
-                    self._raise_terminal_error(
-                        f"Response ID mismatch: expected {execute_request_id}, got {msg.get('id')}"
-                    )
-                result = msg["result"]
-                if not isinstance(result, dict):
-                    self._raise_terminal_error(f"Malformed execution result: {msg}")
-                self._sync_files()
-                # Check for SUBMIT (encoded as success with "final" field)
-                if "final" in result:
-                    return FinalOutput(result["final"])
-                return result.get("output", None)
-
-            # Handle error response
-            if "error" in msg:
-                if msg.get("id") != execute_request_id:
-                    self._raise_terminal_error(
-                        f"Response ID mismatch: expected {execute_request_id}, got {msg.get('id')}"
-                    )
-                error = msg["error"]
-                if not isinstance(error, dict):
-                    self._raise_terminal_error(f"Malformed execution error: {msg}")
-                error_code = error.get("code", JSONRPC_APP_ERRORS["Unknown"])
-                error_message = error.get("message", "Unknown error")
-                error_data = error.get("data", {})
-                if not isinstance(error_data, dict):
-                    self._raise_terminal_error(f"Malformed execution error data: {msg}")
-                error_type = error_data.get("type", "Error")
-
-                if error_code == JSONRPC_APP_ERRORS["SyntaxError"]:
-                    raise SyntaxError(f"Invalid Python syntax. message: {error_message}")
-                if error_code in JSONRPC_APP_ERRORS.values():
-                    raise CodeExecutionError(f"{error_type}: {error_data.get('args') or error_message}")
-                self._raise_terminal_error(f"{error_type}: {error_data.get('args') or error_message}")
-
-            # Unexpected message format - neither a recognized method nor a response
-            self._raise_terminal_error(f"Unexpected message format from sandbox: {msg}")
-
-        self._raise_terminal_error(f"Too many skipped lines ({skipped}) during execution")
+        if error_code == JSONRPC_APP_ERRORS["SyntaxError"]:
+            raise SyntaxError(f"Invalid Python syntax. message: {error_message}")
+        if error_code in JSONRPC_APP_ERRORS.values():
+            raise CodeExecutionError(f"{error_type}: {error_data.get('args') or error_message}")
+        self._raise_terminal_error(f"{error_type}: {error_data.get('args') or error_message}")
 
     @with_callbacks
     def start(self) -> None:

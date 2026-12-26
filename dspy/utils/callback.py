@@ -1,11 +1,15 @@
 import functools
 import inspect
 import logging
+import threading
 import uuid
-from typing import Any, Callable
+from types import FunctionType
+from typing import Any, Callable, TypeVar, cast
 
 import dspy
 import dspy.utils.callback_context as callback_context
+
+F = TypeVar("F", bound=FunctionType)
 
 ACTIVE_CALL_ID = callback_context.ACTIVE_CALL_ID
 
@@ -18,6 +22,31 @@ _INTERPRETER_OPERATIONS = {
     "shutdown": "shutdown",
 }
 
+# Process-wide callbacks, kept apart from `settings.callbacks` so `dspy.configure` and
+# `dspy.context` cannot replace them. Writers swap the whole tuple under the lock, so
+# readers always see a complete snapshot without locking.
+_REGISTERED_CALLBACKS: tuple["BaseCallback", ...] = ()
+_REGISTERED_CALLBACKS_LOCK = threading.Lock()
+
+
+def register_callback(callback: "BaseCallback") -> None:
+    """Register a process-wide callback for every DSPy call across all threads and tasks.
+
+    Registered callbacks run before global and local callbacks and cannot be replaced by
+    `dspy.configure` or `dspy.context`. Registering the same callback object twice has no effect.
+    """
+    global _REGISTERED_CALLBACKS
+    with _REGISTERED_CALLBACKS_LOCK:
+        if not any(existing is callback for existing in _REGISTERED_CALLBACKS):
+            _REGISTERED_CALLBACKS = (*_REGISTERED_CALLBACKS, callback)
+
+
+def unregister_callback(callback: "BaseCallback") -> None:
+    """Remove a callback added with `register_callback`. Removing an unregistered callback has no effect."""
+    global _REGISTERED_CALLBACKS
+    with _REGISTERED_CALLBACKS_LOCK:
+        _REGISTERED_CALLBACKS = tuple(c for c in _REGISTERED_CALLBACKS if c is not callback)
+
 
 class BaseCallback:
     """A base class for defining callback handlers for DSPy components.
@@ -25,8 +54,9 @@ class BaseCallback:
     To use a callback, subclass this class and implement the desired handlers. Each handler
     will be called at the appropriate time before/after the execution of the corresponding component.  For example, if
     you want to print a message before and after an LM is called, implement `the on_llm_start` and `on_lm_end` handler.
-    Users can set the callback globally using `dspy.configure` or locally by passing it to the component
-    constructor.
+    Callbacks come from three tiers: registered (process-wide via `dspy.utils.register_callback`),
+    global (`dspy.configure` or `dspy.context`), and local (passed to a component constructor).
+    Start handlers run in that order, and end handlers run in reverse order.
 
 
     Example 1: Set a global callback using `dspy.configure`.
@@ -229,6 +259,38 @@ class BaseCallback:
         """
         pass
 
+    def on_embedding_start(
+        self,
+        call_id: str,
+        instance: Any,
+        inputs: dict[str, Any],
+    ):
+        """A handler triggered when an embedder is called.
+
+        Args:
+            call_id: A unique identifier for the call. Can be used to connect start/end handlers.
+            instance: The Embedder instance.
+            inputs: The inputs to the Embedder's __call__ or acall method. Each argument is stored
+                as a key-value pair in a dictionary.
+        """
+        pass
+
+    def on_embedding_end(
+        self,
+        call_id: str,
+        outputs: Any | None,
+        exception: BaseException | None = None,
+    ):
+        """A handler triggered after an embedder is executed.
+
+        Args:
+            call_id: A unique identifier for the call. Can be used to connect start/end handlers.
+            outputs: The outputs of the Embedder's __call__ or acall method. If the method is
+                interrupted by an exception, this will be None.
+            exception: If an exception is raised during the execution, it will be stored here.
+        """
+        pass
+
     def on_evaluate_start(
         self,
         call_id: str,
@@ -306,54 +368,21 @@ class BaseCallback:
         pass
 
 
-def with_callbacks(fn):
-    """Decorator to add callback functionality to instance methods."""
-
-    def _execute_start_callbacks(instance, fn, call_id, callbacks, args, kwargs):
-        """Execute all start callbacks for a function call."""
-        inputs = inspect.getcallargs(fn, instance, *args, **kwargs)
-        if "self" in inputs:
-            inputs.pop("self")
-        elif "instance" in inputs:
-            inputs.pop("instance")
-        for callback in callbacks:
-            try:
-                _get_on_start_handler(callback, instance, fn)(call_id=call_id, instance=instance, inputs=inputs)
-            except Exception as e:
-                logger.warning(f"Error when calling callback {callback}: {e}")
-
-    def _execute_end_callbacks(instance, fn, call_id, results, exception, callbacks):
-        """Execute all end callbacks for a function call."""
-        for callback in callbacks:
-            try:
-                _get_on_end_handler(callback, instance, fn)(
-                    call_id=call_id,
-                    outputs=results,
-                    exception=exception,
-                )
-            except Exception as e:
-                logger.warning(f"Error when applying callback {callback}'s end handler on function {fn.__name__}: {e}.")
-
-    def _get_active_callbacks(instance):
-        """Get combined global and instance-level callbacks."""
-        return dspy.settings.get("callbacks", []) + getattr(instance, "callbacks", [])
+def with_callbacks(fn: F) -> F:
+    """Add callbacks to an instance method while preserving its parameters and return type."""
+    # Adapter subclasses may inherit an already-decorated method.
+    if getattr(fn, "__dspy_with_callbacks__", False):
+        return fn
 
     if inspect.iscoroutinefunction(fn):
 
         @functools.wraps(fn)
-        async def async_wrapper(instance, *args, **kwargs):
+        async def async_wrapper(instance: object, *args: Any, **kwargs: Any) -> object:
             callbacks = _get_active_callbacks(instance)
             if not callbacks:
                 return await fn(instance, *args, **kwargs)
 
-            call_id = uuid.uuid4().hex
-
-            _execute_start_callbacks(instance, fn, call_id, callbacks, args, kwargs)
-
-            # Active ID must be set right before the function is called, not before calling the callbacks.
-            parent_call_id = callback_context.ACTIVE_CALL_ID.get()
-            callback_context.ACTIVE_CALL_ID.set(call_id)
-
+            call = _start_callbacks(instance, fn, callbacks, args, kwargs)
             results = None
             exception = None
             try:
@@ -363,27 +392,22 @@ def with_callbacks(fn):
                 exception = e
                 raise
             finally:
-                callback_context.ACTIVE_CALL_ID.set(parent_call_id)
-                _execute_end_callbacks(instance, fn, call_id, results, exception, callbacks)
+                _end_callbacks(instance, fn, callbacks, call, results, exception)
 
-        return async_wrapper
+        # Both wrappers forward arguments and results unchanged. Preserve the full
+        # callable type, including generic/overloaded methods and coroutine results.
+        async_wrapper.__dict__["__dspy_with_callbacks__"] = True
+        return cast(F, async_wrapper)
 
     else:
 
         @functools.wraps(fn)
-        def sync_wrapper(instance, *args, **kwargs):
+        def sync_wrapper(instance: object, *args: Any, **kwargs: Any) -> object:
             callbacks = _get_active_callbacks(instance)
             if not callbacks:
                 return fn(instance, *args, **kwargs)
 
-            call_id = uuid.uuid4().hex
-
-            _execute_start_callbacks(instance, fn, call_id, callbacks, args, kwargs)
-
-            # Active ID must be set right before the function is called, not before calling the callbacks.
-            parent_call_id = callback_context.ACTIVE_CALL_ID.get()
-            callback_context.ACTIVE_CALL_ID.set(call_id)
-
+            call = _start_callbacks(instance, fn, callbacks, args, kwargs)
             results = None
             exception = None
             try:
@@ -393,63 +417,101 @@ def with_callbacks(fn):
                 exception = e
                 raise
             finally:
-                callback_context.ACTIVE_CALL_ID.set(parent_call_id)
-                _execute_end_callbacks(instance, fn, call_id, results, exception, callbacks)
+                _end_callbacks(instance, fn, callbacks, call, results, exception)
 
-        return sync_wrapper
+        sync_wrapper.__dict__["__dspy_with_callbacks__"] = True
+        return cast(F, sync_wrapper)
 
 
-def _get_on_start_handler(callback: BaseCallback, instance: Any, fn: Callable) -> Callable:
-    """Selects the appropriate on_start handler of the callback based on the instance and function name."""
+def _get_active_callbacks(instance: object) -> list[BaseCallback]:
+    """Get combined registered, global, and instance-level callbacks."""
+    # Module level so cloudpickled wrappers reference it and read the live registry.
+    callbacks: list[BaseCallback] = [
+        *_REGISTERED_CALLBACKS,
+        *dspy.settings.get("callbacks", []),
+        *getattr(instance, "callbacks", []),
+    ]
+    return callbacks
+
+
+def _start_callbacks(
+    instance: object, fn: FunctionType, callbacks: list[BaseCallback], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[str, str | None, str | None]:
+    call_id = uuid.uuid4().hex
+    inputs = inspect.getcallargs(fn, instance, *args, **kwargs)  # ty: ignore[deprecated]
+    if "self" in inputs:
+        inputs.pop("self")
+    elif "instance" in inputs:
+        inputs.pop("instance")
+
+    # Resolve inside the try so unsupported methods still warn per callback and phase.
+    kind = None
+    for callback in callbacks:
+        try:
+            if kind is None:
+                kind = _get_callback_kind(instance, fn)
+            getattr(callback, f"on_{kind}_start")(call_id=call_id, instance=instance, inputs=inputs)
+        except Exception as e:
+            logger.warning(f"Error when calling callback {callback}: {e}")
+
+    # Only the wrapped method sees the new ID, not the callbacks.
+    parent_call_id = callback_context.ACTIVE_CALL_ID.get()
+    callback_context.ACTIVE_CALL_ID.set(call_id)
+    return call_id, parent_call_id, kind
+
+
+def _end_callbacks(
+    instance: object,
+    fn: FunctionType,
+    callbacks: list[BaseCallback],
+    call: tuple[str, str | None, str | None],
+    outputs: object,
+    exception: BaseException | None,
+) -> None:
+    call_id, parent_call_id, kind = call
+    callback_context.ACTIVE_CALL_ID.set(parent_call_id)
+    # Unwind like a stack so callbacks that set and reset contextvars restore them correctly.
+    for callback in reversed(callbacks):
+        try:
+            if kind is None:
+                kind = _get_callback_kind(instance, fn)
+            getattr(callback, f"on_{kind}_end")(call_id=call_id, outputs=outputs, exception=exception)
+        except Exception as e:
+            logger.warning(f"Error when applying callback {callback}'s end handler on function {fn.__name__}: {e}.")
+
+
+def _get_callback_kind(instance: object, fn: FunctionType) -> str:
+    if isinstance(instance, dspy.BaseLM):
+        return "lm"
+    elif isinstance(instance, dspy.Evaluate):
+        return "evaluate"
+    elif isinstance(instance, dspy.CodeInterpreter):
+        return f"interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}"
+
     from dspy.teleprompt.teleprompt import Teleprompter
 
-    if isinstance(instance, dspy.BaseLM):
-        return callback.on_lm_start
-    elif isinstance(instance, dspy.Evaluate):
-        return callback.on_evaluate_start
-    elif isinstance(instance, dspy.CodeInterpreter):
-        return getattr(callback, f"on_interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}_start")
-    elif isinstance(instance, Teleprompter):
-        return callback.on_compile_start
+    if isinstance(instance, Teleprompter):
+        return "compile"
 
     if isinstance(instance, dspy.Adapter):
-        if fn.__name__ == "format":
-            return callback.on_adapter_format_start
-        elif fn.__name__ == "parse":
-            return callback.on_adapter_parse_start
-        else:
-            raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
+        if fn.__name__ in ("format", "parse"):
+            return f"adapter_{fn.__name__}"
+        raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
 
     if isinstance(instance, dspy.Tool):
-        return callback.on_tool_start
+        return "tool"
+
+    if isinstance(instance, dspy.Embedder):
+        return "embedding"
 
     # We treat everything else as a module.
-    return callback.on_module_start
+    return "module"
 
 
-def _get_on_end_handler(callback: BaseCallback, instance: Any, fn: Callable) -> Callable:
-    """Selects the appropriate on_end handler of the callback based on the instance and function name."""
-    from dspy.teleprompt.teleprompt import Teleprompter
+# Older cloudpickled wrappers reference these helpers by name.
+def _get_on_start_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
+    return getattr(callback, f"on_{_get_callback_kind(instance, fn)}_start")
 
-    if isinstance(instance, dspy.BaseLM):
-        return callback.on_lm_end
-    elif isinstance(instance, dspy.Evaluate):
-        return callback.on_evaluate_end
-    elif isinstance(instance, dspy.CodeInterpreter):
-        return getattr(callback, f"on_interpreter_{_INTERPRETER_OPERATIONS[fn.__name__]}_end")
-    elif isinstance(instance, Teleprompter):
-        return callback.on_compile_end
 
-    if isinstance(instance, (dspy.Adapter)):
-        if fn.__name__ == "format":
-            return callback.on_adapter_format_end
-        elif fn.__name__ == "parse":
-            return callback.on_adapter_parse_end
-        else:
-            raise ValueError(f"Unsupported adapter method for using callback: {fn.__name__}.")
-
-    if isinstance(instance, dspy.Tool):
-        return callback.on_tool_end
-
-    # We treat everything else as a module.
-    return callback.on_module_end
+def _get_on_end_handler(callback: BaseCallback, instance: object, fn: FunctionType) -> Callable[..., Any]:
+    return getattr(callback, f"on_{_get_callback_kind(instance, fn)}_end")

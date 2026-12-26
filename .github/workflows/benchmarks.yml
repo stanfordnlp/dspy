@@ -1,0 +1,167 @@
+# Measures tests/benchmarks for this change and for its base, and compares them. Instruction counts and
+# wall-clock times are measured in parallel jobs; within each job, base and head share one runner.
+# Pull requests fail when a benchmark uses more than 10% more instructions than the base. The
+# comparison goes to the run summary, and "Benchmark comment" posts it on the pull request.
+# See tests/benchmarks/README.md.
+name: Benchmarks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # Pull requests compare with their base commit, pushes with the previous head of main.
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+  SCRIPT: head/.github/workflow_scripts/benchmarks.py
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  measure:
+    name: Measure ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        mode: [instructions, walltime]
+    steps:
+      - name: Check out this change
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: head
+          persist-credentials: false
+      - name: Check out the base
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: base
+          ref: ${{ env.BASE_SHA }}
+          persist-credentials: false
+      - name: Install Valgrind
+        if: matrix.mode == 'instructions'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install uv with caching
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          enable-cache: true
+          cache-suffix: ${{ github.job }}
+          cache-dependency-glob: |
+            head/uv.lock
+            base/uv.lock
+      - name: Create an environment for each build
+        run: |
+          for build in base head; do
+            (cd "$build" && UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/$build-venv" uv sync --frozen -p 3.12 --extra dev --extra deno --extra optuna)
+            # The base predates pytest-codspeed in the dev extra when this workflow is first added.
+            uv pip install -p "$RUNNER_TEMP/$build-venv" "pytest-codspeed>=5.1,<6"
+          done
+      - name: Count instructions
+        if: matrix.mode == 'instructions'
+        run: |
+          mkdir results
+          python "$SCRIPT" run --python "$RUNNER_TEMP/base-venv/bin/python" --tests head/tests \
+            --mode instructions --out results/base-instructions.json --allow-failures &
+          base=$!
+          python "$SCRIPT" run --python "$RUNNER_TEMP/head-venv/bin/python" --tests head/tests \
+            --mode instructions --out results/head-instructions.json &
+          head=$!
+          wait "$base"
+          wait "$head"
+      - name: Time the process benchmarks
+        if: matrix.mode == 'walltime'
+        # Boot the Deno sandbox once per build first, so building its cache isn't timed. Then alternate
+        # the builds, so a slow stretch on the runner affects both.
+        run: |
+          mkdir results
+          for build in base head; do
+            (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/$build-venv/bin/python" -P -c \
+              "from dspy import PythonInterpreter as P; i = P(); i.execute('1'); i.shutdown()")
+          done
+          for round in 1 2; do
+            python "$SCRIPT" run --python "$RUNNER_TEMP/base-venv/bin/python" --tests head/tests \
+              --mode walltime --out "results/base-walltime-$round.json" --allow-failures
+            python "$SCRIPT" run --python "$RUNNER_TEMP/head-venv/bin/python" --tests head/tests \
+              --mode walltime --out "results/head-walltime-$round.json"
+          done
+      - name: Save the measurements
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-measurements-${{ matrix.mode }}
+          path: results/
+          retention-days: 1
+
+  report:
+    name: Benchmarks
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # check for the benchmark-regression-ok label
+    steps:
+      - name: Check out this change
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: head
+          persist-credentials: false
+      - name: Download the measurements
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: benchmark-measurements-*
+          path: results
+          merge-multiple: true
+      - name: Compare
+        id: compare
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python "$SCRIPT" compare --base results/base-*.json --head results/head-*.json \
+            --markdown results/comment.md --csv results/results.csv --base-label "the base commit $BASE_SHA" \
+            || echo "regressed=true" >> "$GITHUB_OUTPUT"
+          cat results/comment.md >> "$GITHUB_STEP_SUMMARY"
+          echo "$PR_NUMBER" > results/pr_number
+      - name: Save the comment for the pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-comment
+          path: |
+            results/comment.md
+            results/pr_number
+          retention-days: 7
+      - name: Save the results of main
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-results-${{ github.sha }}
+          path: results/
+          retention-days: 90
+      - name: Fail on instruction regressions
+        if: steps.compare.outputs.regressed == 'true' && github.event_name == 'pull_request'
+        # Reads the labels now rather than from the event, so adding the label and re-running this job
+        # accepts an intended regression without measuring again.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if gh api "repos/$REPO/issues/$PR_NUMBER/labels" --jq '.[].name' | grep -qx benchmark-regression-ok; then
+            echo "::warning::A benchmark uses more than 10% more instructions than the base, accepted by the benchmark-regression-ok label."
+            exit 0
+          fi
+          echo "::error::A benchmark uses more than 10% more instructions than the base. See the run summary. If the extra work is intended, add the benchmark-regression-ok label and re-run this job."
+          exit 1

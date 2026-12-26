@@ -7,6 +7,45 @@ from dspy.primitives.prediction import Prediction
 from dspy.utils.dummies import DummyLM
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("reasoning_type", [dspy.Reasoning, str])
+def test_refine_feedback_preserves_reasoning(native, reasoning_type):
+    from dspy.lm15 import Message, Response, TextPart, ThinkingPart, Usage
+
+    feedback = []
+    answers = iter(["wrong", "correct"])
+
+    class Engine:
+        supports_reasoning = native
+
+        def complete(self, request):
+            if "program_trajectory" in request.system:
+                feedback.append("\n".join(message.text for message in request.messages))
+                text = '[[ ## discussion ## ]]\nFix division\n[[ ## advice ## ]]\n{"predict": "Divide by three"}'
+                parts = []
+            else:
+                reasoning = "used-seven-instead-of-three"
+                name = "plan" if "[[ ## plan ## ]]" in request.system else "reasoning"
+                text = f"[[ ## {name} ## ]]\n{reasoning}\n" if f"[[ ## {name} ## ]]" in request.system else ""
+                text += f"[[ ## answer ## ]]\n{next(answers)}"
+                parts = [ThinkingPart(reasoning)] if native else []
+            return Response(None, request.model, Message.assistant(parts + [TextPart(text)]), "stop", Usage())
+
+    cot = dspy.ChainOfThought("question -> answer", rationale_field_type=reasoning_type)
+    lm = dspy.LM("custom/refine", engine=Engine(), cache=False)
+    trace = []
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_json_adapter_fallback=False), trace=trace):
+        result = dspy.Refine(cot, N=2, reward_fn=lambda _, p: float(p.answer == "correct"), threshold=1)(
+            question="Divide 21 by 3"
+        )
+    assert result.answer == "correct"
+    assert len(feedback) == 1
+    assert len(trace) == 1
+    assert trace[0][2] is result
+    # Both the trace and final program output must retain the failed reasoning.
+    assert feedback[0].count("used-seven-instead-of-three") == 2
+
+
 class DummyModule(dspy.Module):
     def __init__(self, signature, forward_fn):
         super().__init__()
@@ -78,3 +117,17 @@ def test_refine_module_custom_fail_count():
     assert module_call_count[0] == 2, (
         "Module should have been called exactly 2 times, but was called %d times" % module_call_count[0]
     )
+
+
+def test_refine_reads_source_of_notebook_defined_module():
+    # Notebook cells are compiled from cached source, and their module has no file.
+    import linecache
+
+    source = "import dspy\n\nclass CellModule(dspy.Module):\n    def forward(self, question):\n        return question\n"
+    filename = "<ipython-input-1-cell>"
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+    namespace = {"__name__": "__notebook_cell__"}
+    exec(compile(source, filename, "exec"), namespace)
+
+    refine = dspy.Refine(namespace["CellModule"](), N=1, reward_fn=lambda args, pred: 1.0, threshold=1.0)
+    assert refine.module_code.startswith("class CellModule(dspy.Module):")

@@ -9,7 +9,7 @@ keeps Deno in the same Python environment as DSPy:
 pip install "dspy[deno]"
 ```
 
-The `deno` extra installs the official Deno Python distribution (`>=2.4.5,<3.0.0`). DSPy prefers that managed
+The `deno` extra installs the official Deno Python distribution (`>=2.9.9,<3.0.0`). DSPy prefers that managed
 binary when it is installed, so Python dependency locking also locks the Deno runtime. The extra provides binaries
 for macOS x86-64/arm64, glibc Linux x86-64/arm64, and Windows x86-64 and adds approximately 40–50 MiB to the
 environment.
@@ -22,6 +22,23 @@ both options.
 DSPy disables ambient `deno.json`, lockfile, `package.json`, and local `node_modules` discovery for its default
 runner. A `package.json` in the current directory or an ancestor therefore cannot redirect the sandbox's pinned
 Pyodide dependency. No `DENO_NO_PACKAGE_JSON` environment variable is required.
+
+## Startup
+
+Pyodide normally compiles each module of its standard library every time it starts. The first time a
+`PythonInterpreter` starts on a machine, DSPy byte-compiles Pyodide's standard library once into
+`$DSPY_CACHEDIR/sandbox` (`~/.dspy_cache/sandbox` by default), and every later interpreter starts from it, in about
+a quarter of the time. If that cache can't be written, interpreters start from Pyodide's own standard library.
+
+Where writing files is unwelcome, turn the cache off with `PythonInterpreter(sandbox_cache=False)`, or for every
+interpreter, including those Flex and RLM make, with the environment variable `DSPY_SANDBOX_CACHE=0`. DSPy then
+writes nothing to `$DSPY_CACHEDIR/sandbox`, and Pyodide starts from its own standard library. Sandboxes that import
+dspy still need its bundle (below): each process builds its own in a temporary directory, removed when it exits.
+
+`provide_dspy()` lets sandboxed code `import dspy`, with the host's dspy source and Pyodide builds of its
+dependencies. `dspy.Flex` and `dspy.RLM` call it on the interpreters they create. Such an interpreter starts from a
+snapshot of one that has already imported dspy, which DSPy records once per dspy source, so it starts faster than a
+plain one. To start interpreters before they are needed, see [`InterpreterPool`](InterpreterPool.md).
 
 ## Execution Instructions
 
@@ -39,6 +56,7 @@ factory without it remains valid and uses RLM's generic action prompt.
         members:
             - __call__
             - execute
+            - provide_dspy
             - shutdown
             - start
         show_source: true

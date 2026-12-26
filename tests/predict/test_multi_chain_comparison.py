@@ -1,3 +1,5 @@
+import pytest
+
 import dspy
 from dspy.utils.dummies import DummyLM
 
@@ -26,6 +28,26 @@ completions = [
 ]
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_construction_preserves_prefixes_without_deprecation_warnings():
+    comparison = dspy.MultiChainComparison("question -> answer")
+
+    assert comparison.predict.signature.dump_state() == {
+        "instructions": "Given the fields `question`, produce the fields `answer`.",
+        "fields": [
+            {"prefix": "Question:", "description": "${question}"},
+            {"prefix": "Student Attempt #1:", "description": "${reasoning attempt}"},
+            {"prefix": "Student Attempt #2:", "description": "${reasoning attempt}"},
+            {"prefix": "Student Attempt #3:", "description": "${reasoning attempt}"},
+            {
+                "prefix": "Accurate Reasoning: Thank you everyone. Let's now holistically",
+                "description": "${corrected reasoning}",
+            },
+            {"prefix": "Answer:", "description": "${answer}"},
+        ],
+    }
+
+
 def test_basic_example():
     # Pass signature to MultiChainComparison module
     compare_answers = dspy.MultiChainComparison(BasicQA)
@@ -38,3 +60,20 @@ def test_basic_example():
 
     assert final_pred.rationale == "my rationale"
     assert final_pred.answer == "blue"
+
+
+def test_comparing_native_completions_without_summaries():
+    class NativeLM(DummyLM):
+        @property
+        def supports_reasoning(self):
+            return True
+
+    lm = NativeLM([{"answer": "blue"}, {"answer": "green"}, {"rationale": "Choose blue", "answer": "blue"}])
+    with dspy.context(lm=lm):
+        candidates = dspy.ChainOfThought(BasicQA, n=2)(question="Sky color?").completions
+        assert candidates.reasoning == [None, None]
+        result = dspy.MultiChainComparison(BasicQA, M=2)(candidates, question="Sky color?")
+    assert result.answer == "blue"
+    prompt = lm.history[-1]["messages"][-1]["content"]
+    assert "blue" in prompt and "green" in prompt
+    assert "None" not in prompt
