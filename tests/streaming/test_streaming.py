@@ -1,6 +1,7 @@
 import asyncio
 import time
 from dataclasses import dataclass
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -945,6 +946,71 @@ async def test_stream_listener_returns_correct_chunk_json_adapter_untokenized_st
         assert (
             all_chunks[1].chunk == '"The answer provides a humorous and relevant punchline to the classic joke setup."'
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("chunk_size", [1, 4, 30, 1000])
+@pytest.mark.parametrize("separator", [",", " ,\n  "])
+@pytest.mark.parametrize(
+    "annotation, value",
+    [
+        (str, '"Paris is the capital."'),
+        (str, r'"a \"quoted\", {b}, \\"'),
+        (str, r'"caf\u00e9 \ud83d\ude00, notes"'),
+        (str, '""'),
+        (dict[str, Any], '{"a": [1, {"b": "}, "}], "c": {}}'),
+        (list[str], '["a, b", "]"]'),
+        (int, "42"),
+        (bool, "true"),
+        (int | None, "null"),
+    ],
+)
+async def test_json_adapter_stream_ends_with_the_field(annotation, value, separator, chunk_size):
+    signature = dspy.Signature("question -> answer, notes").with_updated_fields("answer", type_=annotation)
+    program = dspy.streamify(
+        dspy.Predict(signature),
+        stream_listeners=[dspy.streaming.StreamListener("answer"), dspy.streaming.StreamListener("notes")],
+    )
+    response = f'{{"answer": {value}{separator}"notes": "the answer, {{again}}"\n}}'
+
+    async def json_stream(*args, **kwargs):
+        for start in range(0, len(response), chunk_size):
+            yield {"model": "test", "choices": [{"delta": {"content": response[start : start + chunk_size]}}]}
+
+    with patch_streaming(side_effect=json_stream):
+        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter()):
+            chunks = [item async for item in program(question="q") if isinstance(item, StreamResponse)]
+
+    for field, expected in [("answer", value), ("notes", '"the answer, {again}"')]:
+        field_chunks = [chunk for chunk in chunks if chunk.signature_field_name == field]
+        assert "".join(chunk.chunk for chunk in field_chunks) == expected
+        assert [chunk.is_last_chunk for chunk in field_chunks] == [False] * (len(field_chunks) - 1) + [True]
+
+
+@pytest.mark.anyio
+async def test_json_adapter_stream_ends_with_the_field_when_reused():
+    class MyProgram(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.predict = dspy.Predict("question -> answer, notes")
+
+        def forward(self, question):
+            self.predict(question=question)
+            return self.predict(question=question)
+
+    program = dspy.streamify(
+        MyProgram(), stream_listeners=[dspy.streaming.StreamListener("answer", allow_reuse=True)]
+    )
+
+    async def json_stream(*args, **kwargs):
+        for text in ['{"answer": "Par', 'is", "notes": "a ', 'city"}']:
+            yield {"model": "test", "choices": [{"delta": {"content": text}}]}
+
+    with patch_streaming(side_effect=json_stream):
+        with dspy.context(lm=dspy.LM("openai/gpt-4o-mini", cache=False), adapter=dspy.JSONAdapter()):
+            chunks = [item async for item in program(question="q") if isinstance(item, StreamResponse)]
+
+    assert [(chunk.chunk, chunk.is_last_chunk) for chunk in chunks] == [('"Paris"', True), ('"Paris"', True)]
 
 
 @pytest.mark.anyio
