@@ -114,6 +114,13 @@ def test_file_from_dict_with_file_id():
     assert file_obj.file_id == "file-xyz789"
 
 
+def test_file_reuses_source_dict_without_adding_filename():
+    source = {"file_id": "fid"}
+    assert dspy.File(source, filename="a").filename == "a"
+    assert dspy.File(source, filename="b").filename == "b"
+    assert source == {"file_id": "fid"}
+
+
 def test_file_format_with_file_data():
     file_obj = dspy.File.from_bytes(b"test", filename="test.txt")
     formatted = file_obj.format()

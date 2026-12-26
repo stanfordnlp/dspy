@@ -23,7 +23,6 @@ import typing
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import pydantic
@@ -278,22 +277,6 @@ def _strip_code_fences(code: str) -> str:
         return remainder.strip()
 
     return remainder[:block_end].strip()
-
-
-@dataclass
-class _IntermediateExecution:
-    repl_entry: REPLEntry
-
-
-@dataclass
-class _FinalExecution:
-    repl_entry: REPLEntry
-    final_outputs: dict[str, Any]
-
-
-@dataclass
-class _FinalExecutionWithError:
-    repl_entry: REPLEntry
 
 
 def _is_reserved_rlm_name(name: str) -> bool:
@@ -898,9 +881,6 @@ class RLM(Module):
         interpreter.tools.update(execution_tools)
         if hasattr(interpreter, "output_fields"):
             interpreter.output_fields = self._get_output_fields_info()
-        # Reset registration flag to force re-registration with fresh tools
-        if hasattr(interpreter, "_tools_registered"):
-            interpreter._tools_registered = False
 
     @contextmanager
     def _interpreter_context(
