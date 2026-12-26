@@ -84,3 +84,23 @@ def test_from_pandas_preserves_duplicate_column_labels(fields):
         examples[0].id, pd.Series([2**53 + 1, 2**53 + 3], index=["id", "id"], name=7, dtype=object)
     )
     assert list(examples[0].keys()) == list(dict.fromkeys(df.columns if fields is None else fields))
+
+
+def test_from_huggingface_reads_selected_fields_with_nested_and_missing_values(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text(
+        '{"question": "q1", "answer": "a1", "meta": {"ids": [1, 2]}, "score": 0.5}\n'
+        '{"question": "q2", "answer": null, "meta": null, "score": null}\n'
+    )
+
+    splits = DataLoader().from_huggingface(
+        "json", data_files={"train": str(path)}, fields=("meta", "question", "answer"), input_keys=("question",)
+    )
+
+    assert list(splits) == ["train"]
+    assert [example.toDict() for example in splits["train"]] == [
+        {"meta": {"ids": [1, 2]}, "question": "q1", "answer": "a1"},
+        {"meta": None, "question": "q2", "answer": None},
+    ]
+    assert [list(example.keys()) for example in splits["train"]] == [["meta", "question", "answer"]] * 2
+    assert [example.inputs().toDict() for example in splits["train"]] == [{"question": "q1"}, {"question": "q2"}]
