@@ -3235,13 +3235,12 @@ class TestRLMImages:
         parts = sub_lm.history[0]["request"].messages[-1].parts
         assert [part.type for part in parts] == ["text", "image"]
 
+    @pytest.mark.parametrize("imports", ["import dspy\n", ""])
     @pytest.mark.parametrize("factory", _INTERPRETERS)
-    def test_llm_query_refuses_a_value_without_readable_content(self, factory):
+    def test_llm_query_refuses_a_value_without_readable_content(self, factory, imports):
         sub_lm = DummyLM([{"answer": "red"}])
         rlm = RLM("q -> answer: list", sub_lm=sub_lm, max_iters=1, interpreter_factory=factory)
-        code = """
-import dspy
-
+        code = imports + """
 class Crop:  # like a PIL image: its text is only its address
     pass
 

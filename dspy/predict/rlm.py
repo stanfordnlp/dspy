@@ -125,8 +125,8 @@ _REBIND = (
     'if "__dspy_guest_spec" in globals(): '
     '__import__("sys").modules["dspy.primitives.sandbox_guest"].bind(globals())\n'
 )
-# Run before code that mentions dspy. Imported by an argument of ``llm_query(["...", dspy.Image(image)])`` instead, dspy
-# would come too late to bind the ``llm_query`` that is already being called.
+# Run before code that mentions dspy or llm_query, so that ``llm_query`` reads dspy's values and refuses unreadable ones
+# from its first call. An argument that imports dspy, as in ``llm_query(["...", dspy.Image(image)])``, does so too late.
 _LOAD = "try:\n    import dspy\nexcept ImportError:\n    pass\n"
 
 
@@ -134,7 +134,7 @@ def _with_prelude(prelude: str, code: str) -> str:
     """``code`` with ``prelude`` run first: after its ``from __future__`` imports, which must come first."""
     if not prelude:
         return code
-    if "dspy" in code:
+    if "dspy" in code or "llm_query" in code:
         prelude = _LOAD + prelude
     try:
         body = ast.parse(code).body
