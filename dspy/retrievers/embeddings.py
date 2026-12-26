@@ -79,8 +79,10 @@ class Embeddings:
         except ImportError:
             raise ImportError("Please `pip install faiss-cpu` or increase `brute_force_threshold` to avoid FAISS.")
 
-        quantizer = faiss.IndexFlatL2(dim)
-        index = faiss.IndexIVFPQ(quantizer, dim, partitions, nbytes, 8)
+        # Reranking uses a dot product. L2 only preserves that ordering for unit vectors.
+        metric = faiss.METRIC_L2 if self.normalize else faiss.METRIC_INNER_PRODUCT
+        quantizer = faiss.IndexFlat(dim, metric)
+        index = faiss.IndexIVFPQ(quantizer, dim, partitions, nbytes, 8, metric)
 
         print(
             f"Training a {nbytes}-byte FAISS index with {partitions} partitions, based on "
@@ -161,6 +163,9 @@ class Embeddings:
         """
         Load the embeddings index from disk into the current instance.
 
+        Unnormalized snapshots with a legacy L2 index use exact dot-product search
+        on the stored embeddings. Rebuilding the index restores approximate search.
+
         Args:
             path: Directory path where the embeddings were saved
             embedder: The embedder function to use for new queries
@@ -208,6 +213,9 @@ class Embeddings:
             try:
                 import faiss
                 self.index = faiss.read_index(faiss_index_path)
+                # Older snapshots selected Euclidean neighbors even for raw dot products.
+                if not self.normalize and self.index.metric_type == faiss.METRIC_L2:
+                    self.index = None
             except ImportError:
                 # If FAISS is not available, fall back to brute force
                 self.index = None
