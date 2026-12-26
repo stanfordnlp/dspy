@@ -123,8 +123,9 @@ class LocalInterpreter:
 
     def _read_responses(self, process: subprocess.Popen[str]) -> None:
         assert process.stdout is not None
-        for line in process.stdout:
-            self._responses.put(line)
+        with contextlib.suppress(ValueError):  # another thread stopped the worker and closed its output
+            for line in process.stdout:
+                self._responses.put(line)
         self._responses.put(None)
 
     def _send(self, message: dict[str, Any], process: subprocess.Popen[str] | None = None) -> None:
