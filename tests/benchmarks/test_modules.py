@@ -1,10 +1,12 @@
 """Retrieval, batching, async calls, and the modules that wrap other modules."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 import dspy
+from dspy.clients.cache import Cache
 from dspy.utils.dummies import DummyVectorizer
 from tests.benchmarks.utils import PlaceholderAdapter, cycling_lm
 
@@ -24,6 +26,32 @@ def test_build_embeddings_index_500(benchmark):
     # dspy.Embedder batches the corpus through the embedding function, as it would a hosted model.
     embedder = dspy.Embedder(DummyVectorizer(256), batch_size=100, caching=False)
     assert len(benchmark(build_retriever, embedder).corpus) == 500
+
+
+class FakeEmbeddingClient:
+    """Stands in for the OpenAI SDK client, returning JSON-style float lists like a hosted model."""
+
+    def __init__(self):
+        self.embeddings = self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def create(self, model, input, **kwargs):
+        vectors = DummyVectorizer(256)(input)
+        return SimpleNamespace(data=[SimpleNamespace(index=i, embedding=v.tolist()) for i, v in enumerate(vectors)])
+
+
+def test_embedder_cache_hit_500(benchmark, monkeypatch):
+    # Re-embedding a corpus with a hosted model is served from the cache.
+    monkeypatch.setattr(dspy, "cache", Cache(enable_disk_cache=False, enable_memory_cache=True, disk_cache_dir=""))
+    monkeypatch.setattr(dspy.clients.embedding, "_embedding_client", lambda *args, **kwargs: FakeEmbeddingClient())
+    embedder = dspy.Embedder("openai/text-embedding-3-small", api_key="fake-key", batch_size=100)
+    embedder(CORPUS)  # primes the cache
+    assert benchmark(embedder, CORPUS).shape == (500, 256)
 
 
 @pytest.mark.parametrize("retriever_cls", [dspy.Embeddings, dspy.EmbeddingsWithScores], ids=lambda cls: cls.__name__)
