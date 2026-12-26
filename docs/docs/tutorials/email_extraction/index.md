@@ -15,7 +15,7 @@ By the end of this tutorial, you'll have a DSPy-powered email processing system 
 ## Prerequisites
 
 - Basic understanding of DSPy modules and signatures
-- Python 3.9+ installed
+- Python 3.10+ installed
 - OpenAI API key (or access to another supported LLM)
 
 ## Installation and Setup
