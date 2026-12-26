@@ -275,6 +275,11 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
             # bootstrap_trace_data-like flow with trace capture
             from dspy.teleprompt import bootstrap_trace as bootstrap_trace_module
 
+            # The evaluated program is a copy of the student. Record each predictor's path
+            # before execution so further copies made by BestOfN or Refine keep that identity.
+            for name, pred in program.named_predictors():
+                pred._gepa_predictor_name = name
+
             trajs = bootstrap_trace_module.bootstrap_trace_data(
                 program=program,
                 dataset=batch,
@@ -292,6 +297,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
             outputs: list[Any] = [None] * len(batch)
             raw_scores: list[Any] = [None] * len(batch)
             for t in trajs:
+                t["predictor_names"] = [getattr(step[0], "_gepa_predictor_name", None) for step in t["trace"]]
                 outputs[t["example_ind"]] = t["prediction"]
                 raw_scores[t["example_ind"]] = t.get("score")
             return self._make_evaluation_batch(outputs=outputs, raw_scores=raw_scores, trajectories=trajs)
@@ -388,7 +394,13 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
                 if hasattr(module_score, "score"):
                     module_score = module_score["score"]
 
-                trace_instances = [t for t in trace if t[0].signature.equals(module.signature)]
+                predictor_names = data.get("predictor_names")
+                if predictor_names is not None and len(predictor_names) == len(trace):
+                    trace_instances = [
+                        t for t, name in zip(trace, predictor_names, strict=True) if name == pred_name
+                    ]
+                else:
+                    trace_instances = [t for t in trace if t[0].signature.equals(module.signature)]
                 if not self.add_format_failure_as_feedback:
                     trace_instances = [t for t in trace_instances if not isinstance(t[2], FailedPrediction)]
                 if len(trace_instances) == 0:
@@ -453,7 +465,9 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
 
                     adapter = _get_adapter()
                     structure_instruction = ""
-                    for dd in prompt_to_openai_messages(adapter.format(module.signature, [], {})):
+                    for dd in prompt_to_openai_messages(
+                        adapter.format(outputs.signature or module.signature, [], {})
+                    ):
                         structure_instruction += dd["role"] + ": " + dd["content"] + "\n"
                     d["Feedback"] = "Your output failed to parse. Follow this structure:\n" + structure_instruction
                     # d['score'] = self.failure_score
