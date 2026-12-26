@@ -385,6 +385,28 @@ async def test_native_uses_the_declared_provider_for_pricing(server):
     plain.close()
 
 
+def test_reasoning_overrides_match_the_routed_model_not_the_provider_prefix():
+    from dspy.clients.requests import build_request
+
+    definition = _definition(
+        "https://api.fireworks.test/v1",
+        thinking_format="none",
+        model_overrides=(("reasoner", {"thinking_format": "reasoning_effort"}),),
+        aliases=("reasoner-gateway",),
+    )
+    register_provider(definition, supports=ModelSupport(reasoning=True))
+    lm = dspy.LM("private-fireworks/reasoner")
+    assert lm.supports_reasoning
+    request = build_request(lm, "hi", {"reasoning_effort": "low"})
+    assert request.model == lm.model
+    assert request.config.reasoning.effort == "low"
+
+    plain = dspy.LM("reasoner-gateway/plain")
+    assert not plain.supports_reasoning
+    with pytest.raises(dspy.LMUnsupportedFeatureError):
+        build_request(plain, "hi", {"reasoning_effort": "low"})
+
+
 @pytest.mark.parametrize("reasoning", [
     {"reasoning_effort": "low"}, {"reasoning": {"effort": "low"}}, {"reasoning": {"enabled": False}},
 ])

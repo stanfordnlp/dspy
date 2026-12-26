@@ -120,6 +120,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         custom_code_proposer: "CodeProposalFn | None" = None,
         warn_on_score_mismatch: bool = True,
         reflection_minibatch_size: int | None = None,
+        timeout: float = 120,
     ):
         self.student = student_module
         self.metric_fn = metric_fn
@@ -137,6 +138,7 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         self.custom_code_proposer = custom_code_proposer
         self.warn_on_score_mismatch = warn_on_score_mismatch
         self.reflection_minibatch_size = reflection_minibatch_size
+        self.timeout = timeout
         self._warned_custom_proposer_skips_code = False
 
         # dspy.Flex code components are keyed by the submodule's parameter path.
@@ -254,8 +256,20 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
                 num_threads=num_threads,
                 failure_score=self.failure_score,
                 callback_metadata=callback_metadata,
+                timeout=self.timeout,
                 capture_traces=capture_traces,
             )
+
+        from inspect import signature
+
+        def score(gold, pred, trace=None):
+            return self.metric_fn(gold, pred, trace, None, None)
+
+        # Direct adapter callers can supply shorter metrics that bypass GEPA's validation.
+        try:
+            signature(self.metric_fn).bind(None, None, None, None, None)
+        except (TypeError, ValueError):
+            score = self.metric_fn
 
         if capture_traces:
             # bootstrap_trace_data-like flow with trace capture
@@ -264,13 +278,14 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
             trajs = bootstrap_trace_module.bootstrap_trace_data(
                 program=program,
                 dataset=batch,
-                metric=self.metric_fn,
+                metric=score,
                 num_threads=num_threads,
                 raise_on_error=False,
                 capture_failed_parses=True,
                 failure_score=self.failure_score,
                 format_failure_score=self.failure_score,
                 callback_metadata=callback_metadata,
+                timeout=self.timeout,
             )
             # bootstrap_trace_data drops examples whose program raised, but gepa indexes results by
             # batch position, so keep outputs and scores batch-sized (dropped -> failure_score).
@@ -283,13 +298,14 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
         else:
             evaluator = Evaluate(
                 devset=batch,
-                metric=self.metric_fn,
+                metric=score,
                 num_threads=num_threads,
                 return_all_scores=True,
                 failure_score=self.failure_score,
                 provide_traceback=True,
                 max_errors=len(batch) * 100,
                 callback_metadata=callback_metadata,
+                timeout=self.timeout,
             )
             res = evaluator(program)
             return self._make_evaluation_batch(

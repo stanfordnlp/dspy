@@ -95,3 +95,8 @@ def test_command_is_list_not_string(mock_wait, mock_port, mock_popen, mock_threa
         assert "--model-path" in command
         assert "--port" in command
         assert "--host" in command
+
+
+@patch.dict("sys.modules", {"sglang": None, "sglang.utils": None})
+def test_kill_unlaunched_lm_without_sglang():
+    LocalProvider.kill(mock.Mock(spec=[]))
