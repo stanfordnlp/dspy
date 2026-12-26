@@ -101,7 +101,7 @@ The mechanics that decide which threads and tasks see an override.
 `dspy.context(...)` sets a `contextvars.ContextVar`. Python copies the active context automatically to `asyncio.create_task`, `asyncio.gather`, and inherits it across `await`. No DSPy code needed for this — it’s how `contextvars` works.
 
 **`dspy.Parallel` / `Module.batch`**  
-`ParallelExecutor` runs each job with the caller’s overrides and deep-copies `usage_tracker` so each worker accounts independently.
+`ParallelExecutor` runs each job with the caller’s overrides. Each job tracks its own usage, which the caller’s `usage_tracker` gets once the job is done.
 
 **`dspy.asyncify(fn)`**  
 `anyio.to_thread.run_sync` runs `fn` in a worker thread with a copy of the caller’s context. A nested `dspy.context(...)` in the worker doesn’t change the caller’s settings. The copy is shallow, so mutable values are still shared.
