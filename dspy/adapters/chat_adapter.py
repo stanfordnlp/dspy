@@ -257,7 +257,8 @@ class ChatAdapter(Adapter):
                 current = None
                 if header in outputs and header not in sections:
                     current = sections[header] = []
-                    if remaining := line[match.end() :].strip():
+                    # `match` indexes into the stripped line, so slice that, not the indented `line`.
+                    if remaining := line.strip()[match.end() :].strip():
                         current.append(remaining)
             elif current is not None:
                 current.append(line)
