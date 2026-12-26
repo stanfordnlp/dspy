@@ -31,6 +31,8 @@ from dspy.lm15 import ProviderError, Request, Response, RouterConfig, StreamAsse
 from dspy.utils.exceptions import LMConfigurationError, LMUnsupportedFeatureError, is_retryable_lm_error
 
 IGNORED_CACHE_KEYS = ["api_key", "api_base", "base_url"]
+_SYNC_KEY = "dspy.clients.lm15.complete"
+_ASYNC_KEY = "dspy.clients.lm15.complete.async"
 _MESSAGES_REMOVED = (
     "lm(messages=[...]) was removed in DSPy 3.5. Build a dspy.lm15.Request with Message objects "
     "(system text goes in Request.system) and call lm(request); it returns an lm15 Response. "
@@ -49,7 +51,10 @@ class PreparedCall:
     asynchronous: bool
 
     def key(self, lm):
-        key = {"_fn_identifier": "dspy.clients.lm15.complete.async" if self.asynchronous else "dspy.clients.lm15.complete",
+        # Built-in engines send the same request sync or async, so both modes share one entry. A custom
+        # engine pair may answer differently per mode, so its async calls keep their own entries.
+        separate = self.asynchronous and not isinstance(lm.engine, str)
+        key = {"_fn_identifier": _ASYNC_KEY if separate else _SYNC_KEY,
                "request": request_to_dict(self.request),
                "model_type": lm.model_type, "rollout_id": self.rollout_id,
                **{key: value for key, value in {**lm.kwargs, **self.options}.items() if key in CLIENT_KEYS}}
@@ -257,7 +262,14 @@ def _cached(lm, call):
         return None
     import dspy
 
-    record = dspy.cache.get(call.key(lm), IGNORED_CACHE_KEYS)
+    key = call.key(lm)
+    record = dspy.cache.get(key, IGNORED_CACHE_KEYS)
+    if record is None and call.asynchronous and isinstance(lm.engine, str):
+        # DSPy 3.4 to 3.5 stored async results of built-in engines under their own key; keep serving them,
+        # and copy each one to the shared key so later runs find it in a single lookup.
+        record = dspy.cache.get({**key, "_fn_identifier": _ASYNC_KEY}, IGNORED_CACHE_KEYS)
+        if record is not None:
+            dspy.cache.put(key, record, IGNORED_CACHE_KEYS)
     if isinstance(record, dict) and record.get("_dspy_format") == CACHE_FORMAT:
         return CallResult.load(record)
     return None

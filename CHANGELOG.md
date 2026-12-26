@@ -68,6 +68,10 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.LM` now matches OpenAI Chat compatibility overrides against the resolved model, not the provider prefix. For example, `gateway/reasoner` uses the reasoning settings for `reasoner`, just as capability checks do.
 - `dspy.LM` can now reload saved custom engines that subclass `dict` without mistaking the restored engine for a second serialized record.
 
+### Saved State & Caches
+
+- Async calls (`acall`, `aforward`) on built-in LM engines now read and write the same cache entries as sync calls, so a request cached by `Evaluate`, `Parallel`, or `lm(...)` is reused by `acall` and the reverse. Existing caches stay valid: sync entries are unchanged, and async entries written by DSPy 3.4 and 3.5 are still found by async calls, which copy each one to the shared key on first read. Async results written from now on are not found by async calls in older DSPy versions. LMs with a custom `engine`/`async_engine` pair keep separate sync and async entries.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
