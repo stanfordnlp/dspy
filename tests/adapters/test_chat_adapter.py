@@ -2547,7 +2547,7 @@ def test_chat_adapter_parses_headers_without_space_before_closing_brackets():
         question: str = dspy.InputField()
         deck: dict = dspy.OutputField()
 
-    completion = '[[ ## deck ##]]\n{"theme": "ocean", "slides": [{"image": None}]}\n\n[[ ## completed ##]] '
+    completion = '[[ ## deck ##]]\n{"theme": "ocean", "slides": [{"image": null}]}\n\n[[ ## completed ##]] '
     parsed = dspy.ChatAdapter().parse(MySignature, completion)
     assert parsed == {"deck": {"theme": "ocean", "slides": [{"image": None}]}}
 

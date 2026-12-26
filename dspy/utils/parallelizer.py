@@ -1,5 +1,4 @@
 import contextlib
-import copy
 import logging
 import signal
 import sys
@@ -18,6 +17,7 @@ import tqdm
 
 from dspy.dsp.utils.settings import settings, thread_local_overrides
 from dspy.utils.callback_context import _bind_active_call_id
+from dspy.utils.usage_tracker import track_usage
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -87,7 +87,9 @@ class ParallelExecutor:
             if self.cancel_jobs.is_set():
                 return None
             try:
-                return user_function(item)
+                # Each item tracks its own usage, which the caller's tracker gets once the item is done.
+                with track_usage() if settings.usage_tracker else contextlib.nullcontext():
+                    return user_function(item)
             except Exception as e:
                 with self.error_lock:
                     self.error_count += 1
@@ -155,9 +157,6 @@ class ParallelExecutor:
             # Apply parent's thread-local overrides
             original = thread_local_overrides.get()
             new_overrides = {**original, **parent_overrides}
-            if new_overrides.get("usage_tracker"):
-                # Usage tracker needs to be deep copied across threads so that each thread tracks its own usage
-                new_overrides["usage_tracker"] = copy.deepcopy(new_overrides["usage_tracker"])
             token = thread_local_overrides.set(new_overrides)
 
             try:
