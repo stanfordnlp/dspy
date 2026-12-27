@@ -1,4 +1,5 @@
 import copy
+import functools
 import inspect
 import logging
 import os
@@ -21,11 +22,22 @@ def _transform_value(value):
         return value.model_json_schema()
     elif isinstance(value, pydantic.BaseModel):
         return value.model_dump(mode="json")
+    elif isinstance(value, functools.partial):
+        return {
+            "__partial_func__": _transform_value(value.func),
+            "args": [_transform_value(a) for a in value.args],
+            "keywords": _transform_value(value.keywords),
+        }
     elif callable(value):
+        self_obj = getattr(value, "__self__", None)
+        self_state = None
+        if self_obj is not None:
+            self_state = _transform_value(vars(self_obj)) if hasattr(self_obj, "__dict__") else repr(self_obj)
         try:
-            return f"<callable_source:{inspect.getsource(value)}>"
+            src = f"<callable_source:{inspect.getsource(value)}>"
         except (TypeError, OSError):
-            return f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
+            src = f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
+        return {"callable": src, "self": self_state} if self_obj is not None else src
     elif isinstance(value, dict):
         return {k: _transform_value(v) for k, v in value.items()}
     else:
