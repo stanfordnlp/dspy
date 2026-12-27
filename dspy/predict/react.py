@@ -71,7 +71,11 @@ class ReAct(Module):
             )
 
         user_tools = [tool if isinstance(tool, Tool) else Tool(tool) for tool in tools]
-        self.tools = {tool.name: tool for tool in user_tools}
+        self.tools = {}
+        for tool in user_tools:
+            if tool.name in self.tools:
+                raise ValueError(f"Duplicate tool name: `{tool.name}`. Tool names must be unique.")
+            self.tools[tool.name] = tool
         if "submit" in self.tools:
             raise ValueError("`submit` is reserved by ReAct as the final-output tool.")
         self.tools["submit"] = self._make_submit_tool()
