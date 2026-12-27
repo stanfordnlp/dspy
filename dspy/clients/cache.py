@@ -27,7 +27,10 @@ def _json_safe(value):
         dumps(transformed)
         return transformed
     except TypeError:
-        return repr(transformed)
+        try:
+            return f"<pickle_sha256:{sha256(cloudpickle.dumps(transformed)).hexdigest()}>"
+        except Exception:
+            return repr(transformed)
 
 
 def _transform_value(value):
