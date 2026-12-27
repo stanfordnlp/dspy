@@ -17,11 +17,31 @@ def _to_examples(rows, fields, input_keys) -> list[dspy.Example]:
     return examples
 
 
+def _hf_rows(dataset, fields):
+    """Rows of a Hugging Face dataset, decoding only `fields` a column at a time.
+
+    Iterating a `datasets.Dataset` decodes every column of every row one row at a time, which dominates load time
+    for large datasets. Anything other than an unformatted `Dataset` that has all `fields` (streaming datasets, lists,
+    numpy-formatted datasets, missing fields) is iterated as before.
+    """
+    dataset_format = getattr(dataset, "format", None)
+    if not isinstance(dataset_format, dict) or dataset_format.get("type") is not None:
+        return dataset
+
+    names = dataset.column_names if fields is None else list(dict.fromkeys(fields))
+    if not names or not set(names) <= set(dataset.column_names):
+        return dataset
+
+    columns = dataset.select_columns(names)[:]
+    return (dict(zip(names, values, strict=True)) for values in zip(*(columns[name] for name in names), strict=True))
+
+
 def _from_file(file_format, file_path, fields, input_keys) -> list[dspy.Example]:
     from datasets import load_dataset
 
     dataset = load_dataset(file_format, data_files=file_path)["train"]
-    return _to_examples(dataset, fields or list(dataset.features), input_keys)
+    fields = fields or list(dataset.features)
+    return _to_examples(_hf_rows(dataset, fields), fields, input_keys)
 
 
 class DataLoader(Dataset):
@@ -51,8 +71,8 @@ class DataLoader(Dataset):
 
         fields = fields or None
         if isinstance(dataset, Mapping):
-            return {name: _to_examples(rows, fields, input_keys) for name, rows in dataset.items()}
-        return _to_examples(dataset, fields, input_keys)
+            return {name: _to_examples(_hf_rows(rows, fields), fields, input_keys) for name, rows in dataset.items()}
+        return _to_examples(_hf_rows(dataset, fields), fields, input_keys)
 
     def from_csv(
         self,
@@ -72,7 +92,17 @@ class DataLoader(Dataset):
             fields = list(df.columns)
 
         # Object dtype preserves individual values when iterrows combines numeric columns.
-        rows = (row for _, row in df.astype(object).iterrows())
+        df = df.astype(object)
+        try:
+            locations = [df.columns.get_loc(field) for field in fields]
+        except Exception:
+            locations = None
+        if fields and locations is not None and all(isinstance(location, int) for location in locations):
+            # Each field names exactly one column: read whole columns instead of building a Series per row.
+            columns = [df.iloc[:, location].tolist() for location in locations]
+            rows = (dict(zip(fields, values, strict=True)) for values in zip(*columns, strict=True))
+        else:
+            rows = (row for _, row in df.iterrows())
         return _to_examples(rows, fields, input_keys)
 
     def from_json(

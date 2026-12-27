@@ -1,5 +1,6 @@
 import random
 
+from dspy.datasets.dataloader import _hf_rows
 from dspy.datasets.dataset import Dataset
 
 
@@ -23,16 +24,17 @@ class HotPotQA(Dataset):
         hf_official_train = load_dataset("hotpot_qa", "fullwiki", split="train")
         hf_official_dev = load_dataset("hotpot_qa", "fullwiki", split="validation")
 
-        official_train = []
-        for raw_example in hf_official_train:
-            if raw_example["level"] == "hard":
-                if keep_details is True:
-                    keys = ["id", "question", "answer", "type", "supporting_facts", "context"]
-                elif keep_details == "dev_titles":
-                    keys = ["question", "answer", "supporting_facts"]
-                else:
-                    keys = ["question", "answer"]
+        if keep_details is True:
+            keys = ["id", "question", "answer", "type", "supporting_facts", "context"]
+        elif keep_details == "dev_titles":
+            keys = ["question", "answer", "supporting_facts"]
+        else:
+            keys = ["question", "answer"]
 
+        # Decode only the columns used, in one pass: iterating rows decodes every column, including `context`.
+        official_train = []
+        for raw_example in _hf_rows(hf_official_train, ["level", *keys]):
+            if raw_example["level"] == "hard":
                 example = {k: raw_example[k] for k in keys}
 
                 if "supporting_facts" in example:
@@ -53,9 +55,10 @@ class HotPotQA(Dataset):
                 del example["gold_titles"]
 
         test = []
-        for raw_example in hf_official_dev:
+        test_keys = ["id", "question", "answer", "type", "supporting_facts"]
+        for raw_example in _hf_rows(hf_official_dev, ["level", *test_keys]):
             assert raw_example["level"] == "hard"
-            example = {k: raw_example[k] for k in ["id", "question", "answer", "type", "supporting_facts"]}
+            example = {k: raw_example[k] for k in test_keys}
             if "supporting_facts" in example:
                 example["gold_titles"] = set(example["supporting_facts"]["title"])
                 del example["supporting_facts"]
