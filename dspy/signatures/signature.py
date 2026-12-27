@@ -680,6 +680,13 @@ def _parse_signature(signature: str, names=None) -> dict[str, tuple[type, Any]]:
 
     input_fields = list(_parse_field_string(inputs_str, names))
     output_fields = list(_parse_field_string(outputs_str, names))
+    for side_name, side_fields in (("input", input_fields), ("output", output_fields)):
+        seen = set()
+        dups = sorted({name for name, *_ in side_fields if name in seen or seen.add(name)})
+        if dups:
+            raise ValueError(
+                f"Duplicate {side_name} field names are not allowed, but found: '{', '.join(dups)}'."
+            )
     duplicate_field_names = sorted({field_name for field_name, *_ in input_fields}.intersection(
         field_name for field_name, *_ in output_fields
     ))
@@ -706,7 +713,8 @@ def _parse_field_string(field_string: str, names=None) -> Iterator[tuple[str, ty
     fields and types.
     """
 
-    args = ast.parse(f"def f({field_string}): pass").body[0].args.args
+    parsed_args = ast.parse(f"def f({field_string}): pass").body[0].args
+    args = [*parsed_args.posonlyargs, *parsed_args.args, *parsed_args.kwonlyargs]
     field_names: list[str] = [arg.arg for arg in args]
     types_list: list[type] = [str if arg.annotation is None else _parse_type_node(arg.annotation, names) for arg in args]
     is_type_undefined: list[bool] = [True if arg.annotation is None else False for arg in args]
