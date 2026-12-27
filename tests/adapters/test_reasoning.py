@@ -816,4 +816,3 @@ def test_mixed_continuation_across_multiple_candidates_succeeds(monkeypatch):
     assert wire_b["contents"][1]["parts"] == [
         {"text": "[[ ## answer ## ]]\nCand B\n\n[[ ## completed ## ]]\n"},
     ]
-

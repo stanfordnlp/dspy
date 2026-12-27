@@ -10,6 +10,7 @@ import functools
 import io
 import json
 import logging
+import subprocess
 import sys
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -3091,6 +3092,33 @@ class TestSandboxValues:
         )
         assert rlm(q="x").answer == dspy.Image("https://example.com/a.png")
 
+    @pytest.mark.parametrize("factory", _INTERPRETERS)
+    def test_values_made_in_the_repl_keep_types_the_host_has_not_used(self, factory):
+        # In a process of its own: dspy loads its types on first use, and other tests use them.
+        script = """
+import sys
+import dspy
+from dspy.utils import DummyLM
+
+code = '''
+import dspy
+from dspy.experimental import Document
+photo = dspy.Image("https://example.com/a.png")
+llm_query(["What color?", photo])
+dspy.Predict("photo: dspy.Image -> answer")(photo=photo)
+SUBMIT([photo, dspy.Audio(data="AAAA", audio_format="wav"), dspy.File(file_id="f"), Document(data="d")])
+'''
+sub_lm = DummyLM([{"answer": "red"}] * 2)
+rlm = dspy.RLM("q -> answer: list", sub_lm=sub_lm, max_iters=1, interpreter_factory=getattr(dspy, sys.argv[1]))
+with dspy.context(lm=DummyLM([{"plan": "p", "code": code}])):
+    answer = rlm(q="x").answer
+assert [type(value).__name__ for value in answer] == ["Image", "Audio", "File", "Document"], answer
+parts = [[part.type for part in call["request"].messages[-1].parts] for call in sub_lm.history]
+assert parts == [["text", "image"], ["text", "image", "text"]], parts
+"""
+        result = subprocess.run([sys.executable, "-c", script, factory.__name__], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+
     def test_an_interpreter_in_the_host_memory_rebuilds_inputs_in_its_namespace(self):
         rlm = RLM("nums, query -> answer", max_iters=1, interpreter_factory=_InProcessInterpreter)
         rlm.generate_action = make_mock_predictor(
@@ -3194,17 +3222,52 @@ class TestRLMImages:
         assert result.same.url == photo.url
         assert [part.type for part in sub_lm.history[0]["request"].messages[-1].parts] == ["text", "image"]
 
+    @pytest.mark.parametrize("imports", ["import dspy\n", ""])
     @pytest.mark.parametrize("factory", _INTERPRETERS)
-    def test_llm_query_takes_images_made_in_the_repl(self, factory):
-        # No image crosses into this RLM: the code imports dspy and makes one itself.
+    def test_llm_query_takes_images_made_in_the_repl(self, factory, imports):
+        # No image crosses into this RLM: the code makes one itself, where dspy is in scope without an import too.
         sub_lm = DummyLM([{"answer": "red"}])
         rlm = RLM("q -> answer", sub_lm=sub_lm, max_iters=1, interpreter_factory=factory)
-        code = "import dspy\nSUBMIT(llm_query(['What color?', dspy.Image('https://example.com/x.png')]))"
+        code = f"{imports}SUBMIT(llm_query(['What color?', dspy.Image('https://example.com/x.png')]))"
         rlm.generate_action = make_mock_predictor([{"reasoning": "Ask", "code": code}])
 
         assert "red" in rlm(q="x").answer
         parts = sub_lm.history[0]["request"].messages[-1].parts
         assert [part.type for part in parts] == ["text", "image"]
+
+    @pytest.mark.parametrize("imports", ["import dspy\n", ""])
+    @pytest.mark.parametrize("factory", _INTERPRETERS)
+    def test_llm_query_refuses_a_value_without_readable_content(self, factory, imports):
+        sub_lm = DummyLM([{"answer": "red"}])
+        rlm = RLM("q -> answer: list", sub_lm=sub_lm, max_iters=1, interpreter_factory=factory)
+        code = imports + """
+class Crop:  # like a PIL image: its text is only its address
+    pass
+
+class Table:  # like a numpy array: its text is its content
+    def __str__(self):
+        return "<1 2 3>"
+
+errors = []
+for call in (
+    lambda: llm_query(["What color?", Crop()]),
+    lambda: llm_query(Crop()),
+    lambda: llm_query([{"crop": [Crop()]}]),
+    lambda: llm_query_batched([["What color?", Crop()], "Plain text?"]),
+):
+    try:
+        call()
+    except Exception as e:
+        errors.append(str(e))
+llm_query(["Read this", Table(), "<a at 0x1f>", (n for n in range(3))])
+SUBMIT(errors)
+"""
+        rlm.generate_action = make_mock_predictor([{"reasoning": "Ask", "code": code}])
+
+        errors = rlm(q="x").answer
+        assert len(errors) == 4 and all("Crop. Pass its content as text, or an image as dspy.Image(image)" in e for e in errors)
+        (call,) = sub_lm.history  # the refused ones reached no LM
+        assert [part.text for part in call["request"].messages[-1].parts] == ["Read this", "<1 2 3>", "<a at 0x1f>", "[0, 1, 2]"]
 
     @pytest.mark.parametrize("factory", _INTERPRETERS)
     def test_llm_query_reads_json_that_looks_like_a_wire_value_as_json(self, factory):

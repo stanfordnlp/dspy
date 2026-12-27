@@ -10,6 +10,7 @@ from dspy.clients._litellm import get_litellm
 from dspy.clients.engines.base import validate_request
 from dspy.clients.engines.lifecycle import aclosing_stream, closing_stream
 from dspy.clients.engines.litellm_errors import litellm_errors
+from dspy.clients.engines.stream_guard import error_from_event
 from dspy.clients.lm15_boundary import plain, request_kwargs, response_value
 from dspy.lm15 import (
     Adaptation,
@@ -30,8 +31,9 @@ from dspy.lm15 import (
 class _ChatStream:
     """Map chunks with the bundled dialect while keeping part indices distinct."""
 
-    def __init__(self, request):
+    def __init__(self, request, provider=None):
         self.request = request
+        self.provider = provider
         self.dialect = OpenAIChatLM(api_key="conversion-only", transport=None)
         self.indices = {}
         self.started = False
@@ -96,9 +98,7 @@ class _ChatStream:
             self.request, SSEEvent(event=None, data=json.dumps(body)),
         ):
             if event.type == "error":
-                from dspy._vendor.lm15.errors import error_class_for_code
-
-                raise error_class_for_code(event.error.code)(event.error.message, provider_code=event.error.provider_code)
+                raise error_from_event(event, provider=self.provider)
             if event.type != "delta":
                 continue
             delta = event.delta
@@ -244,7 +244,7 @@ class LiteLLMEngine(_LiteLLMConfig):
         litellm = get_litellm(feature="LiteLLM engine streaming")
         with litellm_errors(model=request.model):
             source = litellm.completion(**data)
-        codec = _ChatStream(request)
+        codec = _ChatStream(request, provider=getattr(source, "custom_llm_provider", None))
         with closing_stream(source):
             iterator = iter(source)
             while True:
@@ -276,7 +276,7 @@ class AsyncLiteLLMEngine(_LiteLLMConfig):
         litellm = get_litellm(feature="LiteLLM engine streaming")
         with litellm_errors(model=request.model):
             source = await litellm.acompletion(**data)
-        codec = _ChatStream(request)
+        codec = _ChatStream(request, provider=getattr(source, "custom_llm_provider", None))
         async with aclosing_stream(source):
             iterator = source.__aiter__()
             while True:

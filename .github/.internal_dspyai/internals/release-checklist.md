@@ -1,8 +1,9 @@
 # Release Checklist
 
-* [ ] For DSPy 3.4, announce the [3.5 LM-interface cutoff](https://dspy.ai/community/normalized-lm-api-migration/#the-35-cutoff) in the release notes: legacy `forward()`/`aforward()` integrations, both legacy-engine wrappers, custom `complete_legacy()` shortcuts, and OpenAI-style `messages=` calls are deprecated. Include the request/response migration examples and clarify that `lm("hello")` stays supported.
-* [ ] Before releasing DSPy 3.5, verify that the deprecated LM interfaces and temporary adapter-message warning marker are removed, all adapters and engines use lm15 requests/responses, and examples/tests no longer rely on the old interfaces.
-
+* [ ] Review `CHANGELOG.md`:
+    * Check `## Scheduled Removals` for any deprecation cutoffs due in this version and verify those removals are complete before tagging.
+    * Verify `## Unreleased` covers all breaking changes, changed defaults, saved-state or cache impacts, deprecations, and dependency changes since the previous release.
+    * Before tagging a stable release, roll `## Unreleased` into a dated `## X.Y.Z` section, leave a fresh `## Unreleased` heading above it, remove completed cutoffs from `## Scheduled Removals`, and commit the update on `main`.
 * [ ] Before tagging, refresh the bundled model capability/pricing metadata from a selected **released** LiteLLM version. From the repository root, run `python scripts/update_model_metadata.py VERSION` (replace `VERSION` with the release you reviewed; the script's default is pinned, not "latest"). This downloads metadata and license files without importing LiteLLM or making model calls.
     * Review and commit `dspy/clients/model_metadata/snapshot.json.gz`, `provenance.json`, and `LICENSE` before creating the release tag. Check the recorded version and source hashes; do not regenerate these files during the release build itself.
     * Run `LITELLM_LOCAL_MODEL_COST_MAP=True python -m pytest tests/clients/test_native_metadata.py` against the updated snapshot. Review changed capabilities/prices rather than adjusting expectations just to make the tests pass.
@@ -21,8 +22,8 @@
     ```
     * Fix the errors and then repeat the steps above to recreate the tag locally and push to GitHub to restart the process.
     * Note that the github action takes care of incrementing the release version on test-pypi automatically by adding a pre-release identifier in the scenario where the tests fail and you need to delete and push the same tag again. 
-* [ ] [Create a release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository) 
-* [ ] Add release notes. You can make use of [automatically generated release notes](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes)
+* [ ] [Create a release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+* [ ] Add release notes, starting the API and compatibility section from `CHANGELOG.md` and pairing it with highlights and the full PR list (using the `writing-release-notes` skill or [automatically generated release notes](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes)).
 * If creating a new release for major or minor version:
     * [ ] Create a new release branch with the last commit and name it 'release/X.Y`
     * [ ] [Update the default branch](https://docs.github.com/en/organizations/managing-organization-settings/managing-the-default-branch-name-for-repositories-in-your-organization) on the github rep to the new release branch.

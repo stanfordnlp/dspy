@@ -8,18 +8,21 @@ from dspy.primitives.code_interpreter import CodeExecutionError, CodeInterpreter
 
 
 @pytest.mark.parametrize(
-    "interpreter_type",
-    [dspy.LocalInterpreter, pytest.param(dspy.PythonInterpreter, marks=pytest.mark.deno)],
+    ("interpreter_type", "execution_timeout"),
+    [
+        (dspy.LocalInterpreter, 1),
+        pytest.param(dspy.PythonInterpreter, None, marks=pytest.mark.deno),
+        pytest.param(dspy.PythonInterpreter, 10, marks=pytest.mark.deno),
+    ],
 )
 @pytest.mark.parametrize("error_type", [asyncio.CancelledError, KeyboardInterrupt, SystemExit, ValueError])
-def test_host_tool_failures_match_deno(interpreter_type, error_type):
+def test_host_tool_failures_match_deno(interpreter_type, execution_timeout, error_type):
     error = error_type("host tool stopped")
 
     async def fail():
         raise error
 
-    kwargs = {"execution_timeout": 1} if interpreter_type is dspy.LocalInterpreter else {}
-    interpreter = interpreter_type(tools={"fail": fail}, **kwargs)
+    interpreter = interpreter_type(tools={"fail": fail}, execution_timeout=execution_timeout)
     try:
         if error_type is ValueError:
             with pytest.raises(CodeExecutionError, match="host tool stopped"):

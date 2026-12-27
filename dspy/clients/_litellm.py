@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import sys
 import types
 from typing import Any
 
@@ -33,10 +32,3 @@ def get_litellm(*, feature: str) -> Any:
     _materialize_litellm(litellm)
     _configure_litellm_defaults(litellm)
     return litellm
-
-
-def is_litellm_context_window_error(error: Exception) -> bool:
-    """Return whether an exception is LiteLLM's context-window error, if LiteLLM is loaded."""
-    litellm_module = sys.modules.get("litellm")
-    context_window_error = getattr(litellm_module, "ContextWindowExceededError", None)
-    return context_window_error is not None and isinstance(error, context_window_error)

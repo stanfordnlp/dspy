@@ -1,5 +1,4 @@
 import logging
-import logging.config
 import sys
 
 LOGGING_LINE_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"

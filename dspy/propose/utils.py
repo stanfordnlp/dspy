@@ -1,17 +1,10 @@
 import inspect
-import json
 import re
 
 import dspy
-
-try:
-    from IPython.core.magics.code import extract_symbols
-except ImportError:
-    # Won't be able to read code from jupyter notebooks
-    extract_symbols = None
-
 from dspy.predict.parameter import Parameter
-from dspy.teleprompt.utils import get_signature, new_getfile
+from dspy.teleprompt.utils import get_signature
+from dspy.utils.source import getsource
 
 
 def strip_prefix(text):
@@ -19,61 +12,6 @@ def strip_prefix(text):
     modified_text = re.sub(pattern, "", text)
     return modified_text.strip('"')
 
-def create_instruction_set_history_string(base_program, trial_logs, top_n):
-    program_history = []
-    for trial_num in trial_logs:
-        trial = trial_logs[trial_num]
-        if "program_path" in trial:
-            trial_program = base_program.deepcopy()
-            trial_program.load(trial["program_path"])
-            program_history.append({
-                "program": trial_program,
-                "score": trial["score"],
-            })
-
-    # Deduplicate program history based on the program's instruction set
-    seen_programs = set()
-    unique_program_history = []
-    for entry in program_history:
-        program = entry["program"]
-        instruction_set = get_program_instruction_set_string(program)
-        if instruction_set not in seen_programs:
-            seen_programs.add(instruction_set)
-            unique_program_history.append(entry)
-
-    # Get the top n programs from program history
-    top_n_program_history = sorted(unique_program_history, key=lambda x: x["score"], reverse=True)[:top_n]
-    top_n_program_history.reverse()
-
-    # Create formatted string
-    instruction_set_history_string = ""
-    for entry in top_n_program_history:
-        program = entry["program"]
-        score = entry["score"]
-        instruction_set = get_program_instruction_set_string(program)
-        instruction_set_history_string += instruction_set + f" | Score: {score}\n\n"
-
-    return instruction_set_history_string
-
-def parse_list_of_instructions(instruction_string):
-    # Try to convert the string representation of a list to an actual list using JSON
-    try:
-        instructions = json.loads(instruction_string)
-        return instructions
-    except json.JSONDecodeError:
-        pass
-
-    # If JSON decoding fails, extract strings within quotes
-    instructions = re.findall(r'"([^"]*)"', instruction_string)
-    return instructions
-
-def get_program_instruction_set_string(program):
-    instruction_list = []
-    for _, pred in enumerate(program.predictors()):
-        pred_instructions = get_signature(pred).instructions
-        instruction_list.append(f'"{pred_instructions}"')
-    # Joining the list into a single string that looks like a list
-    return f"[{', '.join(instruction_list)}]"
 
 def create_predictor_level_history_string(base_program, predictor_i, trial_logs, top_n):
     instruction_aggregate = {}
@@ -143,6 +81,8 @@ def create_example_string(fields, example):
     # Joining all the field strings
     return "\n".join(output)
 
+
+
 def get_dspy_source_code(module):
     header = []
     base_code = ""
@@ -150,13 +90,7 @@ def get_dspy_source_code(module):
     # Don't get source code for Predict or ChainOfThought modules (NOTE we will need to extend this list as more DSPy.modules are added)
     # TODO: if type(module).__name__ not in ["Predict", "ChainOfThought", "ReAct"]:
     if not type(module).__name__ == "Predict" and not type(module).__name__ == "ChainOfThought":
-        try:
-            base_code = inspect.getsource(type(module))
-        except TypeError:
-            obj = type(module)
-            cell_code = "".join(inspect.linecache.getlines(new_getfile(obj)))
-            class_code = extract_symbols(cell_code, obj.__name__)[0][0]
-            base_code = str(class_code)
+        base_code = getsource(type(module))
 
     completed_set = set()
     for attribute in module.__dict__.keys():

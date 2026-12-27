@@ -59,8 +59,7 @@ class Audio(Type):
             if sampling_rate is not None and not hasattr(value, "shape"):
                 raise TypeError("Audio received sampling_rate for a non-array input; it only applies to array data")
             normalized = encode_audio(value, sampling_rate=sampling_rate or 16000, format=audio_format or "wav")
-            normalized.update(data)
-            data = normalized
+            data = {**normalized, **data}
         super().__init__(**data)
 
     def format(self) -> list[AudioPart]:
@@ -77,8 +76,6 @@ class Audio(Type):
         """
         Validate input for Audio, expecting 'data' and 'audio_format' keys in dictionary.
         """
-        if isinstance(values, cls):
-            return {"data": values.data, "audio_format": values.audio_format}
         return encode_audio(values)
 
     @classmethod

@@ -23,20 +23,18 @@ import typing
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import pydantic
 
 import dspy
-from dspy._vendor.lm15.types import Part, TextPart
 from dspy.adapters.base import Prompt, _tool_result_content
 from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import parse_value, translate_field_type
 from dspy.clients.requests import build_request
-from dspy.lm15 import Message
+from dspy.lm15 import Message, TextPart
 from dspy.primitives.code_interpreter import (
     SIMPLE_TYPES,
     CodeExecutionError,
@@ -67,6 +65,7 @@ from dspy.signatures.signature import ensure_signature
 from dspy.utils.exceptions import format_error_for_lm
 
 if TYPE_CHECKING:
+    from dspy._vendor.lm15.types import Part
     from dspy.signatures.signature import Signature
 
 logger = logging.getLogger(__name__)
@@ -80,7 +79,7 @@ You have access to a Python REPL environment. Write Python code and it will be e
 {interpreter_rules}
 Available:
 - Variables: {inputs} (your input data)
-- `llm_query(prompt)` - query a sub-LLM (~500K char capacity) for semantic analysis. `prompt` is a string, or a list of strings and DSPy values such as images to show them to the sub-LLM
+- `llm_query(prompt)` - query a sub-LLM (~500K char capacity) for semantic analysis. `prompt` is a string, or a list of strings and DSPy values such as images (`dspy.Image(pil_image)`) to show them to the sub-LLM
 - `llm_query_batched(prompts)` - query multiple prompts concurrently (much faster for multiple queries)
 - `print()` - ALWAYS print to see results
 - `SUBMIT({final_output_names})` - submit final output when done
@@ -126,12 +125,17 @@ _REBIND = (
     'if "__dspy_guest_spec" in globals(): '
     '__import__("sys").modules["dspy.primitives.sandbox_guest"].bind(globals())\n'
 )
+# Run before code that mentions dspy or llm_query, so that ``llm_query`` reads dspy's values and refuses unreadable ones
+# from its first call. An argument that imports dspy, as in ``llm_query(["...", dspy.Image(image)])``, does so too late.
+_LOAD = "try:\n    import dspy\nexcept ImportError:\n    pass\n"
 
 
 def _with_prelude(prelude: str, code: str) -> str:
     """``code`` with ``prelude`` run first: after its ``from __future__`` imports, which must come first."""
     if not prelude:
         return code
+    if "dspy" in code or "llm_query" in code:
+        prelude = _LOAD + prelude
     try:
         body = ast.parse(code).body
     except SyntaxError:
@@ -277,22 +281,6 @@ def _strip_code_fences(code: str) -> str:
         return remainder.strip()
 
     return remainder[:block_end].strip()
-
-
-@dataclass
-class _IntermediateExecution:
-    repl_entry: REPLEntry
-
-
-@dataclass
-class _FinalExecution:
-    repl_entry: REPLEntry
-    final_outputs: dict[str, Any]
-
-
-@dataclass
-class _FinalExecutionWithError:
-    repl_entry: REPLEntry
 
 
 class RLM(Module):
@@ -589,39 +577,31 @@ class RLM(Module):
         )
         interpreter_rules = self._initial_interpreter_rules
 
-        action_sig = (
-            dspy.Signature(
-                {},
-                task_instructions
-                + ACTION_INSTRUCTIONS_TEMPLATE.format(
-                    inputs=inputs_str,
-                    final_output_names=final_output_names,
-                    output_fields=output_fields,
-                    max_llm_calls=self.max_llm_calls,
-                    interpreter_rules=interpreter_rules,
-                )
-                + tool_docs,
-            )
-            .append(
-                "history",
-                dspy.InputField(),
-                type_=dspy.History,
-            )
-            .append(
-                "variables_info", dspy.InputField(desc="Metadata about the variables available in the REPL"), type_=str
-            )
-            .append(
-                "iteration", dspy.InputField(desc="Current iteration number (1-indexed) out of max_iters"), type_=str
-            )
-            .append("reasoning", dspy.OutputField(desc="A short plan for the next action."), type_=dspy.Reasoning)
-            .with_updated_fields("reasoning", __dspy_reasoning_fallback="plan")
-            .append(
-                "code",
-                dspy.OutputField(
-                    desc="Python code to execute. Use markdown code block format: ```python\\n<code>\\n```"
+        variables_desc = "Metadata about the variables available in the REPL"
+        reasoning = dspy.OutputField(desc="A short plan for the next action.")
+        reasoning.json_schema_extra["__dspy_reasoning_fallback"] = "plan"
+        action_sig = dspy.Signature(
+            {
+                "history": (dspy.History, dspy.InputField()),
+                "variables_info": (str, dspy.InputField(desc=variables_desc)),
+                "iteration": (str, dspy.InputField(desc="Current iteration number (1-indexed) out of max_iters")),
+                "reasoning": (dspy.Reasoning, reasoning),
+                "code": (
+                    str,
+                    dspy.OutputField(
+                        desc="Python code to execute. Use markdown code block format: ```python\\n<code>\\n```"
+                    ),
                 ),
-                type_=str,
+            },
+            task_instructions
+            + ACTION_INSTRUCTIONS_TEMPLATE.format(
+                inputs=inputs_str,
+                final_output_names=final_output_names,
+                output_fields=output_fields,
+                max_llm_calls=self.max_llm_calls,
+                interpreter_rules=interpreter_rules,
             )
+            + tool_docs,
         )
 
         # Extract signature: includes the original signature's output fields and task instructions.
@@ -637,17 +617,15 @@ class RLM(Module):
             )
         full_extract_instructions = extended_task_instructions + extract_instructions
 
-        extract_sig = dspy.Signature(
-            {**self.signature.output_fields},
-            full_extract_instructions,
-        )
         # Extract reads the current turn as `repl_history` text, not `history`: replayed reasoning/code turns led
         # models to answer with another action instead of the final outputs.
-        extract_sig = extract_sig.prepend(
-            "repl_history", dspy.InputField(desc="Your REPL interactions so far"), type_=REPLHistory
-        )
-        extract_sig = extract_sig.prepend(
-            "variables_info", dspy.InputField(desc="Metadata about the variables available in the REPL"), type_=str
+        extract_sig = dspy.Signature(
+            {
+                "variables_info": (str, dspy.InputField(desc=variables_desc)),
+                "repl_history": (REPLHistory, dspy.InputField(desc="Your REPL interactions so far")),
+                **self.signature.output_fields,
+            },
+            full_extract_instructions,
         )
 
         return action_sig, extract_sig
@@ -875,9 +853,6 @@ class RLM(Module):
         interpreter.tools.update(execution_tools)
         if hasattr(interpreter, "output_fields"):
             interpreter.output_fields = self._get_output_fields_info()
-        # Reset registration flag to force re-registration with fresh tools
-        if hasattr(interpreter, "_tools_registered"):
-            interpreter._tools_registered = False
 
     @contextmanager
     def _interpreter_context(

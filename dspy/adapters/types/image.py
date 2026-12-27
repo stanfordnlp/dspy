@@ -134,11 +134,15 @@ class Image(Type):
         return self.serialize_model()
 
     def __repr__(self):
-        if "base64" in self.url:
-            len_base64 = len(self.url.split("base64,")[1])
-            image_type = self.url.split(";")[0].split("/")[-1]
-            return f"Image(url=data:image/{image_type};base64,<IMAGE_BASE_64_ENCODED({len_base64!s})>)"
-        return f"Image(url='{self.url}')"
+        try:
+            inline = split_data_uri(self.url)
+        except ValueError:
+            return "Image(url='data:...')"
+        if inline is None:
+            return f"Image(url='{self.url}')"
+        media_type, data = inline
+        image_type = media_type.partition(";")[0].split("/")[-1]
+        return f"Image(url=data:image/{image_type};base64,<IMAGE_BASE_64_ENCODED({len(data)})>)"
 
 
 def is_url(string: str) -> bool:
