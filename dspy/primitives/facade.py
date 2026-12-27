@@ -26,7 +26,6 @@ import ast
 import asyncio
 import contextlib
 import contextvars
-import copy
 import dataclasses
 import enum
 import functools
@@ -43,13 +42,19 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 import pydantic
+import pydantic_core
 from pydantic.json_schema import GenerateJsonSchema
 
 import dspy
 from dspy._vendor.lm15 import serde
+from dspy.adapters.decision import resolve_adapter
+from dspy.adapters.types import Audio, File, Image  # noqa: F401 (for _loaded_class)
+from dspy.adapters.types.decision import Choice, Noul, Score
+from dspy.adapters.types.document import Document  # noqa: F401 (for _loaded_class)
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import _get_adapter, parse_value
 from dspy.clients.base_lm import BaseLM
+from dspy.dsp.utils.settings import _extend_trace
 from dspy.lm15 import Response
 from dspy.primitives.code_interpreter import (
     CodeExecutionError,
@@ -74,9 +79,11 @@ from dspy.primitives.sandbox_guest import (
     decode_prompt,
     encode_options,
 )
+from dspy.primitives.sandbox_serializable import KEEP_IN_DUMP, SandboxSerializable
 from dspy.signatures.field import InputField, OutputField
-from dspy.signatures.signature import make_signature
+from dspy.signatures.signature import _parse_signature, _split_signature, make_signature
 from dspy.utils.exceptions import LMError, LMNotConfiguredError
+from dspy.utils.syncify import run_async
 
 logger = logging.getLogger(__name__)
 
@@ -147,21 +154,6 @@ def is_reserved_sandbox_name(name: str) -> bool:
     """Names the bridge owns in the sandbox namespace: ``dspy`` and the ``_dspy``/``__dspy`` prefixes of its
     internals and host-injected variables."""
     return name == "dspy" or name.startswith(("_dspy", "__dspy"))
-
-
-def _resolve_signature(signature: dict[str, Any], custom_types: dict[str, type] | None = None) -> Any:
-    """Rebuild a signature described as a string signature, instructions and each field's kwargs."""
-    sig = make_signature(signature["signature"], signature.get("instructions"), custom_types=custom_types)
-    fields = signature.get("fields")
-    if fields:
-        sig = make_signature(
-            {
-                name: (f.annotation, (InputField if name in sig.input_fields else OutputField)(**fields.get(name, {})))
-                for name, f in sig.fields.items()
-            },
-            sig.instructions,
-        )
-    return sig
 
 
 # Generation parameters sandboxed code may set per LM call; routing, credential, and transport options are not.
@@ -245,6 +237,12 @@ class SandboxLM(BaseLM):
             host = _host_owned(build_request(self._lm, ".", {}).config)
         except Exception:
             host = _host_owned(dspy.lm15.Config())
+        # A decision request's questions are its task, which sandboxed code sets through a predictor's signature
+        # and decision settings (see DecisionAdapter), not a setting of the host LM.
+        if isinstance(owned["extensions"], dict) and "questions" in owned["extensions"]:
+            extensions = {key: value for key, value in owned["extensions"].items() if key != "questions"}
+            # The rest are the host's, exactly: sandboxed code may neither change nor drop them.
+            owned["extensions"] = extensions if extensions or host["extensions"] else host["extensions"]
         rejected = sorted(name for name, value in owned.items() if value != host[name])
         if rejected:
             raise TypeError(f"Sandboxed code may not change request setting(s) {rejected}; they come from the host LM.")
@@ -283,6 +281,10 @@ class SandboxLM(BaseLM):
         return getattr(self._lm, "supports_response_schema", False)
 
     @property
+    def supports_decision_requests(self) -> bool:
+        return getattr(self._lm, "supports_decision_requests", False)
+
+    @property
     def supported_params(self) -> set[str]:
         return getattr(self._lm, "supported_params", set())
 
@@ -315,6 +317,7 @@ class _NestedInterpreter:
         self._events: queue.Queue = queue.Queue()
         self._replies: queue.Queue = queue.Queue()
         self._busy = False
+        self._waiting = False  # whether a thread is waiting for the running code, in _next
 
     def execute(self, code: str, variables: dict, tools: dict[str, dict], output_fields: list | None) -> dict:
         if self._busy:
@@ -326,8 +329,6 @@ class _NestedInterpreter:
         })
         if hasattr(interpreter, "output_fields"):
             interpreter.output_fields = output_fields
-        if hasattr(interpreter, "_tools_registered"):
-            interpreter._tools_registered = False  # register the tools anew, as RLM does for its interpreters
         self._busy = True
         self._thread.submit(contextvars.copy_context().run, self._run, code, variables)
         return self._next()
@@ -340,12 +341,14 @@ class _NestedInterpreter:
         return self._next()
 
     def close(self) -> None:
-        if self._busy:
-            self._replies.put(_CancelCall)
-            while self._next().get("call"):
-                self._replies.put(_CancelCall)
+        # Never read the events here: a thread still waiting in _next would take the one this waits for.
+        self._replies.put(_CancelCall)
         try:
-            self._thread.submit(self.interpreter.shutdown).result()
+            if self._waiting:
+                # The parent sandbox stopped, as at a timeout, while this code still runs: stop the code too.
+                self.interpreter.shutdown()
+            else:
+                self._thread.submit(self.interpreter.shutdown).result()
         finally:
             self._thread.shutdown()
 
@@ -356,7 +359,11 @@ class _NestedInterpreter:
             self._events.put(("error", e))
 
     def _next(self) -> dict:
-        kind, value = self._events.get()
+        self._waiting = True
+        try:
+            kind, value = self._events.get()
+        finally:
+            self._waiting = False
         if kind == "call":
             return {"call": value}
         self._busy = False
@@ -375,6 +382,7 @@ class _NestedInterpreter:
             self._events.put(("call", call))
             reply = self._replies.get()
             if reply is _CancelCall:
+                self._replies.put(_CancelCall)  # no later call will be answered either
                 raise CodeInterpreterError(f"The sandbox that owns {name!r} stopped before answering the call.")
             if "error" in reply:
                 raise RuntimeError(reply["error"])
@@ -403,9 +411,14 @@ def _entrypoint(tool: Any) -> Callable[..., Any]:
     if not isinstance(tool, Tool):
         return tool
 
+    is_async = inspect.iscoroutinefunction(tool.func) or inspect.iscoroutinefunction(tool.func.__call__)
+
     @functools.wraps(tool.func)
-    def entrypoint(**kwargs: Any) -> Any:
-        return tool(**kwargs)
+    def entrypoint(*args: Any, **kwargs: Any) -> Any:
+        positional = inspect.signature(tool.func).bind_partial(*args).arguments if args else {}
+        if is_async:
+            return run_async(tool.acall(**positional, **kwargs))
+        return tool(**positional, **kwargs)
 
     return entrypoint
 
@@ -442,6 +455,7 @@ class SandboxSession:
         self._sealed: list[dict[str, Any]] = []  # see _seal
         self.lm_error: tuple[LMError, str] | None = None
         self.in_host = False
+        self.id: str | None = None  # the session's id in the interpreter, once installed
 
     def install(self, interpreter: Any, *, import_dspy: bool) -> None:
         """Bootstrap the bridge in ``interpreter``; with ``import_dspy``, import dspy there right away."""
@@ -455,14 +469,14 @@ class SandboxSession:
         # Inside a sandbox, the host already gave this interpreter the host's own interpreter tool.
         if self._interpreter_factory is not None and not isinstance(interpreter, HostInterpreter):
             interpreter.tools[INTERPRETER_TOOL] = self._serve_interpreter
-        session = secrets.token_hex(8)
+        session = self.id = secrets.token_hex(8)
         spec = self._spec(session)
         interpreter.execute(BOOTSTRAP, variables={"__dspy_spec": spec})
         namespace = _in_host.pop(session, None)
         if namespace is not None:
             # Code in the host's memory has the host's own types and values: nothing crosses.
             self.in_host = True
-            self._values = InMemory()
+            self._values = InMemory(namespace)
             namespace["__dspy_guest_spec"] = spec
             namespace["__dspy_values"] = self._values
             namespace["__dspy_types"] = dict(self._custom_types)
@@ -537,31 +551,38 @@ class SandboxSession:
         so a call is the same whether sandboxed code makes it through dspy or directly."""
         if tool not in self._tools:
             raise CodeInterpreterError(f"Unknown tool {tool!r}")
+        provided = self._tools[tool]
         registered = (getattr(self._interpreter, "tools", None) or {}).get(tool)
-        function = registered if callable(registered) else _entrypoint(self._tools[tool])
-        result = function(**self._values.decode(arguments or {}))
+        function = registered if callable(registered) else _entrypoint(provided)
+        kwargs = self._values.decode(arguments or {})
+        # A dspy.Tool (an RLM's registered tools call theirs) reads its arguments as declared itself: reading them here
+        # too would validate a model twice. Only a plain function gets them as declared from here.
+        if not isinstance(provided, Tool):
+            declared = Tool(provided).arg_types
+            kwargs = {name: _as_declared(value, declared.get(name)) for name, value in kwargs.items()}
+        result = function(**kwargs)
         if asyncio.iscoroutine(result):
-            from dspy.primitives.python_interpreter import _await_in_sync
-
-            result = _await_in_sync(result)
+            result = run_async(result)
         return self._values.encode(result)
 
     def _serve_trace(self, entry: dict[str, Any]) -> None:
         """The ``TRACE_TOOL`` host tool: add a predictor call recorded in the sandbox to the host's trace, with the
         predictor rebuilt from its signature."""
-        trace = dspy.settings.trace
-        if trace is None or dspy.settings.max_trace_size <= 0:
+        if dspy.settings.trace is None or dspy.settings.max_trace_size <= 0:
             return
         signature = self._signature(entry["signature"]) if entry.get("signature") else None
         inputs, outputs = self._values.decode(entry["inputs"]), self._values.decode(entry.get("outputs") or {})
         if signature is not None:  # read as the declared types, as the user's arrive as plain data
             inputs = {name: _typed(value, signature.input_fields.get(name)) for name, value in inputs.items()}
             outputs = {name: _typed(value, signature.output_fields.get(name)) for name, value in outputs.items()}
-        if len(trace) >= dspy.settings.max_trace_size:
-            trace.pop(0)
-        trace.append((dspy.Predict(signature) if signature is not None else None, inputs, dspy.Prediction(**outputs)))
+        _extend_trace(
+            [(dspy.Predict(signature) if signature is not None else None, inputs, dspy.Prediction(**outputs))]
+        )
 
     def _signature(self, signature: dict[str, Any]) -> Any:
+        fields = {name: dict(kwargs) for name, kwargs in signature.get("fields", {}).items()}
+        for name, value in signature.get("defaults", {}).items():
+            fields.setdefault(name, {})["default"] = self._values.decode(value)
         try:
             names = {}
             for name, where in signature.get("types", {}).items():
@@ -569,13 +590,18 @@ class SandboxSession:
                     names[name] = self._custom_types[where["host"]] if "host" in where else _loaded_class(where["import"])
             # A type the host doesn't know, like one sandboxed code defined itself, leaves its field untyped: the host
             # builds no class from what the sandbox sends.
-            sig = _resolve_signature({**signature, "signature": _known_field_types(signature["signature"], names)}, names)
-            for name, extra in signature.get("extra", {}).items():
-                if name in sig.fields and isinstance(extra, dict):
-                    sig = sig.with_updated_fields(name, **{str(key): value for key, value in extra.items()})
-            return sig
+            source = _known_field_types(signature["signature"], names)
+            parsed = _parse_signature(source, {**vars(typing), **names} if names else None)
+            for name, (annotation, field) in parsed.items():
+                if fields:
+                    factory = InputField if field.json_schema_extra["__dspy_field_type"] == "input" else OutputField
+                    field = factory(**fields.get(name, {}))
+                    parsed[name] = (annotation, field)
+                extra = signature.get("extra", {}).get(name)
+                if isinstance(extra, dict):
+                    field.json_schema_extra.update(extra)
+            return make_signature(parsed, signature.get("instructions"))
         except Exception:  # a signature the host can't read at all keeps its fields, untyped
-            fields = signature.get("fields", {})
             return make_signature(
                 {
                     **{name: (str, InputField(**fields.get(name, {}))) for name in signature.get("inputs", ())},
@@ -640,17 +666,15 @@ class SandboxSession:
     def _run_adapter(self, call: dict[str, Any], options: dict[str, Any], lm: SandboxLM) -> Any:
         """A predictor call in the sandbox, run here with the host's adapter, as it would run without a sandbox: the
         adapter formats the request with the real types, calls the metered LM and parses the answer. The sandbox
-        sends the signature, the demos and the inputs. An LM the adapter holds itself, like a TwoStepAdapter's
-        extraction model, is metered too."""
+        sends the signature, the demos and the inputs."""
         signature = self._signature(call["signature"])
         # Read as the declared types, as the user's arrive as plain data.
         inputs = {name: _typed(value, signature.input_fields.get(name)) for name, value in self._values.decode(call["inputs"]).items()}
         demos = [dspy.Example(**{name: _typed(value, signature.fields.get(name)) for name, value in self._values.decode(demo).items()})
                  for demo in call.get("demos", ())]
         adapter = self._adapter if self._adapter is not None else _get_adapter()
-        if getattr(adapter, "extraction_model", None) is not None:
-            adapter = copy.copy(adapter)
-            adapter.extraction_model = SandboxLM(adapter.extraction_model, self._reserve, [], refuse_host_files=True)
+        if call.get("decisions") is not None:  # a predictor's decision outputs, translated for the host's LM
+            adapter = resolve_adapter(lm, adapter, signature, call["decisions"])
         outputs = adapter(lm, lm_kwargs=options, signature=signature, demos=demos, inputs=inputs)
         return self._values.encode(outputs)
 
@@ -730,6 +754,17 @@ def from_wire(value: Any, annotation: Any) -> Any:
             return parse_value(value, annotation)
 
 
+def _as_declared(value: Any, annotation: Any) -> Any:
+    """A tool argument as the type the tool declares, when it came as plain data (as a value of the user's types
+    crosses), or as it came: the tool then checks it as sent."""
+    if annotation in (None, Any) or not isinstance(value, (dict, list)):
+        return value
+    try:
+        return from_wire(value, annotation)
+    except Exception:
+        return value
+
+
 def _typed(value: Any, field: Any) -> Any:
     """``value`` as its field's declared type, or as is if it does not parse."""
     if field is None:
@@ -764,7 +799,7 @@ class HostValues(Wire):
 
     def encode_object(self, value: Any, fields: dict[str, Any]) -> Any:
         if _import_path(type(value)) is None:  # the user's: plain data, as its type writes it for a round trip
-            return self.encode(_jsonable(value))
+            return self.encode(_plain_data(value))
         return {**super().encode_object(value, fields), "ref": self._keep(value)}
 
     def find_class(self, node: dict[str, Any]) -> Any:
@@ -800,6 +835,44 @@ class HostValues(Wire):
             ref = self._refs[id(value)] = len(self._objects)
             self._objects.append(value)  # kept for the session, so its id stays its own
         return ref
+
+
+def _plain_data(value: Any) -> Any:
+    """``value`` as plain data, as its type writes it for a round trip, except that a ``SandboxSerializable`` it holds
+    stays itself where the dump has its str, to cross in its own form: its str can't rebuild it. Where a serializer of
+    the user's reads what one writes (a wrap serializer of its field, say), the dump is as before, from the str."""
+    kept: dict[str, Any] = {}
+
+    def keep(item: Any) -> str:  # a placeholder no serializer can turn into another
+        placeholder = secrets.token_hex(16)
+        kept[placeholder] = item
+        return placeholder
+
+    try:
+        marked = pydantic_core.to_jsonable_python(
+            value,
+            by_alias=False,
+            round_trip=True,
+            context={KEEP_IN_DUMP: keep},  # in a model's fields
+            fallback=lambda item: keep(item) if isinstance(item, SandboxSerializable) else str(item),  # in other values
+        )
+    except pydantic_core.PydanticSerializationError:
+        marked = None  # a serializer that fails on a placeholder, or fails anyway
+    if marked is not None and not kept:
+        return marked  # holds no SandboxSerializable: the dump as before
+    plain = _jsonable(value)
+
+    def merge(marked: Any, plain: Any) -> Any:
+        # A placeholder no serializer changed, where the dump as before has the value's str, is the value.
+        if isinstance(marked, str) and marked in kept and plain == str(kept[marked]):
+            return kept[marked]
+        if isinstance(marked, list) and isinstance(plain, list) and len(marked) == len(plain):
+            return [merge(m, p) for m, p in zip(marked, plain, strict=True)]
+        if isinstance(marked, dict) and isinstance(plain, dict) and marked.keys() == plain.keys():
+            return {key: merge(marked[key], plain[key]) for key in plain}
+        return plain
+
+    return plain if marked is None else merge(marked, plain)
 
 
 def _type_binding(t: Any) -> dict[str, Any]:
@@ -858,7 +931,8 @@ def _import_path(t: Any) -> str | None:
 def _loaded_class(path: str) -> type:
     """The class ``path`` names in a module the host has already imported, as a type a signature recorded in the
     sandbox names (``dspy.Reasoning``, ``decimal.Decimal``, ``dspy.ToolCalls.ToolCall``...) resolves on the host:
-    without importing anything."""
+    without importing anything. dspy's own types load on first use, so this module imports them up front, before any
+    sandboxed code runs."""
     parts = path.split(".")
     split = next((n for n in range(len(parts) - 1, 0, -1) if ".".join(parts[:n]) in sys.modules), 0)
     module = ".".join(parts[:split])
@@ -885,18 +959,22 @@ def _known_field_types(signature: str, names: dict[str, Any]) -> str:
     allowed = _FIELD_TYPE_NAMES.union(names)
     # A Literal's values are values, not types: only the typing one, not a class the sandbox calls Literal.
     literal = names.get("Literal", typing.Literal) is typing.Literal
+    # So are a decision type's options, written as Python literals: `Choice[("spam", "Unsolicited"), ...]`.
+    decisions = frozenset(name for name, value in names.items() if value in (Noul, Score, Choice))
     sides = []
-    for side in signature.split("->"):
+    for side in _split_signature(signature):
         source = f"def f({side}): pass"
         fields = []
         for arg in ast.parse(source).body[0].args.args:  # the fields, as make_signature parses them
-            known = arg.annotation is not None and _is_field_type(arg.annotation, allowed, literal)
+            known = arg.annotation is not None and _is_field_type(arg.annotation, allowed, literal, decisions=decisions)
             fields.append(f"{arg.arg}: {ast.get_source_segment(source, arg.annotation)}" if known else arg.arg)
         sides.append(", ".join(fields))
     return " -> ".join(sides)
 
 
-def _is_field_type(node: ast.expr, allowed: frozenset[str], literal: bool, values: bool = False) -> bool:
+def _is_field_type(
+    node: ast.expr, allowed: frozenset[str], literal: bool, values: bool = False, decisions: frozenset[str] = frozenset()
+) -> bool:
     if isinstance(node, ast.Name):
         return node.id in allowed
     if isinstance(node, ast.Constant):
@@ -904,12 +982,22 @@ def _is_field_type(node: ast.expr, allowed: frozenset[str], literal: bool, value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):  # Literal[-1]
         return values and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float))
     if isinstance(node, ast.Tuple):
-        return all(_is_field_type(item, allowed, literal, values) for item in node.elts)
+        return all(_is_field_type(item, allowed, literal, values, decisions) for item in node.elts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _is_field_type(node.left, allowed, literal) and _is_field_type(node.right, allowed, literal)
+        return _is_field_type(node.left, allowed, literal, decisions=decisions) and _is_field_type(
+            node.right, allowed, literal, decisions=decisions
+        )
     if isinstance(node, ast.Subscript):
+        if isinstance(node.value, ast.Name) and node.value.id in decisions:
+            try:
+                ast.literal_eval(node.slice)
+            except ValueError:
+                return False
+            return True
         of_literal = literal and isinstance(node.value, ast.Name) and node.value.id == "Literal"
-        return _is_field_type(node.value, allowed, literal) and _is_field_type(node.slice, allowed, literal, of_literal)
+        return _is_field_type(node.value, allowed, literal, decisions=decisions) and _is_field_type(
+            node.slice, allowed, literal, of_literal, decisions
+        )
     return False
 
 

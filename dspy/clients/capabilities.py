@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 
-from dspy.clients.backend_selection import select_backend
+from dspy.clients.backend_selection import compatibility_model, select_backend
 from dspy.clients.engines.litellm_errors import litellm_errors
 from dspy.clients.errors import error_boundary
 from dspy.clients.model_metadata import model_info
@@ -27,14 +27,6 @@ class Capabilities:
     params: frozenset[str] = field(default_factory=frozenset)
     # lm15 part types (e.g. "image") the selected API carries inside a tool result.
     tool_result_media: frozenset[str] = field(default_factory=frozenset)
-
-
-def resolve(lm):
-    from dspy.clients.engines.lm15_engine import LM15Engine
-    from dspy.lm15 import RouterConfig, _definitions
-
-    providers = _definitions(getattr(lm, "_providers", ()))
-    return LM15Engine(RouterConfig(env={}, providers=providers), model_type=lm.model_type).resolve(lm.model)
 
 
 @dataclass(repr=False)
@@ -136,14 +128,16 @@ def _litellm_capabilities(lm, selection):
     from dspy.clients._litellm import get_litellm
 
     litellm = get_litellm(feature="dspy.LM")
+    model = compatibility_model(lm, selection)
     provider = selection.clients.get("custom_llm_provider")
     kwargs = {"custom_llm_provider": provider} if provider is not None else {}
-    with litellm_errors(model=lm.model, provider=provider or lm._provider_name):
-        params = litellm.get_supported_openai_params(model=lm.model, custom_llm_provider=provider or lm._provider_name)
+    provider = provider or (model.split("/", 1)[0] if model != lm.model else lm._provider_name)
+    with litellm_errors(model=lm.model, provider=provider):
+        params = litellm.get_supported_openai_params(model=model, custom_llm_provider=provider)
         return Capabilities(
-            bool(litellm.supports_function_calling(model=lm.model, **kwargs)),
-            bool(litellm.supports_reasoning(lm.model, **kwargs)),
-            bool(litellm.supports_response_schema(model=lm.model, custom_llm_provider=provider or lm._provider_name)),
+            bool(litellm.supports_function_calling(model=model, **kwargs)),
+            bool(litellm.supports_reasoning(model, **kwargs)),
+            bool(litellm.supports_response_schema(model=model, custom_llm_provider=provider)),
             frozenset(params or ()),
         )
 
@@ -164,6 +158,12 @@ def _capabilities(lm, options=None):
     route = selection.resolution
     if not selection.native and not (route is not None and route.declared):
         return _litellm_capabilities(lm, selection)
+    # Only the offline route and the process-wide metadata snapshot determine
+    # these hints. Always check client overrides and fallback above first.
+    cached = getattr(lm, "_native_hints", None)
+    if cached is not None and cached[0] is route:
+        return cached[1]
+
     # A declared provider is described by its declaration on either route:
     # the LiteLLM fallback reaches the same server through the generic door.
     from dspy._vendor.lm15.compat import (
@@ -259,4 +259,6 @@ def _capabilities(lm, options=None):
             params.discard("parallel_tool_calls")
     if reasoning:
         params.add("reasoning_effort")
-    return Capabilities(tools, reasoning, schema, frozenset(params), _TOOL_RESULT_MEDIA_ADMITS[media_policy])
+    hints = Capabilities(tools, reasoning, schema, frozenset(params), _TOOL_RESULT_MEDIA_ADMITS[media_policy])
+    lm._native_hints = route, hints
+    return hints

@@ -19,7 +19,6 @@ from dspy.teleprompt.gepa.gepa_utils import (
     ScoreWithFeedback,
 )
 from dspy.teleprompt.teleprompt import Teleprompter
-from dspy.utils.annotation import experimental
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +29,6 @@ AUTO_RUN_SETTINGS = {
 }
 
 
-@experimental(version="3.0.0")
 class GEPAFeedbackMetric(Protocol):
     def __call__(
         self,
@@ -67,7 +65,6 @@ class GEPAFeedbackMetric(Protocol):
         ...
 
 
-@experimental(version="3.0.0")
 @dataclass(frozen=True)
 class DspyGEPAResult:
     """
@@ -189,7 +186,6 @@ class DspyGEPAResult:
         )
 
 
-@experimental(version="3.0.0")
 class GEPA(Teleprompter):
     """
     GEPA is an evolutionary optimizer, which uses reflection to evolve text components
@@ -228,7 +224,7 @@ class GEPA(Teleprompter):
         Note the `pred_name` and `pred_trace` arguments. During optimization, GEPA will call the metric to obtain
         feedback for individual predictors being optimized. GEPA provides the name of the predictor in `pred_name`
         and the sub-trace (of the trace) corresponding to the predictor in `pred_trace`.
-        If available at the predictor level, the metric should return {'score': float, 'feedback': str} corresponding
+        If available at the predictor level, the metric should return dspy.Prediction(score=..., feedback=...) corresponding
         to the predictor.
         If not available at the predictor level, the metric can also return a text feedback at the program level
         (using just the gold, pred and trace).
@@ -243,11 +239,11 @@ class GEPA(Teleprompter):
 
     Examples:
     ```
-    gepa = GEPA(metric=metric, track_stats=True)
+    gepa = GEPA(metric=metric, reflection_lm=reflection_lm, auto="light", track_stats=True)
     batch_of_tasks = [dspy.Example(...) for task in tasks]
     new_prog = gepa.compile(student, trainset=trainset, valset=batch_of_tasks)
-    pareto_frontier = new_prog.detailed_results.val_aggregate_scores
-    # pareto_frontier is a list of scores, one for each task in the batch.
+    candidate_scores = new_prog.detailed_results.val_aggregate_scores
+    # candidate_scores contains one aggregate validation score per candidate, not per task.
     ```
 
     Args:
@@ -319,6 +315,9 @@ class GEPA(Teleprompter):
         max_merge_invocations: The maximum number of merge invocations to perform. Default is 5.
         num_threads: The total number of threads available for candidate and example evaluation. Multi-proposal
             candidate evaluations share this budget. Optional.
+        timeout: Seconds after which a slow example may be started a second time while the first copy is still
+            running. Both copies can make LM calls. Set it to `0` to start each example only once, or raise it
+            for slow programs. Default is 120.
         failure_score: The score to assign to failed examples. Default is 0.0.
         perfect_score: The maximum score achievable by the metric. Default is 1.0. Used by GEPA
             to determine if all examples in a minibatch are perfect.
@@ -378,7 +377,8 @@ class GEPA(Teleprompter):
         The `auto` parameter provides preset configurations: "light" for quick experimentation, "medium" for
         balanced optimization, and "heavy" for thorough optimization.
 
-        Reflection Configuration: The `reflection_lm` parameter is required and should be a strong language model.
+        Reflection Configuration: Provide `reflection_lm` or a custom `instruction_proposer`.
+        When provided, `reflection_lm` should be a strong language model.
         GEPA performs best with models like `dspy.LM(model='gpt-5', temperature=1.0, max_tokens=32000)`.
         The reflection process analyzes failed examples to generate feedback for program improvement.
 
@@ -418,6 +418,7 @@ class GEPA(Teleprompter):
         max_merge_invocations: int | None = 5,
         # Evaluation configuration
         num_threads: int | None = None,
+        timeout: float = 120,
         failure_score: float = 0.0,
         perfect_score: float = 1.0,
         # Logging
@@ -475,6 +476,7 @@ class GEPA(Teleprompter):
 
         # Evaluation Configuration
         self.num_threads = num_threads
+        self.timeout = timeout
         self.failure_score = failure_score
         self.perfect_score = perfect_score
 
@@ -645,6 +647,7 @@ class GEPA(Teleprompter):
             custom_code_proposer=self.custom_code_proposer,
             warn_on_score_mismatch=self.warn_on_score_mismatch,
             reflection_minibatch_size=self.reflection_minibatch_size,
+            timeout=self.timeout,
         )
 
         # Seed candidate: instruction text per non-flex predictor, plus the current module_src of

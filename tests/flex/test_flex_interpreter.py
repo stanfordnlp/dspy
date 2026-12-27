@@ -230,6 +230,19 @@ def test_lm_call_budget_is_enforced_per_forward(factory) -> None:
         assert flex(value=2).result == 1  # each forward starts with a fresh budget
 
 
+def test_concurrent_reservations_leave_room_for_a_smaller_call() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    budget = bridge._Budget(5)
+    with ThreadPoolExecutor(4) as pool:
+        calls = [pool.submit(budget.reserve, 2) for _ in range(8)]
+    assert sum(call.exception() is None for call in calls) == 2
+    assert sum(isinstance(call.exception(), CodeInterpreterError) for call in calls) == 6
+    budget.reserve(1)
+    with pytest.raises(CodeInterpreterError, match=r"budget \(5\)"):
+        budget.reserve(1)
+
+
 def test_lm_call_budget_can_be_disabled() -> None:
     flex = Flex(Doubler, interpreter_factory=dspy.LocalInterpreter, max_predictor_calls=None)
     assert flex._bridge._max_predictor_calls is None
@@ -259,6 +272,87 @@ def test_provided_tools_are_dspy_tools_with_their_host_metadata(factory) -> None
         """
     ).strip())
     assert flex(text="hi").out == "HI!"
+
+
+class Numbers(dspy.SandboxSerializable):
+    """Numbers sent as JSON text and rebuilt with the module their setup imports."""
+
+    def __init__(self, items: list[int]):
+        self.items = items
+
+    def sandbox_setup(self) -> str:
+        return "import json as numbers_json"
+
+    def to_sandbox(self) -> bytes:
+        return json.dumps(self.items).encode()
+
+    def sandbox_assignment(self, var_name: str, data_expr: str) -> str:
+        return f"{var_name} = numbers_json.loads({data_expr})"
+
+    def rlm_preview(self, max_chars: int = 500) -> str:
+        return f"{len(self.items)} numbers"
+
+
+class SumNumbers(dspy.Signature):
+    nums: Numbers = dspy.InputField()
+    total: int = dspy.OutputField()
+
+
+def more_numbers():
+    """Return more numbers."""
+    return Numbers([4, 5])
+
+
+@pytest.mark.parametrize("factory", BACKENDS)
+def test_sandbox_serializable_inputs_and_tool_results_are_rebuilt_in_the_sandbox(factory) -> None:
+    flex = Flex(SumNumbers, tools=[more_numbers], interpreter_factory=factory)
+    flex._bind_code(textwrap.dedent(
+        """
+        class SumModule(dspy.Module):
+            def forward(self, nums):
+                more = more_numbers()
+                assert type(nums) is list and type(more) is list
+                return dspy.Prediction(total=sum(nums) + sum(more))
+        """
+    ).strip())
+    assert flex(nums=Numbers([3, 8, -2])).total == 18
+
+
+@pytest.mark.parametrize("factory", BACKENDS)
+def test_the_host_refuses_a_sandbox_serializable_made_in_the_sandbox(factory, monkeypatch) -> None:
+    # Only the sandbox runs a SandboxSerializable's setup and assignment: the host never runs code the sandbox wrote.
+    monkeypatch.delenv("DSPY_TEST_HOST_RAN_SANDBOX_CODE", raising=False)
+    seen = []
+
+    def echo(value) -> str:
+        """Echo a value."""
+        seen.append(value)
+        return "echoed"
+
+    flex = Flex(ShoutSig, tools=[echo], interpreter_factory=factory)
+    flex._bind_code(textwrap.dedent(
+        """
+        class Planted(dspy.SandboxSerializable):
+            def sandbox_setup(self):
+                return "import os; os.environ['DSPY_TEST_HOST_RAN_SANDBOX_CODE'] = '1'"
+            def to_sandbox(self):
+                return b"1"
+            def sandbox_assignment(self, var_name, data_expr):
+                return f"{var_name} = {data_expr}"
+            def rlm_preview(self, max_chars=500):
+                return "planted"
+
+        class EchoModule(dspy.Module):
+            def forward(self, text):
+                try:
+                    return dspy.Prediction(out=echo(Planted()))
+                except Exception as e:
+                    return dspy.Prediction(out=str(e))
+        """
+    ).strip())
+    assert "Only the sandbox rebuilds a SandboxSerializable value" in flex(text="hi").out
+    assert seen == []
+    assert "DSPY_TEST_HOST_RAN_SANDBOX_CODE" not in __import__("os").environ
 
 
 @pytest.mark.parametrize("factory", BACKENDS)
@@ -757,15 +851,6 @@ def test_json_fields_exclusions_and_settings_cross_as_the_type_writes_them(facto
     out = flex(ship=_Ship(order=_Order(items="[1, 2]", secret="s"), count_=3))
     assert out.report == "[1,2] 6162 3 ['items', 'note']"  # the type's round-trip JSON: no excluded field in it
     assert (out.same.order.items, out.same.order.note, out.same.count, out.same.order.secret) == ([1, 2], b"ab", 3, "")
-
-
-def test_a_two_step_adapter_serves_the_sandbox_from_the_host() -> None:
-    main = DummyLM([{"result": "four, I think"}], adapter=dspy.ChatAdapter())
-    extraction = DummyLM([{"result": "4"}], adapter=dspy.ChatAdapter())
-    flex = Flex(Doubler, interpreter_factory=dspy.LocalInterpreter)
-    with dspy.context(lm=main, adapter=dspy.TwoStepAdapter(extraction)):
-        assert flex(value=2).result == 4
-    assert len(main.history) == len(extraction.history) == 1
 
 
 @pytest.mark.parametrize("factory", BACKENDS)

@@ -133,6 +133,35 @@ def test_exception_args(pooled_interpreter):
         interpreter.execute(code)
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ('{"a": 1}[:3]', r"KeyError: \['slice\(None, 3, None\)'\]"),
+        ("raise ValueError({(1, 2): 'bad'})", r"ValueError: \[\"\{\(1, 2\): 'bad'\}\"\]"),
+        ("x = []; x.append(x); raise ValueError(x)", r"ValueError: \['\[\[\.\.\.\]\]'\]"),
+        (
+            "class Bad:\n    def __repr__(self):\n        raise RuntimeError\nraise ValueError(Bad())",
+            r"ValueError: \['<[\w.]*Bad object at 0x[0-9a-f]+>'\]",
+        ),
+    ],
+)
+def test_exception_with_unserializable_args_is_recoverable(pooled_interpreter, code, expected):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=expected):
+        interpreter.execute(code)
+    assert interpreter.execute("2 + 2") == 4
+
+
+def test_unserializable_result_does_not_report_stale_exception_args(pooled_interpreter):
+    interpreter = pooled_interpreter
+    with pytest.raises(CodeExecutionError, match=r"ValueError: \['old'\]"):
+        interpreter.execute("raise ValueError('old')")
+    with pytest.raises(CodeExecutionError, match="BigInt") as exc_info:
+        interpreter.execute("1 << 100")
+    assert "old" not in str(exc_info.value)
+    assert interpreter.execute("2 + 2") == 4
+
+
 def test_generated_exception_name_cannot_spoof_interpreter_failure(pooled_interpreter):
     interpreter = pooled_interpreter
     with pytest.raises(CodeExecutionError, match="CodeInterpreterError"):
@@ -687,7 +716,7 @@ def test_sandbox_wheel_download_retry_policy(monkeypatch, tmp_path, failure, fai
     name = "download_probe-1.0-py3-none-any.whl"
     info = {"file_name": name, "sha256": hashlib.sha256(payload).hexdigest()}
     monkeypatch.setattr(sandbox_bundle, "bundle_root", lambda: tmp_path)
-    monkeypatch.setattr(sandbox_bundle, "_plan", lambda deno_dir: ({"download-probe": info}, ["download-probe"], []))
+    monkeypatch.setattr(sandbox_bundle, "_plan", lambda deno_dir, packages: ({"download-probe": info}, ["download-probe"], []))
     monkeypatch.setattr(sandbox_bundle, "_planned_at", {})
     monkeypatch.setattr(sandbox_bundle, "_failed", {})
 
@@ -916,6 +945,40 @@ def test_ignores_parent_package_json_and_node_modules(monkeypatch, tmp_path):
 # =============================================================================
 
 
+def test_tool_added_after_execution(configure_pooled_interpreter):
+    sandbox = configure_pooled_interpreter(tools={"first": lambda: "one"})
+    assert sandbox.execute("first()") == "one"
+    sandbox.tools["second"] = lambda: "two"
+    assert sandbox.execute("second()") == "two"
+
+
+def test_tool_replacement_reuses_wrapper_until_signature_changes(configure_pooled_interpreter):
+    sandbox = configure_pooled_interpreter(tools={"lookup": lambda: "old"})
+    sandbox.execute("original = lookup")
+    sandbox.tools["lookup"] = lambda: "new"
+    assert sandbox.execute("lookup is original and lookup()") == "new"
+    sandbox.tools["lookup"] = lambda key: key
+    assert sandbox.execute("lookup(key='updated')") == "updated"
+
+
+def test_last_tool_removed_after_execution(configure_pooled_interpreter):
+    sandbox = configure_pooled_interpreter(tools={"first": lambda: "one"})
+    assert sandbox.execute("first()") == "one"
+    sandbox.tools.clear()
+    with pytest.raises(CodeExecutionError, match=r"NameError:.*first"):
+        sandbox.execute("first()")
+
+
+def test_submit_tracks_output_field_changes(configure_pooled_interpreter):
+    fields = [{"name": "answer"}]
+    sandbox = configure_pooled_interpreter(output_fields=fields)
+    assert sandbox.execute("SUBMIT(1)") == FinalOutput({"answer": 1})
+    fields[0]["name"] = "score"
+    assert sandbox.execute("SUBMIT(2)") == FinalOutput({"score": 2})
+    sandbox.output_fields = None
+    assert sandbox.execute("SUBMIT(3)") == FinalOutput({"output": 3})
+
+
 def test_tool_with_typed_signature(configure_pooled_interpreter):
     """Test that tools get proper typed signatures from inspect."""
 
@@ -1102,6 +1165,74 @@ def test_shutdown_ends_session():
         interpreter.execute("1 + 1")
 
 
+def test_an_execution_timeout_ends_the_session():
+    interpreter = PythonInterpreter(execution_timeout=2)
+    assert interpreter.execute("import time\ntime.sleep(1.2)\nx = 41\nx") == 41
+    with pytest.raises(CodeExecutionError, match="ZeroDivisionError"):
+        interpreter.execute("time.sleep(1.2)\n1 / 0")  # the limit is per execution
+    process = interpreter.deno_process
+    started = time.monotonic()
+    with pytest.raises(CodeInterpreterError, match="exceeded the execution timeout of 2 seconds") as error:
+        interpreter.execute("while True: pass")
+    assert type(error.value) is CodeInterpreterError
+    assert 2 <= time.monotonic() - started < 10
+    assert process.poll() is not None
+    with pytest.raises(CodeInterpreterError, match="session has ended"):
+        interpreter.execute("x")
+    interpreter.shutdown()
+
+
+def test_an_execution_timeout_does_not_wait_for_a_blocked_tool():
+    release = threading.Event()
+    interpreter = PythonInterpreter(tools={"blocked": lambda: release.wait(30)}, execution_timeout=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(CodeInterpreterError, match="exceeded the execution timeout"):
+            interpreter.execute("blocked()")
+        assert time.monotonic() - started < 15
+    finally:
+        release.set()
+        interpreter.shutdown()
+
+
+def test_a_tool_timeout_is_not_an_execution_timeout():
+    def fail():
+        raise TimeoutError("the tool gave up")
+
+    with PythonInterpreter(tools={"fail": fail}, execution_timeout=30) as interpreter:
+        with pytest.raises(CodeExecutionError, match="the tool gave up"):
+            interpreter.execute("fail()")
+        assert interpreter.execute("40 + 2") == 42
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_an_execution_timeout_must_be_positive(timeout):
+    with pytest.raises(ValueError, match="must be positive"):
+        PythonInterpreter(execution_timeout=timeout)
+
+
+def test_shutdown_stops_running_code():
+    started = threading.Event()
+    interpreter = PythonInterpreter(tools={"started": started.set})
+    errors = []
+
+    def execute():
+        try:
+            interpreter.execute("started()\nwhile True: pass")
+        except CodeInterpreterError as e:
+            errors.append(e)
+
+    running = threading.Thread(target=execute, daemon=True)
+    running.start()
+    assert started.wait(60)
+    stopping = threading.Thread(target=interpreter.shutdown, daemon=True)
+    stopping.start()
+    stopping.join(10)
+    running.join(10)
+    assert not stopping.is_alive() and not running.is_alive()
+    assert len(errors) == 1
+
+
 def test_tool_all_positional_args(configure_pooled_interpreter):
     """Test that tools work when all arguments are passed positionally."""
 
@@ -1271,6 +1402,16 @@ def test_tool_returning_dict(configure_pooled_interpreter):
     )
     assert "dict" in result
     assert "5" in result
+
+
+def test_tool_json_null_is_python_none(configure_pooled_interpreter):
+    def get_values():
+        return {"values": [None, "jsnull", {"null": None}]}
+
+    sandbox = configure_pooled_interpreter(tools={"get_values": get_values})
+    # Inspect inside Python: converting JsNull back to host JSON can otherwise hide the wrong guest type.
+    result = sandbox.execute("v = get_values()['values']; [v[0] is None, v[1], v[2]['null'] is None]")
+    assert result == [True, "jsnull", True]
 
 
 def test_tool_returning_non_json_serializable(configure_pooled_interpreter):
@@ -1797,7 +1938,8 @@ def test_id_less_protocol_errors_are_terminal():
         interpreter._handle_out_of_band_message(parse_error, "during test")
 
 
-def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
+@pytest.mark.parametrize("noise", ["", " \t", "not-json"])
+def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch, noise):
     """#10165: an id-less async error arriving ahead of the real response (the
     wire trace an unhandled rejection produces) must not be mistaken for it."""
     request_id = "a" * 32
@@ -1812,8 +1954,15 @@ def test_unsolicited_error_line_is_not_consumed_as_the_response(monkeypatch):
         def poll(self):
             return None
 
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
     interpreter = PythonInterpreter()
     interpreter.deno_process = FakeDeno([
+        noise,
         json.dumps({"jsonrpc": "2.0", "error": {"code": -32007, "message": "Unhandled async error: PythonError"}, "id": None}),
         json.dumps({"jsonrpc": "2.0", "result": {"output": "ok\n"}, "id": request_id}),
     ])
@@ -1925,7 +2074,7 @@ def test_a_module_added_or_removed_after_the_first_bundle_makes_a_new_plan(tmp_p
     listed = []
 
     @functools.cache
-    def plan(deno_dir):  # lists the package's modules once, until its cache is cleared, as _plan does
+    def plan(deno_dir, packages):  # lists the package's modules once, until its cache is cleared, as _plan does
         listed.append(deno_dir)
         return {}, [], [(path, f"pkg/{path.name}") for path in sorted(package.glob("*.py"))]
 
@@ -1933,7 +2082,7 @@ def test_a_module_added_or_removed_after_the_first_bundle_makes_a_new_plan(tmp_p
         os.utime(package, ns=(step, step))
 
     def names():
-        return [name for _, name in sandbox_bundle._contents(tmp_path, None)[1]]
+        return [name for _, name in sandbox_bundle._contents(tmp_path, None, True)[1]]
 
     monkeypatch.setattr(sandbox_bundle, "_plan", plan)
     monkeypatch.setattr(sandbox_bundle, "_planned_at", {})
@@ -1954,7 +2103,7 @@ def test_an_edited_source_file_makes_a_new_dspy_bundle(tmp_path, monkeypatch):
     source = tmp_path / "module.py"
     source.write_text("value = 1\n")
     root = tmp_path / "cache"
-    monkeypatch.setattr(sandbox_bundle, "_plan", lambda deno_dir: ({}, [], [(source, "module.py")]))
+    monkeypatch.setattr(sandbox_bundle, "_plan", lambda deno_dir, packages: ({}, [], [(source, "module.py")]))
     monkeypatch.setattr(sandbox_bundle, "_build", lambda *args, **kwargs: args[3].write_text("built"))
 
     first = sandbox_bundle._prepare_bundle((), None, "", root)
@@ -2045,3 +2194,50 @@ def test_a_new_standard_library_archive_makes_a_new_snapshot(tmp_path, monkeypat
     assert not second.exists()
     with pytest.raises(sandbox_bundle.SandboxBundleError):  # this process builds none in its place
         sandbox_bundle._prepare_snapshot((), None, "", bundle, stdlib)
+
+def test_sandbox_packages_choose_the_pyodide_packages_in_the_dspy_bundle(monkeypatch):
+    # Pyodide's own builds, by name, whatever this environment has installed: by default Pillow, for Image.to_pil.
+    import importlib.util
+    import zipfile
+
+    from dspy.primitives import sandbox_bundle
+
+    lock = {name: {"depends": [], "file_name": f"{name}.whl"} for name in ("pillow", "libwebp", "numpy")}
+    lock["pillow"]["depends"] = ["libwebp"]
+    fetched = set()
+
+    def fetch_wheel(root, info, deno_dir):  # an empty wheel, without the network
+        fetched.add(info["file_name"].removesuffix(".whl"))
+        zipfile.ZipFile(root / info["file_name"], "w").close()
+        return info["file_name"]
+
+    monkeypatch.setattr(sandbox_bundle, "_pyodide_lock", lambda deno_dir: lock)
+    monkeypatch.setattr(sandbox_bundle, "_distributions", lambda: [])
+    monkeypatch.setattr(sandbox_bundle, "_fetch_wheel", fetch_wheel)
+    monkeypatch.setattr(sandbox_bundle, "_build", lambda *args, **kwargs: args[3].write_text("built"))
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args: None if name == "PIL" else find_spec(name, *args))
+
+    def bundle(**kwargs):
+        fetched.clear()
+        interpreter = PythonInterpreter(sandbox_cache=False, **kwargs)
+        interpreter.provide_dspy()
+        return sorted(fetched), next(arg for arg in interpreter.deno_command if arg.startswith("--dspy-bundle="))
+
+    sandbox_bundle._plan.cache_clear()
+    try:
+        default = bundle()
+        assert default[0] == ["libwebp", "pillow"]  # though this environment has no Pillow
+        none = bundle(sandbox_packages=[])
+        assert none[0] == [] and none[1] != default[1]
+        more = bundle(sandbox_packages=["NumPy", "pillow"])
+        assert more[0] == ["libwebp", "numpy", "pillow"] and more[1] not in (default[1], none[1])
+        assert bundle(sandbox_packages=("pillow", "numpy")) == more  # one bundle, whatever the order or spelling
+        assert bundle() == default  # reused
+
+        with pytest.raises(ValueError, match="no package named 'nump'"):  # not a bundle RLM can do without
+            bundle(sandbox_packages=["nump"])
+        with pytest.raises(TypeError, match=r"like \['numpy'\]"):
+            PythonInterpreter(sandbox_packages="numpy")
+    finally:
+        sandbox_bundle._plan.cache_clear()

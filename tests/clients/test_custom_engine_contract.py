@@ -318,6 +318,26 @@ async def test_an_inherited_async_call_counts_as_a_coroutine_function(lm_class):
 # ─── saving and loading ───────────────────────────────────────────────
 
 
+class DictEcho(dict):
+    def complete(self, request):
+        return Echo(self["tag"]).complete(request)
+
+    def dump_state(self):
+        return dict(self)
+
+    @classmethod
+    def load_state(cls, state):
+        return cls(state)
+
+
+def test_dict_engine_is_not_decoded_again_after_loading():
+    lm = dspy.LM("custom/echo", engine=DictEcho(tag="saved"), cache=False)
+    state = json.loads(json.dumps(lm.dump_state()))
+    loaded = dspy.BaseLM.load_state(state, allow_custom_lm_class=True)
+    assert isinstance(loaded.engine, DictEcho)
+    assert loaded("hi") == ["echo:saved"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lm_class", [CustomLM, dspy.LM])
 @pytest.mark.parametrize("with_sync", [False, True])

@@ -21,15 +21,17 @@ def last_exception_args():
     if not sys.last_exc:
         return None
     args = sys.last_exc.args
+    # Raising here would crash the sandbox, so fall back until encoding succeeds.
     try:
-        return json.dumps({"ok": True, "args": args})
-    except TypeError:
-        # SyntaxError(object()) and similar must not kill the interpreter session.
-        # ok=False marks a repr fallback so SUBMIT does not treat it as structured output.
-        try:
-            return json.dumps({"ok": False, "args": [repr(arg) for arg in args]})
-        except Exception:
-            return json.dumps({"ok": False, "args": []})
+        return json.dumps(args, default=repr)
+    except Exception:
+        pass
+    try:
+        # Non-string dict keys and circular references bypass default=repr.
+        return json.dumps([repr(arg) for arg in args])
+    except Exception:
+        # A user-defined __repr__ can raise; object.__repr__ cannot.
+        return json.dumps([object.__repr__(arg) for arg in args])
 
 class _DSPyFinalOutput(BaseException):
     # Control-flow exception to signal completion (like StopIteration)
@@ -66,10 +68,10 @@ const makeToolWrapper = (toolName, parameters = []) => {
 
   return `
 import json
-from pyodide.ffi import run_sync, JsProxy
+from pyodide.ffi import run_sync
 def ${toolName}(${signature}):
     result = run_sync(_js_tool_call("${toolName}", json.dumps({"kwargs": {${kwargParts}}})))
-    parsed = result.to_py() if isinstance(result, JsProxy) else result
+    parsed = json.loads(result)
     if isinstance(parsed, dict) and parsed.get("${TOOL_BRIDGE_ERROR_KEY}"):
         raise RuntimeError(parsed.get("message", "Tool bridge error"))
     return parsed
@@ -79,8 +81,8 @@ def ${toolName}(${signature}):
 // Generate SUBMIT function with output field signature.
 // Outputs is an array of {name, type?} objects.
 const makeSubmitWrapper = (outputs) => {
-  if (!outputs || outputs.length === 0) {
-    // Fallback to single-arg SUBMIT if no outputs defined
+  if (!outputs) {
+    // Omitted output fields use single-arg SUBMIT; an explicit [] defines SUBMIT().
     return `
 def SUBMIT(output):
     raise _DSPyFinalOutput({"output": output})
@@ -342,34 +344,31 @@ async function toolCallBridge(name, argsJson) {
 
     // Expect JSON-RPC result or error with matching id
     if (response.id !== requestId) {
-      return {
+      return JSON.stringify({
         [TOOL_BRIDGE_ERROR_KEY]: true,
         message: `Tool bridge error for '${name}': Unexpected response: expected id ${requestId}, got ${response.id}`
-      };
+      });
     }
 
     if (response.error) {
       const errorType = response.error.data?.type || "ToolError";
       const errorMessage = response.error.message || "Tool call failed";
-      return {
+      return JSON.stringify({
         [TOOL_BRIDGE_ERROR_KEY]: true,
         message: `${errorType}: ${errorMessage}`
-      };
+      });
     }
 
-    // Deserialize result based on type
+    // Decode JSON in Python so null becomes None, not Pyodide's JsNull.
     const result = response.result;
-    if (result.type === "json") {
-      return JSON.parse(result.value);
-    }
-    return result.value;
+    return result.type === "json" ? result.value : JSON.stringify(result.value);
   } catch (error) {
     // Return a structured error payload so Python can raise with full context
     // without triggering a top-level unhandled rejection in Deno.
-    return {
+    return JSON.stringify({
       [TOOL_BRIDGE_ERROR_KEY]: true,
       message: `Tool bridge error for '${name}': ${error.message}`
-    };
+    });
   }
 }
 
@@ -392,6 +391,7 @@ os.environ[${JSON.stringify(key)}] = ${JSON.stringify(val)}
 }
 
 // Main loop using shared stdin reader
+let registeredToolNames = [];
 while (true) {
   const { value: line, done } = await stdinReader.next();
   if (done) break;
@@ -471,10 +471,13 @@ while (true) {
       }
     }
 
-    // Register SUBMIT with output signature
-    if (params.outputs) {
-      pyodide.runPython(makeSubmitWrapper(params.outputs));
+    for (const name of registeredToolNames) {
+      if (!toolNames.includes(name) && pyodide.globals.has(name)) pyodide.globals.delete(name);
     }
+    registeredToolNames = toolNames;
+
+    // Omitted outputs restore the default SUBMIT after a typed registration.
+    pyodide.runPython(makeSubmitWrapper(params.outputs));
 
     console.log(jsonrpcResult({
       tools: toolNames,
@@ -522,46 +525,20 @@ while (true) {
       // Handle SUBMIT's control-flow exception as a success result, not an error
       if (errorType === "_DSPyFinalOutput") {
         const last_exception_args = pyodide.globals.get("last_exception_args");
-        let payload = null;
-        try {
-          payload = JSON.parse(last_exception_args() || "null");
-        } catch (submitParseError) {
-          payload = null;
-        }
-        // A set (or other non-JSON value) cannot be a successful final output.
-        // Report a serialization error instead of stringifying the whole payload,
-        // which RLM then rejects after the interpreter claimed success.
-        if (!payload || payload.ok !== true || !Array.isArray(payload.args)) {
-          const fallback = payload && Array.isArray(payload.args) ? payload.args : [];
-          console.log(jsonrpcError(
-            JSONRPC_APP_ERRORS.TypeError,
-            "SUBMIT output is not JSON-serializable",
-            requestId,
-            { type: "TypeError", args: fallback },
-          ));
-          continue;
-        }
-        const answer = payload.args[0] ?? null;
+        const errorArgs = JSON.parse(last_exception_args()) || [];
+        const answer = errorArgs[0] || null;
         console.log(jsonrpcResult({ final: answer }, requestId));
         continue;
       }
 
-      // Pyodide SyntaxError is a Python exception and its args hold the
-      // message, filename, lineno, and source line. error.message is blank
-      // for that type, so skipping SyntaxError drops the only useful detail.
       let errorArgs = [];
-      try {
+      // Pyodide provides Python exception details, including SyntaxError,
+      // through sys.last_exc. JS errors have no error.type.
+      if (setupCompleted && error.type) {
         const last_exception_args = pyodide.globals.get("last_exception_args");
         // Regarding https://pyodide.org/en/stable/usage/type-conversions.html#type-translations-errors,
         // we do a additional `json.dumps` and `JSON.parse` on the values, to avoid the possible memory leak.
-        const rawArgs = last_exception_args();
-        const parsed = rawArgs ? JSON.parse(rawArgs) : null;
-        errorArgs = parsed && Array.isArray(parsed.args) ? parsed.args : [];
-        if (!Array.isArray(errorArgs)) errorArgs = [errorArgs];
-      } catch (argsError) {
-        // Serialization failure must not skip the error response. Deno exiting
-        // here leaves the interpreter session unusable for later execute() calls.
-        errorArgs = [];
+        errorArgs = JSON.parse(last_exception_args()) || [];
       }
 
       // Map error type to JSON-RPC error code

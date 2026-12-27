@@ -4,10 +4,11 @@ from typing import TYPE_CHECKING, Any, Optional, get_args, get_origin
 
 import pydantic
 
+# Load the package before any vendored submodule on concurrent first use.
+from dspy.lm15 import Response, TextPart  # isort: skip
 from dspy._vendor.lm15.serde import part_from_dict, part_to_dict
 from dspy._vendor.lm15.types import Part, _is_part
 from dspy.clients.base_lm import BaseLM
-from dspy.lm15 import Response, TextPart
 
 if TYPE_CHECKING:
     from dspy.signatures.signature import Signature
@@ -77,7 +78,12 @@ class Type(pydantic.BaseModel):
 
         return result
 
-    @pydantic.model_serializer()
+    @pydantic.model_serializer(mode="wrap")
+    def _serialize(self, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.SerializationInfo):
+        # A dump meant to be validated back (``round_trip``), like a user model's crossing a sandbox, keeps the fields;
+        # any other dump is the prompt rendering.
+        return handler(self) if info.round_trip else self.serialize_model()
+
     def serialize_model(self):
         formatted = self.format()
         if isinstance(formatted, list):

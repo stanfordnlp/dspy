@@ -466,6 +466,17 @@ def test_image_repr():
     assert '"data": "' in str(pil_image)
 
 
+def test_image_repr_distinguishes_urls_from_data_uris():
+    url = "https://example.org/base64/image.png"
+    image = dspy.Image(url)
+    assert repr(image) == f"Image(url='{url}')"
+    assert repr(image) in repr(dspy.Example(photo=image))
+
+    embedded = dspy.Image("data:image/png;base64,YWJj")
+    assert repr(embedded) == "Image(url=data:image/png;base64,<IMAGE_BASE_64_ENCODED(4)>)"
+    assert repr(dspy.Image("data:image/png;base64")) == "Image(url='data:...')"
+
+
 def test_image_constructor_supports_positional_source_and_url_keyword():
     source = "https://example.com/dog.jpg"
 
@@ -559,3 +570,16 @@ def test_from_path_missing_file():
 def test_unidentifiable_bytes_raise_value_error():
     with pytest.raises(ValueError, match="could not be identified as an image"):
         dspy.Image(b"not an image")
+
+
+def test_image_to_pil_decodes_embedded_images_only(monkeypatch):
+    image = dspy.Image(PILImage.new("RGB", (6, 4), (255, 0, 0)))
+    pil = image.to_pil()
+    assert pil.size == (6, 4) and pil.getpixel((0, 0)) == (255, 0, 0)
+    assert dspy.Image(pil).url == image.url  # dspy.Image(pil_image) goes the other way
+
+    with pytest.raises(ValueError, match="needs an embedded base64 image"):
+        dspy.Image("https://example.com/x.png").to_pil()
+    monkeypatch.setattr(dspy.adapters.types.image, "PIL_AVAILABLE", False)
+    with pytest.raises(ImportError, match="Pillow is required"):
+        image.to_pil()

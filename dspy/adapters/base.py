@@ -1,32 +1,81 @@
 import json
 import logging
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, get_origin
+from functools import lru_cache
+from typing import Any, get_args, get_origin
 
+# Initialize lm15 before its submodules when clients and adapters load concurrently.
+from dspy.lm15 import Message, Request, Response, TextPart  # isort: skip
 from dspy._vendor.lm15.providers.common import MEDIA_KINDS
-from dspy._vendor.lm15.types import Part, ToolResultPart, tool_result
+from dspy._vendor.lm15.serde import continuation_to_dict
+from dspy._vendor.lm15.types import Part, ToolResultPart
 from dspy.adapters.types import History, Type
 from dspy.adapters.types.base_type import CUSTOM_TYPE_START_IDENTIFIER, parts_from_text
 from dspy.adapters.types.citation import Citations
 from dspy.adapters.types.reasoning import Reasoning
-from dspy.adapters.types.tool import Tool, ToolCallResults, ToolCalls
+from dspy.adapters.types.tool import Tool, ToolCalls
 from dspy.adapters.utils import apply_output_field_defaults, serialize_for_json
 from dspy.clients.base_lm import BaseLM
 from dspy.clients.call_result import response_text
 from dspy.clients.capabilities import tool_result_media, with_capability_planning
 from dspy.clients.requests import build_request
 from dspy.dsp.utils.settings import settings
-from dspy.lm15 import Message, Request, Response, TextPart, ToolCallPart
-from dspy.signatures.field import InputField
 from dspy.signatures.signature import Signature
-from dspy.utils.callback import BaseCallback, with_callbacks
+from dspy.utils.callback import BaseCallback, _get_active_callbacks, with_callbacks
 from dspy.utils.exceptions import AdapterParseError
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_NATIVE_RESPONSE_TYPES = [Citations, Reasoning]
-_TOOL_CALL_RESULTS_SIGNATURE = Signature({"tool_call_results": (ToolCallResults, InputField())})
+_TEMPLATE_TYPES = (str, int, float, bool, Reasoning, History, Tool, list[Tool], ToolCalls)
+_OPTIONAL_SCALARS = (str | None, int | None, float | None, bool | None)
+
+
+def _template_key(adapter, signature):
+    """Snapshot the metadata optimizers can edit in place. Custom renderers may depend on other state."""
+    from dspy.adapters import ChatAdapter, JSONAdapter, XMLAdapter
+
+    if type(adapter) not in (ChatAdapter, JSONAdapter, XMLAdapter) or any(map(callable, vars(adapter).values())):
+        return None
+    fields = []
+    for name, field in signature.model_fields.items():
+        if field.metadata or not field.is_required():
+            return None
+        annotation = field.annotation
+        if annotation not in _TEMPLATE_TYPES:
+            if annotation not in _OPTIONAL_SCALARS:
+                return None
+            # Union equality ignores order, but the order is visible in the prompt.
+            annotation = get_args(annotation)
+        if any(type(value) not in (str, bool) for value in field.json_schema_extra.values()):
+            return None
+        fields.append((name, annotation, tuple(field.json_schema_extra.items())))
+    return signature.__doc__, tuple(fields)
+
+
+@lru_cache(maxsize=128)
+def _prompt_instructions(adapter_type, signature, key):
+    adapter = adapter_type()
+    return adapter.format_system_message(signature), adapter.user_message_output_requirements(signature)
+
+
+@lru_cache(maxsize=128)
+def _without_fields(signature, names, key):
+    fields = signature.fields
+    for name in names:
+        del fields[name]
+    return Signature(fields, signature.instructions)
+
+
+def _plan_signature(signature, name, fallback_name, key):
+    fields = deepcopy(signature.fields)
+    fields[name].json_schema_extra["__dspy_reasoning_field"] = name
+    return Signature({fallback_name if k == name else k: field for k, field in fields.items()}, signature.instructions)
+
+
+_cached_plan_signature = lru_cache(maxsize=128)(_plan_signature)
 
 
 @dataclass(frozen=True)
@@ -149,8 +198,12 @@ class Adapter:
                 if lm_kwargs.get("parallel_tool_calls") is not None:
                     lm_kwargs.setdefault("tool_choice", "auto")
 
-                signature = signature.delete(tool_call_output_field_name)
-                signature = signature.delete(tool_call_input_field_name)
+                key = _template_key(self, signature)
+                if key is not None and settings.send_stream is None and not _get_active_callbacks(self):
+                    signature = _without_fields(signature, (tool_call_output_field_name, tool_call_input_field_name), key)
+                else:
+                    signature = signature.delete(tool_call_output_field_name)
+                    signature = signature.delete(tool_call_input_field_name)
             elif tool_call_output_field_name:
                 for key in ("tools", "tool_choice", "parallel_tool_calls"):
                     lm_kwargs.pop(key, None)
@@ -165,14 +218,17 @@ class Adapter:
                 signature = field.annotation.adapt_to_native_lm_feature(signature, name, lm, lm_kwargs)
 
         # Only surviving default reasoning fields need the explicit plan fallback.
-        for name in signature.output_fields:
+        for name, field in signature.output_fields.items():
+            if field.annotation is not Reasoning:
+                continue
             fallback_name = Reasoning._fallback_field_name(original_signature, name)
             if fallback_name != name:
-                signature = signature.with_updated_fields(name, __dspy_reasoning_field=name)
-                signature = Signature(
-                    {fallback_name if key == name else key: field for key, field in signature.fields.items()},
-                    signature.instructions,
-                )
+                # Callbacks and stream listeners can retain or edit the derived signature.
+                key = _template_key(self, signature)
+                if key is not None and settings.send_stream is None and not _get_active_callbacks(self):
+                    signature = _cached_plan_signature(signature, name, fallback_name, key)
+                else:
+                    signature = _plan_signature(signature, name, fallback_name, key)
 
         return signature
 
@@ -230,7 +286,13 @@ class Adapter:
 
             if tool_calls:
                 value[tool_call_output_field_name] = ToolCalls.from_dict_list(
-                    [{"id": call.id, "name": call.name, "args": call.input} for call in tool_calls]
+                    [
+                        {
+                            "id": call.id, "name": call.name, "args": call.input,
+                            "continuation": [continuation_to_dict(state) for state in call.continuation],
+                        }
+                        for call in tool_calls
+                    ]
                 )
 
             # Custom types that read their value from the response itself.
@@ -362,15 +424,19 @@ class Adapter:
             demos = [remap(demo) for demo in demos]
             for name, field in signature.input_fields.items():
                 if field.annotation is History and name in inputs_copy:
-                    history = inputs_copy[name]
-                    inputs_copy[name] = history.model_copy(update={"messages": [remap(m) for m in history.messages]})
+                    inputs_copy[name] = inputs_copy[name]._remap_fields(fallback_names)
 
-        # If the signature and inputs have conversation history, we need to format the conversation history and
-        # remove the history field from the signature.
+        key = _template_key(self, signature)
         history_field_name = self._get_history_field_name(signature)
         if history_field_name:
-            # In order to format the conversation history, we need to remove the history field from the signature.
-            signature_without_history = signature.delete(history_field_name)
+            # A custom history renderer can retain or mutate the signature it receives.
+            if type(inputs_copy.get(history_field_name)) is not History:
+                key = None
+            signature_without_history = (
+                _without_fields(signature, (history_field_name,), key)
+                if key is not None
+                else signature.delete(history_field_name)
+            )
             conversation_history = self.format_conversation_history(
                 signature_without_history,
                 history_field_name,
@@ -378,10 +444,15 @@ class Adapter:
             )
 
         messages = []
-        system_message = self.format_system_message(signature)
+        if key is None:
+            system_message = self.format_system_message(signature)
+            request_args = {"main_request": True}
+        else:
+            system_message, reminder = _prompt_instructions(type(self), signature, key)
+            request_args = {"suffix": reminder}
         messages.extend(self.format_demos(signature, demos))
         content = self.format_user_message_content(
-            signature_without_history if history_field_name else signature, inputs_copy, main_request=True
+            signature_without_history if history_field_name else signature, inputs_copy, **request_args
         )
         if history_field_name:
             messages.extend(conversation_history)
@@ -501,20 +572,17 @@ class Adapter:
         Returns:
             A list of multiturn lm15 messages.
         """
+        if not demos:
+            return []
+        fields = signature.fields
         complete_demos = []
         incomplete_demos = []
 
         for demo in demos:
             # Check if all fields are present and not None
-            is_complete = all(k in demo and demo[k] is not None for k in signature.fields)
-
-            # Check if demo has at least one input and one output field
-            has_input = any(k in demo for k in signature.input_fields)
-            has_output = any(k in demo for k in signature.output_fields)
-
-            if is_complete:
+            if all(k in demo and demo[k] is not None for k in fields):
                 complete_demos.append(demo)
-            elif has_input and has_output:
+            elif any(k in demo for k in signature.input_fields) and any(k in demo for k in signature.output_fields):
                 # We only keep incomplete demos that have at least one input and one output field
                 incomplete_demos.append(demo)
 
@@ -575,78 +643,11 @@ class Adapter:
         Returns:
             A list of multiturn lm15 messages.
         """
-        conversation_history = inputs[history_field_name].messages if history_field_name in inputs else None
-
-        if conversation_history is None:
+        if history_field_name not in inputs:
             return []
 
-        messages = []
-        for message in conversation_history:
-            tool_call_field_name, tool_calls = _tool_calls_from_message(message)
-            tool_call_results = (
-                ToolCallResults.model_validate(tool_calls.tool_call_results)
-                if tool_calls is not None and tool_calls.tool_call_results is not None
-                else None
-            )
-
-            # Preserve the format reminder from the original request for prompt-cache reuse.
-            # Output-only events must not acquire a synthetic user message containing just the reminder.
-            user_content = self.format_user_message_content(
-                signature, message, main_request=any(name in message for name in signature.input_fields)
-            )
-            if user_content:
-                messages.append(user_message(user_content))
-
-            if self.use_native_function_calling and tool_calls is not None:
-                content_signature = signature
-                for name, field in signature.output_fields.items():
-                    if field.annotation == ToolCalls or message.get(name) is None:
-                        content_signature = content_signature.delete(name)
-
-                content = (
-                    self.format_assistant_message_content(content_signature, message)
-                    if content_signature.output_fields
-                    else ""
-                )
-
-                if tool_call_results is not None:
-                    tool_call_ids = [tool_call.id for tool_call in tool_calls.tool_calls]
-                    result_ids = [result.call_id for result in tool_call_results.tool_call_results]
-                    if tool_call_ids != result_ids or not all(tool_call_ids):
-                        tool_call_results = None
-
-                if content or tool_call_results is not None:
-                    parts = [TextPart(content)] if content else []
-                    if tool_call_results is not None:
-                        parts.extend(
-                            ToolCallPart(id=tool_call.id, name=tool_call.name, input=serialize_for_json(tool_call.args))
-                            for tool_call in tool_calls.tool_calls
-                        )
-                    messages.append(Message.assistant(parts))
-
-                if tool_call_results is not None:
-                    messages.append(Message.tool([
-                        tool_result(result.call_id, _tool_result_content(result.value), name=result.name)
-                        for result in tool_call_results.tool_call_results
-                    ]))
-                continue
-
-            assistant_values = message
-            if tool_call_field_name is not None and tool_call_results is not None:
-                assistant_values = dict(message)
-                assistant_values[tool_call_field_name] = tool_calls.model_copy(update={"tool_call_results": None})
-
-            assistant_content = self.format_assistant_message_content(signature, assistant_values)
-            if assistant_content:
-                messages.append(Message.assistant(assistant_content))
-            if tool_call_results is not None:
-                result_input = {"tool_call_results": tool_call_results}
-                content = self.format_user_message_content(_TOOL_CALL_RESULTS_SIGNATURE, result_input)
-                messages.append(user_message(content))
-
-        # Remove the history field from the inputs
+        messages = inputs[history_field_name].format(self, signature)
         del inputs[history_field_name]
-
         return messages
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
@@ -693,13 +694,6 @@ def _candidate_calls(lm: BaseLM, lm_kwargs: dict[str, Any], request: Request) ->
             if index and request.config.seed is not None:
                 candidate = replace(request, config=replace(request.config, seed=request.config.seed + index))
             yield candidate, {**options, "rollout_id": ("dspy.adapter.candidate", rollout_id, index)}
-
-
-def _tool_calls_from_message(message: dict[str, Any]) -> tuple[str | None, ToolCalls | None]:
-    for name, value in message.items():
-        if isinstance(value, ToolCalls) or (isinstance(value, dict) and "tool_calls" in value):
-            return name, ToolCalls.model_validate(value)
-    return None, None
 
 
 def _place_tool_result_media(request: Request, lm: BaseLM, lm_kwargs: dict[str, Any]) -> Request:

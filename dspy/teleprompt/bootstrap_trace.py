@@ -39,6 +39,7 @@ def bootstrap_trace_data(
     log_format_failures: bool = False,
     callback_metadata: dict[str, Any] | None = None,
     capture_crashes: bool = False,
+    timeout: float = 120,
 ) -> list[TraceData]:
     # Return a list of dicts with the following keys: example_ind, example, prediction, trace, and score
     # (if metric != None)
@@ -49,6 +50,7 @@ def bootstrap_trace_data(
         provide_traceback=False,  # TODO(check with team)
         max_errors=len(dataset) * 10,  # TODO(check with team)
         failure_score=failure_score,
+        timeout=timeout,
     )
 
     def wrapped_metric(example, prediction, trace=None):
