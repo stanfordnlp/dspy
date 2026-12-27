@@ -413,7 +413,8 @@ def test_anthropic_signed_and_redacted_thinking_replays_through_history(
 
 @pytest.mark.parametrize("storage", ["object", "json"])
 @pytest.mark.parametrize("thought_text", ["", "Gemini thought step"])
-def test_gemini_signatures_replay_on_thinking_text_and_tool_call_parts(monkeypatch, storage, thought_text):
+@pytest.mark.parametrize("tool_only", [False, True])
+def test_gemini_signatures_replay_on_thinking_text_and_tool_call_parts(monkeypatch, storage, thought_text, tool_only):
     import json
 
     from tests.clients.test_lm_engine_execution import DualResponse, native_transport
@@ -426,16 +427,18 @@ def test_gemini_signatures_replay_on_thinking_text_and_tool_call_parts(monkeypat
         history: dspy.History = dspy.InputField()
         tools: list[dspy.Tool] = dspy.InputField()
         reasoning: dspy.Reasoning = dspy.OutputField()
-        note: str | None = dspy.OutputField(default=None)
+        if not tool_only:
+            note: str | None = dspy.OutputField(default=None)
         tool_calls: dspy.ToolCalls = dspy.OutputField()
 
+    preamble = "Checking now." if tool_only else "[[ ## note ## ]]\nchecking\n\n[[ ## completed ## ]]"
     turn1 = DualResponse(status=200, body=json.dumps({
         "candidates": [{
             "content": {
                 "role": "model",
                 "parts": [
                     {"thought": True, "text": thought_text, "thoughtSignature": "sig_thought_1"},
-                    {"text": "[[ ## note ## ]]\nchecking\n\n[[ ## completed ## ]]", "thoughtSignature": "sig_text_1"},
+                    {"text": preamble, "thoughtSignature": "sig_text_1"},
                     {"functionCall": {"id": "call_1", "name": "lookup", "args": {"query": "dspy"}},
                      "thoughtSignature": "sig_tool_1"},
                 ],
@@ -478,7 +481,7 @@ def test_gemini_signatures_replay_on_thinking_text_and_tool_call_parts(monkeypat
     model_parts = wire2["contents"][1]["parts"]
     assert model_parts == [
         {"text": thought_text, "thought": True, "thoughtSignature": "sig_thought_1"},
-        {"text": "[[ ## note ## ]]\nchecking\n\n[[ ## completed ## ]]\n", "thoughtSignature": "sig_text_1"},
+        {"text": preamble if tool_only else preamble + "\n", "thoughtSignature": "sig_text_1"},
         {"functionCall": {"name": "lookup", "args": {"query": "dspy"}, "id": "call_1"},
          "thoughtSignature": "sig_tool_1"},
     ]

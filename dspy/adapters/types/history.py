@@ -268,10 +268,11 @@ def _text_parts_for_replay(
     if not text_parts_meta or not any(cont for _, cont in text_parts_meta):
         return (TextPart(formatted_content),) if formatted_content else ()
     if len(text_parts_meta) == 1:
-        _, cont = text_parts_meta[0]
-        if formatted_content:
-            return (TextPart(formatted_content, continuation=cont),)
-        return (TextPart("", continuation=cont),) if cont else ()
+        raw_text, cont = text_parts_meta[0]
+        # Native tool-only turns have no output field for the signed preamble.
+        if not formatted_content and formatted_text_meta == "":
+            return (TextPart(raw_text, continuation=cont),)
+        return (TextPart(formatted_content, continuation=cont),)
     if formatted_text_meta is None or formatted_content == formatted_text_meta:
         return tuple(TextPart(raw_text, continuation=cont) for raw_text, cont in text_parts_meta if raw_text or cont)
     first_cont = next((cont for _, cont in text_parts_meta if cont), ())
