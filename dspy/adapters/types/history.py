@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict, deque
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -8,7 +9,7 @@ from pydantic_core import PydanticSerializationError
 
 if TYPE_CHECKING:
     from dspy.adapters.base import Adapter
-    from dspy.adapters.types.tool import ToolCalls
+    from dspy.adapters.types.tool import ToolCallResults, ToolCalls
     from dspy.lm15 import Message
     from dspy.signatures.signature import Signature
 
@@ -22,6 +23,15 @@ def _results_signature():
 
 
 _cached_results_signature = lru_cache(maxsize=1)(_results_signature)
+
+
+def _sort_results(tool_calls: ToolCalls, results: ToolCallResults) -> ToolCallResults:
+    """Sort tool results into the order of their calls: each call takes the next result with its ID."""
+    waiting = defaultdict(deque)
+    for result in results.tool_call_results:
+        waiting[result.call_id].append(result)
+    ordered = [waiting[call.id].popleft() for call in tool_calls.tool_calls]
+    return results.model_copy(update={"tool_call_results": ordered})
 
 
 class History(pydantic.BaseModel):
@@ -132,6 +142,14 @@ class History(pydantic.BaseModel):
                 if tool_calls is not None and tool_calls.tool_call_results is not None
                 else None
             )
+            if tool_call_results is not None:
+                tool_call_ids = [tool_call.id for tool_call in tool_calls.tool_calls]
+                result_ids = [result.call_id for result in tool_call_results.tool_call_results]
+                if tool_call_ids != result_ids and Counter(tool_call_ids) == Counter(result_ids):
+                    # Tools that ran in parallel can finish in any order. If an ID is missing, keep the recorded order.
+                    tool_call_results = _sort_results(tool_calls, tool_call_results)
+                    tool_calls = tool_calls.model_copy(update={"tool_call_results": tool_call_results})
+                    message = {**message, tool_call_field_name: tool_calls}
 
             # Retain the original reminder for cache-prefix reuse, but not on output-only events.
             user_content = adapter.format_user_message_content(
@@ -153,7 +171,6 @@ class History(pydantic.BaseModel):
                 )
 
                 if tool_call_results is not None:
-                    tool_call_ids = [tool_call.id for tool_call in tool_calls.tool_calls]
                     result_ids = [result.call_id for result in tool_call_results.tool_call_results]
                     if tool_call_ids != result_ids or not all(tool_call_ids):
                         tool_call_results = None
