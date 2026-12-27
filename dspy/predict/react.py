@@ -142,7 +142,8 @@ class ReAct(Module):
             if name in input_args:
                 resolved[name] = input_args[name]
             elif callable(field.default_factory):
-                resolved[name] = field.default_factory()
+                takes_data = getattr(field, "_default_factory_takes_validated_data", False)
+                resolved[name] = field.default_factory(resolved) if takes_data else field.default_factory()
             elif field.default is not None and repr(field.default) != "PydanticUndefined":
                 resolved[name] = field.default
         return resolved
