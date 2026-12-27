@@ -105,13 +105,14 @@ class LocalInterpreter:
             return
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("local_interpreter_worker.py"))],
+                [sys.executable, "-I", "-X", "utf8", str(Path(__file__).with_name("local_interpreter_worker.py"))],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
                 start_new_session=os.name == "posix",
                 text=True,
+                encoding="utf-8",
             )
         except OSError as exc:
             raise CodeInterpreterError(f"Unable to start Python worker: {exc}") from exc

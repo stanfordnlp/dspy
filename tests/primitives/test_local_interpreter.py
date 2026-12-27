@@ -362,3 +362,9 @@ class AddModule(dspy.Module):
     program._bind_code(module_src)
     with dspy.context(lm=DummyLM([{"result": 42}])):
         assert program(value=20).result == 42
+
+
+def test_local_interpreter_unicode_stdout():
+    with dspy.LocalInterpreter() as interp:
+        out = interp.execute("print(s)", variables={"s": "\u2612\u2014\u2264"})
+        assert out.strip() == "\u2612\u2014\u2264"
