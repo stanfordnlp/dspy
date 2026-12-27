@@ -27,6 +27,24 @@ as `dspy.Evaluate(num_threads=...)`, need one for each call in flight.
 `factory` must return interchangeable interpreters, because the pool calls it before the interpreter is needed. A
 factory whose interpreters depend on when it is called, for example on the current input, should not be pooled.
 
+## Reusing interpreters
+
+Starting a sandbox takes over a second of CPU-bound work, so calls that run back to back or in many threads spend
+most of their time starting sandboxes, even with a pool. With `reuse=True`, a `PythonInterpreter` that a call shuts
+down is reset and returned to the pool instead, and the next call gets it without a start:
+
+```python
+pool = dspy.InterpreterPool(reuse=True)
+dspy.configure(interpreter_factory=pool)  # every RLM and Flex call reuses the pool's interpreters
+```
+
+The reset undoes what a call usually leaves behind: global names, module and class attributes, builtins, `sys.argv`,
+`sys.path`, environment variables, the working directory, dspy settings, logger levels, files under `/tmp`, and tools
+(see the API reference below for the full list). It does not undo everything a fresh sandbox would, such as changes
+inside module-level lists and dicts or to modules a previous call imported first, so use it for calls that may
+share a sandbox, not to separate code you don't trust. The pool keeps every interpreter it gets back, as many as
+were in use at once, until it is closed.
+
 <!-- START_API_REF -->
 ::: dspy.InterpreterPool
     handler: python
