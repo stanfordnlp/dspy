@@ -17,6 +17,19 @@ from dspy.utils.json_utils import dumps
 logger = logging.getLogger(__name__)
 
 
+def _json_safe(value):
+    transformed = _transform_value(value)
+    if isinstance(transformed, dict):
+        return {k: _json_safe(v) for k, v in transformed.items()}
+    if isinstance(transformed, (list, tuple)):
+        return [_json_safe(v) for v in transformed]
+    try:
+        dumps(transformed)
+        return transformed
+    except TypeError:
+        return repr(transformed)
+
+
 def _transform_value(value):
     if isinstance(value, type) and issubclass(value, pydantic.BaseModel):
         return value.model_json_schema()
@@ -32,7 +45,7 @@ def _transform_value(value):
         self_obj = getattr(value, "__self__", None)
         self_state = None
         if self_obj is not None:
-            self_state = _transform_value(vars(self_obj)) if hasattr(self_obj, "__dict__") else repr(self_obj)
+            self_state = _json_safe(vars(self_obj)) if hasattr(self_obj, "__dict__") else repr(self_obj)
         try:
             src = f"<callable_source:{inspect.getsource(value)}>"
         except (TypeError, OSError):
