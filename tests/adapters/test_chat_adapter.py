@@ -1513,6 +1513,18 @@ def test_tool_history_pairs_results_with_calls_in_any_order(native, annotation, 
     assert messages([in_order[index] for index in finished]) == expected
 
 
+def test_tool_history_keeps_the_recorded_order_if_an_id_is_missing():
+    calls = [dspy.ToolCalls.ToolCall(id=id, name="weather", args={}) for id in "abc"]
+    results = dspy.ToolCallResults.from_tool_calls_and_values(calls, ["2 C", "15 C", "19 C"])
+    results.tool_call_results[0].call_id = None
+    history = dspy.History(messages=[{"tool_calls": dspy.ToolCalls(tool_calls=calls, tool_call_results=results)}])
+
+    signature = dspy.Signature("history: dspy.History -> tool_calls: dspy.ToolCalls")
+    text = history.format(dspy.ChatAdapter(use_native_function_calling=False), signature)[-1].text
+
+    assert text.index("2 C") < text.index("15 C") < text.index("19 C")
+
+
 def test_chat_adapter_format_exact_messages_with_non_native_tool_history():
     def search(query: str) -> str:
         return query

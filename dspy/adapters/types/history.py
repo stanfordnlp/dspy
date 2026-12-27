@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -30,8 +30,7 @@ def _sort_results(tool_calls: ToolCalls, results: ToolCallResults) -> ToolCallRe
     waiting = defaultdict(deque)
     for result in results.tool_call_results:
         waiting[result.call_id].append(result)
-    ordered = [waiting[call.id].popleft() for call in tool_calls.tool_calls if waiting[call.id]]
-    ordered.extend(result for unmatched in waiting.values() for result in unmatched)
+    ordered = [waiting[call.id].popleft() for call in tool_calls.tool_calls]
     return results.model_copy(update={"tool_call_results": ordered})
 
 
@@ -145,8 +144,9 @@ class History(pydantic.BaseModel):
             )
             if tool_call_results is not None:
                 tool_call_ids = [tool_call.id for tool_call in tool_calls.tool_calls]
-                if tool_call_ids != [result.call_id for result in tool_call_results.tool_call_results]:
-                    # Tools that ran in parallel can finish in any order.
+                result_ids = [result.call_id for result in tool_call_results.tool_call_results]
+                if tool_call_ids != result_ids and Counter(tool_call_ids) == Counter(result_ids):
+                    # Tools that ran in parallel can finish in any order. If an ID is missing, keep the recorded order.
                     tool_call_results = _sort_results(tool_calls, tool_call_results)
                     tool_calls = tool_calls.model_copy(update={"tool_call_results": tool_call_results})
                     message = {**message, tool_call_field_name: tool_calls}
