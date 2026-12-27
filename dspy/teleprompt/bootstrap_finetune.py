@@ -191,7 +191,11 @@ class BootstrapFinetune(FinetuneTeleprompter):
         for item in trace_data:
             for trace_pred_ind, (trace_pred, _, _) in enumerate(item["trace"]):
                 if target_pred_name is not None and pred_id_to_name is not None:
-                    matched = pred_id_to_name.get(id(trace_pred)) == target_pred_name
+                    trace_pred_name = pred_id_to_name.get(id(trace_pred))
+                    if trace_pred_name is not None:
+                        matched = trace_pred_name == target_pred_name
+                    else:
+                        matched = pred_ind is None or trace_pred_ind == pred_ind
                 else:
                     matched = pred_ind is None or trace_pred_ind == pred_ind
                 if matched:
