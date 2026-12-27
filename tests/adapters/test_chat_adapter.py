@@ -1472,6 +1472,47 @@ def test_chat_adapter_native_tool_history_skips_unmatched_tool_calls(tool_call_i
     assert "I should search." in messages[2]["content"]
 
 
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("annotation", [dspy.ToolCalls, dspy.ToolCalls | None])
+@pytest.mark.parametrize("ids", [("a", "b", "c"), ("a", "a", "b")])  # an ID can repeat: its results keep their order
+def test_tool_history_pairs_results_with_calls_in_any_order(native, annotation, ids):
+    def weather(city: str) -> str:
+        return city
+
+    class WeatherSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        history: dspy.History = dspy.InputField()
+        tools: list[dspy.Tool] = dspy.InputField()
+        tool_calls: annotation = dspy.OutputField()
+
+    calls = [
+        dspy.ToolCalls.ToolCall(id=id, name="weather", args={"city": city})
+        for id, city in zip(ids, ["Oslo", "Rome", "Lima"], strict=True)
+    ]
+    in_order = dspy.ToolCallResults.from_tool_calls_and_values(calls, ["2 C", "15 C", "19 C"]).tool_call_results
+
+    def messages(results):
+        results = dspy.ToolCallResults(tool_call_results=results)
+        tool_calls = dspy.ToolCalls(tool_calls=calls, tool_call_results=results)
+        formatted, _ = format_messages_and_lm_kwargs(
+            dspy.ChatAdapter(use_native_function_calling=native),
+            WeatherSignature,
+            [],
+            {
+                "question": "Which is warmest?",
+                "history": dspy.History(messages=[{"question": "Weather?", "tool_calls": tool_calls}]),
+                "tools": [dspy.Tool(weather)],
+            },
+            lm=capability_lm(function_calling=True),
+        )
+        assert tool_calls.tool_call_results == results  # the history itself stays as recorded
+        return formatted
+
+    expected = messages(in_order)
+    assert all(value in str(expected) for value in ("Oslo", "2 C", "15 C", "19 C"))
+    assert messages([in_order[2], *in_order[:2]]) == expected
+
+
 def test_chat_adapter_format_exact_messages_with_non_native_tool_history():
     def search(query: str) -> str:
         return query
