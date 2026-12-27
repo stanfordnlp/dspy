@@ -107,14 +107,9 @@ class ReAct(Module):
     def _make_react_signature(self) -> type[Signature]:
         fields = {}
         for name, field in self.signature.input_fields.items():
-            field_kwargs: dict[str, Any] = {"desc": field.json_schema_extra.get("desc")}
-            if callable(field.default_factory):
-                field_kwargs["default_factory"] = field.default_factory
-            elif field.default is not None and repr(field.default) != "PydanticUndefined":
-                field_kwargs["default"] = field.default
             fields[name] = (
                 _optional_annotation(field.annotation),
-                dspy.InputField(**field_kwargs),
+                dspy.InputField(desc=field.json_schema_extra.get("desc")),
             )
 
         fields["history"] = (dspy.History, dspy.InputField())
@@ -141,10 +136,21 @@ class ReAct(Module):
 
         return dspy.Signature(fields, instructions)
 
+    def _resolve_initial_inputs(self, input_args: dict[str, Any]) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        for name, field in self.signature.input_fields.items():
+            if name in input_args:
+                resolved[name] = input_args[name]
+            elif callable(field.default_factory):
+                resolved[name] = field.default_factory()
+            elif field.default is not None and repr(field.default) != "PydanticUndefined":
+                resolved[name] = field.default
+        return resolved
+
     def forward(self, **input_args):
         max_iters = input_args.pop("max_iters", self.max_iters)
         history = _coerce_history(input_args.pop("history", None))
-        pending_inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
+        pending_inputs = self._resolve_initial_inputs(input_args)
 
         break_reason = "max_iters"
         for turn_index in range(max_iters):
@@ -185,7 +191,7 @@ class ReAct(Module):
     async def aforward(self, **input_args):
         max_iters = input_args.pop("max_iters", self.max_iters)
         history = _coerce_history(input_args.pop("history", None))
-        pending_inputs = {name: input_args[name] for name in self.signature.input_fields if name in input_args}
+        pending_inputs = self._resolve_initial_inputs(input_args)
 
         break_reason = "max_iters"
         for turn_index in range(max_iters):
