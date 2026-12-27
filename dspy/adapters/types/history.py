@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import defaultdict, deque
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -25,14 +25,13 @@ def _results_signature():
 _cached_results_signature = lru_cache(maxsize=1)(_results_signature)
 
 
-def _reordered(tool_calls: ToolCalls, results: ToolCallResults) -> ToolCallResults | None:
-    """The results in the order of the calls they answer by ID, if they finished in another one. ``None`` if they are in
-    order, or if their IDs are not those of the calls."""
-    ids = [tool_call.id for tool_call in tool_calls.tool_calls]
-    result_ids = [result.call_id for result in results.tool_call_results]
-    if ids == result_ids or Counter(ids) != Counter(result_ids):
-        return None
-    ordered = sorted(results.tool_call_results, key=lambda result: ids.index(result.call_id))
+def _sort_results(tool_calls: ToolCalls, results: ToolCallResults) -> ToolCallResults:
+    """Sort tool results into the order of their calls: each call takes the next result with its ID."""
+    waiting = defaultdict(deque)
+    for result in results.tool_call_results:
+        waiting[result.call_id].append(result)
+    ordered = [waiting[call.id].popleft() for call in tool_calls.tool_calls if waiting[call.id]]
+    ordered.extend(result for unmatched in waiting.values() for result in unmatched)
     return results.model_copy(update={"tool_call_results": ordered})
 
 
@@ -144,9 +143,13 @@ class History(pydantic.BaseModel):
                 if tool_calls is not None and tool_calls.tool_call_results is not None
                 else None
             )
-            if tool_call_results is not None and (ordered := _reordered(tool_calls, tool_call_results)) is not None:
-                tool_call_results = ordered
-                message = {**message, tool_call_field_name: tool_calls.model_copy(update={"tool_call_results": ordered})}
+            if tool_call_results is not None:
+                tool_call_ids = [tool_call.id for tool_call in tool_calls.tool_calls]
+                if tool_call_ids != [result.call_id for result in tool_call_results.tool_call_results]:
+                    # Tools that ran in parallel can finish in any order.
+                    tool_call_results = _sort_results(tool_calls, tool_call_results)
+                    tool_calls = tool_calls.model_copy(update={"tool_call_results": tool_call_results})
+                    message = {**message, tool_call_field_name: tool_calls}
 
             # Retain the original reminder for cache-prefix reuse, but not on output-only events.
             user_content = adapter.format_user_message_content(
@@ -168,7 +171,6 @@ class History(pydantic.BaseModel):
                 )
 
                 if tool_call_results is not None:
-                    tool_call_ids = [tool_call.id for tool_call in tool_calls.tool_calls]
                     result_ids = [result.call_id for result in tool_call_results.tool_call_results]
                     if tool_call_ids != result_ids or not all(tool_call_ids):
                         tool_call_results = None

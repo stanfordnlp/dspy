@@ -1474,8 +1474,8 @@ def test_chat_adapter_native_tool_history_skips_unmatched_tool_calls(tool_call_i
 
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("annotation", [dspy.ToolCalls, dspy.ToolCalls | None])
-@pytest.mark.parametrize("ids", [("a", "b", "c"), ("a", "a", "b")])  # an ID can repeat: its results keep their order
-def test_tool_history_pairs_results_with_calls_in_any_order(native, annotation, ids):
+@pytest.mark.parametrize("ids, finished", [("abc", (2, 0, 1)), ("aba", (1, 0, 2))])
+def test_tool_history_pairs_results_with_calls_in_any_order(native, annotation, ids, finished):
     def weather(city: str) -> str:
         return city
 
@@ -1510,7 +1510,7 @@ def test_tool_history_pairs_results_with_calls_in_any_order(native, annotation, 
 
     expected = messages(in_order)
     assert all(value in str(expected) for value in ("Oslo", "2 C", "15 C", "19 C"))
-    assert messages([in_order[2], *in_order[:2]]) == expected
+    assert messages([in_order[index] for index in finished]) == expected
 
 
 def test_chat_adapter_format_exact_messages_with_non_native_tool_history():
