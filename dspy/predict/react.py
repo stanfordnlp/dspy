@@ -107,9 +107,14 @@ class ReAct(Module):
     def _make_react_signature(self) -> type[Signature]:
         fields = {}
         for name, field in self.signature.input_fields.items():
+            field_kwargs: dict[str, Any] = {"desc": field.json_schema_extra.get("desc")}
+            if callable(field.default_factory):
+                field_kwargs["default_factory"] = field.default_factory
+            elif field.default is not None and repr(field.default) != "PydanticUndefined":
+                field_kwargs["default"] = field.default
             fields[name] = (
                 _optional_annotation(field.annotation),
-                dspy.InputField(desc=field.json_schema_extra.get("desc")),
+                dspy.InputField(**field_kwargs),
             )
 
         fields["history"] = (dspy.History, dspy.InputField())
