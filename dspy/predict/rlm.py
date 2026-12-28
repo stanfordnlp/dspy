@@ -32,7 +32,7 @@ from dspy.adapters.base import Prompt, _tool_result_content
 from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.adapters.types.tool import Tool
-from dspy.adapters.utils import parse_value, translate_field_type
+from dspy.adapters.utils import get_annotation_name, parse_value, translate_field_type
 from dspy.clients.requests import build_request
 from dspy.lm15 import Message, TextPart
 from dspy.primitives.code_interpreter import (
@@ -551,6 +551,36 @@ class RLM(Module):
     # Signature Building
     # =========================================================================
 
+    def _format_output_fields(self) -> str:
+        """Format output fields with their type notes, descriptions, constraints, and custom type descriptions."""
+        lines = []
+        for name, field in self.signature.output_fields.items():
+            line = f"- {translate_field_type(name, field)}"
+            extra = field.json_schema_extra or {}
+            raw_desc = extra.get("desc", "")
+            desc = raw_desc if isinstance(raw_desc, str) and raw_desc and raw_desc != f"${{{name}}}" else ""
+            constraints = extra.get("constraints", "")
+
+            details = []
+            if desc:
+                details.append(f"Description: {desc}")
+            for custom_type in Type.extract_custom_type_from_annotation(field.rebuild_annotation()):
+                if custom_type.description():
+                    details.append(
+                        f"Type description of {get_annotation_name(custom_type)}: {custom_type.description()}"
+                    )
+            if constraints:
+                details.append(f"Constraints: {constraints}")
+
+            if details:
+                if desc and len(details) == 1 and "\n" not in desc and "# note:" not in line:
+                    line = f"{line}: {desc}"
+                else:
+                    indented = "\n".join(f"  {subline}" for detail in details for subline in detail.splitlines())
+                    line = f"{line}\n{indented}"
+            lines.append(line)
+        return "\n".join(lines)
+
     def _build_signatures(self) -> tuple[Signature, Signature]:
         """Build the action and extract signatures from templates."""
         inputs_str = ", ".join(f"`{n}`" for n in self.signature.input_fields)
@@ -558,7 +588,7 @@ class RLM(Module):
         # Simple names for SUBMIT() examples
         final_output_names = ", ".join(self.signature.output_fields.keys())
 
-        output_fields = "\n".join(f"- {translate_field_type(n, f)}" for n, f in self.signature.output_fields.items())
+        output_fields = self._format_output_fields()
 
         # Include original signature instructions (docstring) if present
         task_instructions = f"{self.signature.instructions}\n\n" if self.signature.instructions else ""
