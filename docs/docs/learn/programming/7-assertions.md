@@ -1,6 +1,6 @@
 # DSPy Assertions 
 
-!!! warning "Assertions are deprecated and NOT supported. Please use the `dspy.Refine` module instead. (or dspy.Suggest)."
+!!! warning "Assertions are deprecated and NOT supported. Please use the `dspy.Refine` module instead."
 
 The content below is deprecated, and is scheduled to be removed.
 
