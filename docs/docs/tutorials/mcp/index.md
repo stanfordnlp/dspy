@@ -444,3 +444,5 @@ which visualizes every step happening inside `dspy.ReAct`!
 In this guide, we built an airline service agent that utilizes a custom MCP server and the `dspy.ReAct` module. In the context
 of MCP support, DSPy provides a simple interface for interacting with MCP tools, giving you the flexibility to implement
 any functionality you need.
+
+For a remote **Streamable HTTP** MCP example featuring strict HTTPS validation, fail-closed tool partitioning, credential isolation, and deterministic offline tests, see [Fail-Closed Streamable HTTP MCP with DSPy](streamable_http_battle_training.md).
