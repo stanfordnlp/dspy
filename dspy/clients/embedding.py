@@ -109,7 +109,10 @@ class Embedder:
         if not all(isinstance(inp, str) for inp in inputs):
             raise ValueError("All inputs must be strings.")
 
-        batch_size = batch_size or self.batch_size
+        # Validate after resolving the override so a valid per-call size can replace an invalid default.
+        batch_size = self.batch_size if batch_size is None else batch_size
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive.")
         caching = caching if caching is not None else self.caching
         merged_kwargs = {**self.default_kwargs, **kwargs}
         if isinstance(self.model, str):
