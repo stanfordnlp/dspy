@@ -1206,6 +1206,72 @@ class TestRLMDynamicSignature:
         assert "key_facts" in extract_sig.output_fields
         assert "confidence" in extract_sig.output_fields
 
+    def test_action_signature_includes_output_field_descriptions(self):
+        """Test action signature includes OutputField desc, constraints, and custom type descriptions."""
+        import dspy
+
+        class DetailedOutputSig(dspy.Signature):
+            """Analyze the document."""
+
+            document: str = dspy.InputField(desc="Source document")
+            summary: str = dspy.OutputField(desc="A concise one-sentence summary.")
+            rationale: str = dspy.OutputField(description="Brief justification for the summary.")
+            plain: str = dspy.OutputField()
+            score: int = dspy.OutputField(desc="Confidence from 0 to 10.", ge=0, le=10)
+            notes: str = dspy.OutputField(desc="Bullet list:\n- item 1\n- item 2")
+            script: dspy.Code = dspy.OutputField(desc="Helper script.")
+
+        rlm = RLM(DetailedOutputSig)
+        instructions = rlm.generate_action.signature.instructions
+
+        assert "- {summary}: A concise one-sentence summary." in instructions
+        assert "- {rationale}: Brief justification for the summary." in instructions
+        assert "- {plain}\n" in instructions
+        assert "${plain}" not in instructions
+        assert (
+            "- {score}        # note: the value you produce must be a single int value\n"
+            "  Description: Confidence from 0 to 10.\n"
+            "  Constraints: greater than or equal to: 0, less than or equal to: 10"
+        ) in instructions
+        assert (
+            "- {notes}\n"
+            "  Description: Bullet list:\n"
+            "  - item 1\n"
+            "  - item 2"
+        ) in instructions
+        assert "- {script}\n  Description: Helper script.\n  Type description of Code:" in instructions
+
+    def test_output_field_descriptions_sent_in_initial_system_prompt(self):
+        """Test OutputField descriptions are sent in the system prompt on the first RLM iteration."""
+        import dspy
+
+        class DescribedSig(dspy.Signature):
+            """Extract the target value."""
+
+            query: str = dspy.InputField()
+            answer: str = dspy.OutputField(desc="Return only the normalized ISO-8601 date.")
+
+        class StopLMCall(BaseException):
+            pass
+
+        class CapturingEngine:
+            def __init__(self):
+                self.request = None
+
+            def complete(self, request):
+                self.request = request
+                raise StopLMCall
+
+        engine = CapturingEngine()
+        lm = dspy.LM("test-model", engine=engine, cache=False)
+
+        rlm = RLM(DescribedSig, interpreter_factory=lambda: MockInterpreter([]))
+        with pytest.raises(StopLMCall), dspy.context(lm=lm):
+            rlm(query="When did it launch?")
+
+        assert engine.request is not None
+        assert "Return only the normalized ISO-8601 date." in engine.request.system
+
 
 # ============================================================================
 # Integration Tests: PythonInterpreter (require Deno)
