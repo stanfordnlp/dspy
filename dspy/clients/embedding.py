@@ -242,12 +242,17 @@ def _embedding_client(model, kwargs, asynchronous=False):
 
 def _response_embeddings(response):
     # The SDK decodes its default base64 response, but an explicit encoding_format="base64" is left encoded.
-    return [
-        np.frombuffer(base64.b64decode(data.embedding), dtype="<f4").tolist()
-        if isinstance(data.embedding, str)
-        else data.embedding
-        for data in sorted(response.data, key=lambda data: data.index)
-    ]
+    # Return the float32 array that `Embedder._postprocess` would build: caching an ndarray instead of nested
+    # Python floats makes cache hits a memcpy rather than a deep copy of every float.
+    return np.asarray(
+        [
+            np.frombuffer(base64.b64decode(data.embedding), dtype="<f4")
+            if isinstance(data.embedding, str)
+            else data.embedding
+            for data in sorted(response.data, key=lambda data: data.index)
+        ],
+        dtype=np.float32,
+    )
 
 
 # Preserve these names and the caching argument: both are part of persisted
@@ -259,7 +264,7 @@ def _cached_compute_embeddings(model, batch_inputs, caching=True, **kwargs):
             response = client.embeddings.create(model=model.split("/", 1)[-1], input=batch_inputs, **kwargs)
         return _response_embeddings(response)
     elif callable(model):
-        return model(batch_inputs, **kwargs)
+        return np.asarray(model(batch_inputs, **kwargs), dtype=np.float32)
     else:
         raise ValueError(f"`model` in `dspy.Embedder` must be a string or a callable, but got {type(model)}.")
 

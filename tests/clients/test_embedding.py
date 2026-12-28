@@ -108,6 +108,20 @@ async def test_hosted_embedding_cache_and_batches(cache, sdk, asynchronous, mode
     assert len(sdk.requests) == 4
 
 
+def test_hosted_embedding_reads_list_cache_entries(cache, sdk):
+    # Earlier releases cached hosted embeddings as nested lists; those entries must keep loading.
+    embedding = Embedder("openai/text-embedding-3-small", api_key="test-key", batch_size=2)
+    expected = embedding(["hello", "world!", "!"])
+    for key in list(dspy.cache.disk_cache):
+        dspy.cache.disk_cache[key] = dspy.cache.disk_cache[key].tolist()
+    dspy.cache.reset_memory_cache()
+
+    result = embedding(["hello", "world!", "!"])
+    np.testing.assert_array_equal(result, expected)
+    assert result.dtype == np.float32
+    assert len(sdk.requests) == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_call_overrides_and_request_options(cache, sdk, asynchronous):
