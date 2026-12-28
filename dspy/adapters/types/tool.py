@@ -517,11 +517,13 @@ class ToolCalls(Type):
                 saved["continuation"] = call.continuation
             calls.append(saved)
         data = {"tool_calls": calls}
-        if self.tool_call_results is not None:
-            data["tool_call_results"] = TypeAdapter(type(self.tool_call_results)).dump_python(
-                self.tool_call_results,
-                mode="json",
-            )
+        results = self.tool_call_results
+        if results is not None:
+            try:
+                data["tool_call_results"] = TypeAdapter(type(results)).dump_python(results, mode="json", fallback=str)
+            except UnicodeDecodeError:
+                # Raw dictionaries and lists bypass ToolCallResult's field serializer.
+                data["tool_call_results"] = pydantic_core.to_jsonable_python(results, bytes_mode="base64", fallback=str)
         return data
 
     @pydantic.model_validator(mode="before")
@@ -574,6 +576,14 @@ class ToolCallResults(pydantic.BaseModel):
         name: str
         value: Any
         is_error: bool = False
+
+        @pydantic.field_serializer("value", mode="wrap", when_used="json")
+        def _serialize_value(self, value: Any, handler: pydantic.SerializerFunctionWrapHandler) -> Any:
+            try:
+                return handler(value)
+            except UnicodeDecodeError:
+                # Retry this value with URL-safe base64 while keeping nested JSON serializers active.
+                return pydantic_core.to_jsonable_python(value, bytes_mode="base64", fallback=str)
 
     tool_call_results: list[ToolCallResult]
 
