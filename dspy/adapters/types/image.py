@@ -78,7 +78,7 @@ class Image(Type):
             else:
                 data["url"] = source
             if isinstance(source, Image) and "detail" not in data:
-                data["detail"] = source.detail
+                data["detail"] = getattr(source, "detail", None)
 
         if "url" in data:
             # Normalize any accepted input into a base64 data URI or plain URL.
@@ -96,13 +96,13 @@ class Image(Type):
         inline = split_data_uri(image_url)
         if inline is not None:
             media_type, data = inline
-            return [image(data=data, media_type=media_type, detail=self.detail)]
+            return [image(data=data, media_type=media_type, detail=getattr(self, "detail", None))]
         guessed = mimetypes.guess_type(image_url)[0]
         return [
             image(
                 url=image_url,
                 media_type=guessed if guessed and guessed.startswith("image/") else None,
-                detail=self.detail,
+                detail=getattr(self, "detail", None),
             )
         ]
 

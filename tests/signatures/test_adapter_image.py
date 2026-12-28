@@ -620,3 +620,9 @@ def test_image_detail_survives_wrapping_and_from_path(tmp_path):
     path = tmp_path / "chart.png"
     PILImage.new("RGB", (2, 1), color="red").save(path)
     assert dspy.Image.from_path(str(path), detail="auto").format()[0].detail == "auto"
+
+
+def test_image_detail_missing_on_restored_state():
+    image = object.__new__(dspy.Image)
+    object.__setattr__(image, "url", "https://example.com/chart.png")
+    assert image.format()[0].detail is None
