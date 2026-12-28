@@ -71,9 +71,23 @@ class ReAct(Module):
             )
 
         user_tools = [tool if isinstance(tool, Tool) else Tool(tool) for tool in tools]
-        self.tools = {tool.name: tool for tool in user_tools}
+        self.tools: dict[str, Tool] = {}
+        duplicate_names: set[str] = set()
+        for tool in user_tools:
+            if tool.name in self.tools:
+                duplicate_names.add(tool.name)
+            self.tools[tool.name] = tool
+        if duplicate_names:
+            names = ", ".join(f"`{name}`" for name in sorted(duplicate_names))
+            raise ValueError(
+                f"Duplicate tool name(s) {names} passed to ReAct. "
+                "Use `dspy.Tool(func, name=...)` to give each tool a unique name."
+            )
         if "submit" in self.tools:
-            raise ValueError("`submit` is reserved by ReAct as the final-output tool.")
+            raise ValueError(
+                "`submit` is reserved by ReAct as the final-output tool. "
+                "Use `dspy.Tool(func, name=...)` to rename it."
+            )
         self.tools["submit"] = self._make_submit_tool()
 
         self.react = dspy.Predict(self._make_react_signature())
