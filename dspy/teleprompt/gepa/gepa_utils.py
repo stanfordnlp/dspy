@@ -287,13 +287,25 @@ class DspyAdapter(GEPAAdapter[Example, TraceData, Prediction]):
                 callback_metadata=callback_metadata,
                 timeout=self.timeout,
             )
-            # bootstrap_trace_data drops examples whose program raised, but gepa indexes results by
-            # batch position, so keep outputs and scores batch-sized (dropped -> failure_score).
+            # GEPA pairs trajectories with scores and validation IDs by batch position.
+            # bootstrap_trace_data can drop a failed example, including when the metric raises.
             outputs: list[Any] = [None] * len(batch)
             raw_scores: list[Any] = [None] * len(batch)
             for t in trajs:
                 outputs[t["example_ind"]] = t["prediction"]
                 raw_scores[t["example_ind"]] = t.get("score")
+            # Keep [] when nothing ran successfully so GEPA skips component selection.
+            if trajs and len(trajs) < len(batch):
+                by_index = {t["example_ind"]: t for t in trajs}
+                # An empty trace keeps the slot without adding any predictor feedback.
+                trajs = [
+                    by_index[i]
+                    if i in by_index
+                    else TraceData(
+                        example_ind=i, example=example, prediction=Prediction(), trace=[], score=self.failure_score
+                    )
+                    for i, example in enumerate(batch)
+                ]
             return self._make_evaluation_batch(outputs=outputs, raw_scores=raw_scores, trajectories=trajs)
         else:
             evaluator = Evaluate(
