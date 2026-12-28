@@ -252,18 +252,23 @@ def parse_value(value, annotation):
         # Optional[SomeEnum] (or a union of enums): pydantic only matches enum
         # values, so a member name or stringified value would be rejected.
         if enum_args and len(enum_args) == len([arg for arg in args if arg is not type(None)]):
+            candidates = [value]
+            # Chat adapters may leave a JSON-quoted string in the text, e.g. '"red"'.
+            # Only decode it as a fallback: the raw text may itself be a member
+            # value (QUOTED = '"red"'), which decoding would silently change.
             if isinstance(value, str) and len(value.strip()) > 1 and value.strip()[0] == value.strip()[-1] == '"':
                 decoded = json_repair.loads(value.strip())
                 if isinstance(decoded, str):
-                    value = decoded
-            if value is None or (isinstance(value, str) and value.strip() in ("null", "None")):
-                if type(None) in args:
-                    return None
-            for enum_arg in enum_args:
-                try:
-                    return find_enum_member(enum_arg, value)
-                except ValueError:
-                    continue
+                    candidates.append(decoded)
+            for candidate in candidates:
+                if candidate is None or (isinstance(candidate, str) and candidate.strip() in ("null", "None")):
+                    if type(None) in args:
+                        return None
+                for enum_arg in enum_args:
+                    try:
+                        return find_enum_member(enum_arg, candidate)
+                    except ValueError:
+                        continue
             raise ValueError(f"{value} is not a valid name or value for any of {[arg.__name__ for arg in enum_args]}")
 
     if origin is Literal and isinstance(value, str):

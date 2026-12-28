@@ -193,3 +193,16 @@ def test_parse_value_optional_enum_quoted():
         RED = "red"
 
     assert parse_value('"red"', Color | None) is Color.RED
+
+
+def test_parse_value_optional_enum_quoted_value_not_double_decoded():
+    import enum
+
+    class Style(str, enum.Enum):
+        QUOTED = '"red"'
+        PLAIN = "red"
+
+    # The raw text is itself a member value, so it must not be JSON-decoded
+    # into PLAIN's value before matching.
+    assert parse_value('"red"', Style | None) is Style.QUOTED
+    assert parse_value("red", Style | None) is Style.PLAIN
