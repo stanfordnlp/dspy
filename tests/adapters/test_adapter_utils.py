@@ -174,3 +174,22 @@ def test_parse_value_optional_enum():
     assert parse_value(None, Color | None) is None
     with pytest.raises(ValueError, match="not a valid name or value"):
         parse_value("BLUE", Color | None)
+
+
+def test_parse_value_enum_rejects_number_for_string_enum():
+    import enum
+
+    class Number(enum.Enum):
+        ONE = "1"
+
+    with pytest.raises(ValueError, match="not a valid name or value"):
+        parse_value(1, Number)
+
+
+def test_parse_value_optional_enum_quoted():
+    import enum
+
+    class Color(str, enum.Enum):
+        RED = "red"
+
+    assert parse_value('"red"', Color | None) is Color.RED

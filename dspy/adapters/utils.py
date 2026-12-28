@@ -229,9 +229,10 @@ def find_enum_member(enum, identifier):
 
     # Chat-style adapters hand us text, so a non-string value (e.g. an int-valued
     # or auto() enum) arrives as its string form, e.g. "1" for a member valued 1.
-    for member in enum:
-        if str(member.value) == str(identifier):
-            return member
+    if isinstance(identifier, str):
+        for member in enum:
+            if not isinstance(member.value, str) and str(member.value) == identifier:
+                return member
 
     raise ValueError(f"{identifier} is not a valid name or value for the enum {enum.__name__}")
 
@@ -251,6 +252,10 @@ def parse_value(value, annotation):
         # Optional[SomeEnum] (or a union of enums): pydantic only matches enum
         # values, so a member name or stringified value would be rejected.
         if enum_args and len(enum_args) == len([arg for arg in args if arg is not type(None)]):
+            if isinstance(value, str) and len(value.strip()) > 1 and value.strip()[0] == value.strip()[-1] == '"':
+                decoded = json_repair.loads(value.strip())
+                if isinstance(decoded, str):
+                    value = decoded
             if value is None or (isinstance(value, str) and value.strip() in ("null", "None")):
                 if type(None) in args:
                     return None
