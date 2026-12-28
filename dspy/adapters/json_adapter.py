@@ -9,10 +9,10 @@ from pydantic.fields import FieldInfo
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _has_output_fields, _StreamBoundary, _type_info
 from dspy.adapters.types.reasoning import Reasoning
-from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
     _complete_fields,
     format_tool_calls,
+    is_tool_calls_annotation,
     parse_value,
     serialize_for_json,
     translate_field_type,
@@ -60,7 +60,7 @@ class JSONAdapter(ChatAdapter):
         """Choose a format before execution; schema fallback never encloses an LM call."""
         if "response_format" not in lm.supported_params:
             return
-        has_tool_calls = any(field.annotation == ToolCalls for field in signature.output_fields.values())
+        has_tool_calls = any(is_tool_calls_annotation(field.annotation) for field in signature.output_fields.values())
         if _has_open_ended_mapping(signature) or has_tool_calls or not lm.supports_response_schema:
             lm_kwargs["response_format"] = {"type": "json_object"}
             return
@@ -206,7 +206,7 @@ def _get_structured_outputs_response_format(
     for name, field in signature.output_fields.items():
         # Reasoning is rendered and parsed as text, not a {content: ...} object.
         annotation = str if field.annotation is Reasoning else field.annotation
-        if use_native_function_calling and annotation == ToolCalls:
+        if use_native_function_calling and is_tool_calls_annotation(annotation):
             # Skip ToolCalls field if native function calling is enabled.
             continue
         default = field.default if hasattr(field, "default") else ...

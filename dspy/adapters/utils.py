@@ -46,6 +46,26 @@ def annotation_allows_none(annotation: Any) -> bool:
     return False
 
 
+def is_tool_calls_annotation(annotation: Any) -> bool:
+    """Whether `annotation` is `ToolCalls` or an optional `ToolCalls` (`ToolCalls | None`, `Optional[ToolCalls]`)."""
+    from dspy.adapters.types.tool import ToolCalls
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+
+    if origin is Annotated:
+        return bool(args) and is_tool_calls_annotation(args[0])
+
+    if annotation is ToolCalls:
+        return True
+
+    if origin is Union or origin is types.UnionType:
+        non_none = [arg for arg in args if arg is not type(None)]
+        return len(non_none) == 1 and len(non_none) < len(args) and is_tool_calls_annotation(non_none[0])
+
+    return False
+
+
 def apply_output_field_defaults(signature: "type[Signature]", fields: dict[str, Any]) -> dict[str, Any]:
     """
     Fill output fields that are missing from a parsed LM response, in signature order.
@@ -116,7 +136,7 @@ def format_tool_calls(field_info: FieldInfo, value: Any) -> Any:
     """Render a tool-call field without protocol metadata; nested application data stays intact."""
     from dspy.adapters.types.tool import ToolCalls
 
-    if field_info.annotation in (ToolCalls, ToolCalls | None) and isinstance(value, dict):
+    if is_tool_calls_annotation(field_info.annotation) and isinstance(value, dict):
         value = ToolCalls.model_validate(value)
     if not isinstance(value, ToolCalls):
         return value

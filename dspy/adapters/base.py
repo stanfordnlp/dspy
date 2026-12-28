@@ -620,8 +620,10 @@ class Adapter:
         return None
 
     def _get_tool_call_output_field_name(self, signature: type[Signature]) -> str | None:
+        from dspy.adapters.utils import is_tool_calls_annotation
+
         for name, field in signature.output_fields.items():
-            if field.annotation == ToolCalls:
+            if is_tool_calls_annotation(field.annotation):
                 return name
         return None
 

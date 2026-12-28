@@ -1,5 +1,5 @@
 import json
-from typing import Literal
+from typing import Annotated, Literal, Optional
 from unittest import mock
 
 import pydantic
@@ -1511,6 +1511,82 @@ def test_tool_history_pairs_results_with_calls_in_any_order(native, annotation, 
     expected = messages(in_order)
     assert all(value in str(expected) for value in ("Oslo", "2 C", "15 C", "19 C"))
     assert messages([in_order[index] for index in finished]) == expected
+
+
+@pytest.mark.parametrize("adapter_cls", [dspy.ChatAdapter, dspy.JSONAdapter, dspy.XMLAdapter])
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        dspy.ToolCalls,
+        dspy.ToolCalls | None,
+        Optional[dspy.ToolCalls],  # noqa: UP045
+        Annotated[dspy.ToolCalls | None, "optional tool calls"],
+    ],
+)
+def test_optional_tool_calls_output_field_matches_native_and_fallback_behavior(adapter_cls, annotation):
+    from dspy.lm15 import ToolCallPart
+
+    def weather(city: str) -> str:
+        """Look up current weather."""
+        return city
+
+    class WeatherSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        history: dspy.History = dspy.InputField()
+        tools: list[dspy.Tool] = dspy.InputField()
+        answer: str | None = dspy.OutputField()
+        tool_calls: annotation = dspy.OutputField()
+
+    calls = [dspy.ToolCalls.ToolCall(id="call_1", name="weather", args={"city": "Oslo"})]
+    results = dspy.ToolCallResults.from_tool_calls_and_values(calls, ["2 C"])
+    recorded_calls = dspy.ToolCalls(tool_calls=calls, tool_call_results=results)
+    inputs = {
+        "question": "What about Paris?",
+        "history": dspy.History(messages=[{"question": "Weather in Oslo?", "tool_calls": recorded_calls}]),
+        "tools": [dspy.Tool(weather)],
+    }
+
+    native_adapter = adapter_cls(use_native_function_calling=True)
+    native_lm = capability_lm(function_calling=True)
+    native_lm.engine.supports_response_schema = True
+    native_lm.engine.supported_params = {"response_format"}
+    processed_sig = native_adapter._call_preprocess(native_lm, native_kwargs := {}, WeatherSignature, dict(inputs))
+    assert "tool_calls" not in processed_sig.output_fields
+    assert len(native_kwargs.get("tools") or []) == 1
+    if adapter_cls is dspy.JSONAdapter:
+        assert native_kwargs.get("response_format") is None
+
+    history_messages = inputs["history"].format(native_adapter, WeatherSignature)
+    assistant_msg = next(msg for msg in history_messages if msg.role == "assistant")
+    assert all(isinstance(part, ToolCallPart) for part in assistant_msg.parts)
+
+    parsed_native = native_adapter._call_postprocess(
+        processed_sig,
+        WeatherSignature,
+        [make_response(tool_calls=[("call_2", "weather", {"city": "Paris"})])],
+    )
+    assert parsed_native[0]["answer"] is None
+    assert [tc.name for tc in parsed_native[0]["tool_calls"].tool_calls] == ["weather"]
+    assert [tc.args for tc in parsed_native[0]["tool_calls"].tool_calls] == [{"city": "Paris"}]
+
+    text_adapter = adapter_cls(use_native_function_calling=False)
+    text_lm = capability_lm(function_calling=False)
+    text_lm.engine.supports_response_schema = True
+    text_lm.engine.supported_params = {"response_format"}
+    text_sig = text_adapter._call_preprocess(text_lm, text_kwargs := {}, WeatherSignature, dict(inputs))
+    assert "tool_calls" in text_sig.output_fields
+    assert "tools" not in text_kwargs
+    if adapter_cls is dspy.JSONAdapter:
+        assert text_kwargs.get("response_format") == {"type": "json_object"}
+
+    if annotation is not dspy.ToolCalls:
+        if adapter_cls is dspy.JSONAdapter:
+            raw_null = '{"answer": "Sunny", "tool_calls": null}'
+        elif adapter_cls is dspy.XMLAdapter:
+            raw_null = "<answer>Sunny</answer><tool_calls>null</tool_calls>"
+        else:
+            raw_null = "[[ ## answer ## ]]\nSunny\n\n[[ ## tool_calls ## ]]\nnull\n\n[[ ## completed ## ]]"
+        assert text_adapter.parse(WeatherSignature, raw_null) == {"answer": "Sunny", "tool_calls": None}
 
 
 def test_tool_history_keeps_the_recorded_order_if_an_id_is_missing():
