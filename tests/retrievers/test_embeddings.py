@@ -111,6 +111,26 @@ def test_embeddings_save_load():
         assert loaded_result.indices == original_result.indices
 
 
+def test_failed_load_keeps_current_search_results(tmp_path):
+    retriever = Embeddings(dummy_corpus(), dummy_embedder, k=1)
+    replacement = Embeddings(["new bird passage", "new cat passage", "new dog passage"], dummy_embedder, k=2)
+    try:
+        replacement.save(str(tmp_path))
+        array_path = tmp_path / "corpus_embeddings.npy"
+        # Simulate an interrupted write that leaves a valid header and a truncated array.
+        array_path.write_bytes(array_path.read_bytes()[:-1])
+
+        with pytest.raises(ValueError):
+            retriever.load(str(tmp_path), dummy_embedder)
+
+        result = retriever("dog")
+        assert result.indices == [1]
+        assert result.passages == ["The dog barked at the mailman."]
+    finally:
+        retriever.search_fn.close()
+        replacement.search_fn.close()
+
+
 def test_embeddings_from_saved():
     corpus = dummy_corpus()
     embedder = dummy_embedder
