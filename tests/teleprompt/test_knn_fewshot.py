@@ -64,3 +64,29 @@ def _test_knn_few_shot_compile(setup_knn_few_shot):
     # Validate that the output corresponds to one of the expected DummyLM responses
     # This assumes the compiled_student's forward method will execute the predictor with the given query
     assert output in ["Madrid", "10"], "The compiled student did not return the correct output based on the query"
+
+
+class EchoModule(dspy.Module):
+    def forward(self, question):
+        return dspy.Prediction(answer=question)
+
+
+def test_knn_few_shot_compiled_program_accepts_positional_inputs(setup_knn_few_shot):
+    """The compiled program keeps the student's positional calling convention."""
+    compiled = setup_knn_few_shot.compile(EchoModule())
+
+    assert compiled("What is the capital of Spain?").answer == "What is the capital of Spain?"
+    assert compiled(question="What is the capital of Spain?").answer == "What is the capital of Spain?"
+
+
+def test_knn_few_shot_positional_inputs_rejected_for_var_positional_forward(setup_knn_few_shot):
+    """A student whose forward only takes *args has no input names for KNN to use."""
+
+    class VarArgsModule(dspy.Module):
+        def forward(self, *args):
+            return dspy.Prediction(answer=args[0])
+
+    compiled = setup_knn_few_shot.compile(VarArgsModule())
+
+    with pytest.raises(TypeError, match="needs named inputs"):
+        compiled("What is the capital of Spain?")
