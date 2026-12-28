@@ -78,6 +78,11 @@ def convert_mcp_tool(
     input_schema = _get_field(tool, "input_schema", "inputSchema", default={})
     args, arg_types, arg_desc = convert_input_schema_to_tool_args(input_schema)
 
+    required_args = set(input_schema.get("required", []))
+    for name, schema in args.items():
+        if name not in required_args and "default" not in schema:
+            schema["default"] = None
+
     # Convert the MCP tool and Session to a single async method
     async def func(*args, **kwargs):
         result = await session.call_tool(tool.name, arguments=kwargs)
