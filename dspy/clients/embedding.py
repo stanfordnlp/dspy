@@ -240,13 +240,17 @@ def _embedding_client(model, kwargs, asynchronous=False):
     return client_type(**client_kwargs)
 
 
-def _response_embeddings(response):
+def _response_embeddings(response, batch_size):
+    rows = sorted(response.data, key=lambda data: data.index)
+    if len(rows) != batch_size or any(row.index != i for i, row in enumerate(rows)):
+        raise ValueError("Expected one embedding per input with a unique index in the batch.")
+
     # The SDK decodes its default base64 response, but an explicit encoding_format="base64" is left encoded.
     return [
         np.frombuffer(base64.b64decode(data.embedding), dtype="<f4").tolist()
         if isinstance(data.embedding, str)
         else data.embedding
-        for data in sorted(response.data, key=lambda data: data.index)
+        for data in rows
     ]
 
 
@@ -257,7 +261,7 @@ def _cached_compute_embeddings(model, batch_inputs, caching=True, **kwargs):
     if isinstance(model, str):
         with _embedding_client(model, kwargs) as client:
             response = client.embeddings.create(model=model.split("/", 1)[-1], input=batch_inputs, **kwargs)
-        return _response_embeddings(response)
+        return _response_embeddings(response, len(batch_inputs))
     elif callable(model):
         return model(batch_inputs, **kwargs)
     else:
@@ -270,4 +274,4 @@ async def _cached_acompute_embeddings(model, batch_inputs, caching=True, **kwarg
         return _cached_compute_embeddings.__wrapped__(model, batch_inputs, caching=caching, **kwargs)
     async with _embedding_client(model, kwargs, asynchronous=True) as client:
         response = await client.embeddings.create(model=model.split("/", 1)[-1], input=batch_inputs, **kwargs)
-    return _response_embeddings(response)
+    return _response_embeddings(response, len(batch_inputs))

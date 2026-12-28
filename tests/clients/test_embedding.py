@@ -39,7 +39,7 @@ def sdk(monkeypatch):
         "AZURE_OPENAI_AD_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
-    state = SimpleNamespace(requests=[], clients=[], options=[], status_code=200)
+    state = SimpleNamespace(requests=[], clients=[], options=[], status_code=200, indices=None)
 
     def respond(request):
         state.requests.append(request)
@@ -52,6 +52,8 @@ def sdk(monkeypatch):
             if body.get("encoding_format") == "base64":
                 vector = base64.b64encode(np.array(vector, dtype="<f4").tobytes()).decode()
             data.append({"object": "embedding", "index": index, "embedding": vector})
+        if state.indices is not None:
+            data = [{**data[0], "index": index} for index in state.indices]
         return httpx.Response(
             200,
             json={
@@ -362,3 +364,25 @@ def test_invalid_model_type():
 def test_invalid_input():
     with pytest.raises(ValueError, match="All inputs must be strings"):
         Embedder(lambda texts: [])([123])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "indices",
+    [
+        pytest.param([0], id="missing"),
+        pytest.param([1, 1], id="duplicate"),
+        pytest.param([0, 2], id="out-of-range"),
+        pytest.param([-1, 1], id="negative"),
+        pytest.param([0, 1, 2], id="extra"),
+    ],
+)
+async def test_hosted_embedding_rejects_misaligned_rows(sdk, asynchronous, indices):
+    sdk.indices = indices
+    embedder = Embedder("openai/test", api_key="test-key", caching=False)
+    with pytest.raises(ValueError, match="one embedding per input"):
+        if asynchronous:
+            await embedder.acall(["cat", "kitten"])
+        else:
+            embedder(["cat", "kitten"])
