@@ -583,3 +583,40 @@ def test_image_to_pil_decodes_embedded_images_only(monkeypatch):
     monkeypatch.setattr(dspy.adapters.types.image, "PIL_AVAILABLE", False)
     with pytest.raises(ImportError, match="Pillow is required"):
         image.to_pil()
+
+
+@pytest.mark.parametrize("detail", ["low", "high", "auto"])
+def test_image_detail_is_forwarded_for_url_images(detail):
+    part = dspy.Image("https://example.com/chart.png", detail=detail).format()[0]
+    assert part.detail == detail
+
+
+def test_image_detail_is_forwarded_for_inline_images():
+    image = dspy.Image(PILImage.new("RGB", (2, 1), color="red"), detail="low")
+    assert image.format()[0].detail == "low"
+
+
+def test_image_detail_defaults_to_none_and_is_not_serialized():
+    image = dspy.Image("https://example.com/chart.png")
+    assert image.detail is None
+    assert image.format()[0].detail is None
+    assert "detail" not in str(image)
+
+
+def test_image_detail_is_serialized_when_set():
+    assert '"detail": "high"' in str(dspy.Image("https://example.com/chart.png", detail="high"))
+
+
+def test_image_detail_rejects_unknown_values():
+    with pytest.raises(pydantic.ValidationError):
+        dspy.Image("https://example.com/chart.png", detail="medium")
+
+
+def test_image_detail_survives_wrapping_and_from_path(tmp_path):
+    wrapped = dspy.Image(dspy.Image("https://example.com/chart.png", detail="high"))
+    assert wrapped.detail == "high"
+    assert dspy.Image(wrapped, detail="low").detail == "low"
+
+    path = tmp_path / "chart.png"
+    PILImage.new("RGB", (2, 1), color="red").save(path)
+    assert dspy.Image.from_path(str(path), detail="auto").format()[0].detail == "auto"
