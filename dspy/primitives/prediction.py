@@ -121,10 +121,9 @@ class Completions:
         self.signature = signature
 
         if isinstance(list_or_dict, list):
-            kwargs = {}
-            for arg in list_or_dict:
-                for k, v in arg.items():
-                    kwargs.setdefault(k, []).append(v)
+            # A record missing a key gets None, so values stay aligned with the record they came from.
+            keys = dict.fromkeys(k for arg in list_or_dict for k in arg)
+            kwargs = {k: [arg.get(k) for arg in list_or_dict] for k in keys}
         else:
             kwargs = list_or_dict
 
