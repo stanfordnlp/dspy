@@ -137,3 +137,40 @@ def test_parse_value_json_repair():
 def test_get_annotation_name_pep604_union_matches_typing_union(pep604_annotation, typing_annotation, expected):
     assert get_annotation_name(typing_annotation) == expected
     assert get_annotation_name(pep604_annotation) == expected
+
+
+def test_parse_value_enum_non_string_values():
+    import enum
+
+    class Color(enum.Enum):
+        RED = 1
+        GREEN = 2
+
+    class Size(enum.Enum):
+        SMALL = enum.auto()
+        LARGE = enum.auto()
+
+    # Chat adapters deliver text: int/auto values arrive stringified.
+    assert parse_value("1", Color) is Color.RED
+    assert parse_value("2", Color) is Color.GREEN
+    assert parse_value(1, Color) is Color.RED
+    assert parse_value("RED", Color) is Color.RED
+    assert parse_value("SMALL", Size) is Size.SMALL
+    with pytest.raises(ValueError, match="not a valid name or value"):
+        parse_value("3", Color)
+
+
+def test_parse_value_optional_enum():
+    import enum
+
+    class Color(enum.Enum):
+        RED = 1
+        GREEN = 2
+
+    assert parse_value("RED", Color | None) is Color.RED
+    assert parse_value("1", Color | None) is Color.RED
+    assert parse_value(2, Color | None) is Color.GREEN
+    assert parse_value("null", Color | None) is None
+    assert parse_value(None, Color | None) is None
+    with pytest.raises(ValueError, match="not a valid name or value"):
+        parse_value("BLUE", Color | None)

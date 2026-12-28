@@ -224,8 +224,14 @@ def find_enum_member(enum, identifier):
 
     # If the identifier is not a valid enum member value, check if it's a valid enum member name,
     # since the identifier will be a member name for auto-valued enums
-    if identifier in enum.__members__:
+    if isinstance(identifier, str) and identifier in enum.__members__:
         return enum[identifier]
+
+    # Chat-style adapters hand us text, so a non-string value (e.g. an int-valued
+    # or auto() enum) arrives as its string form, e.g. "1" for a member valued 1.
+    for member in enum:
+        if str(member.value) == str(identifier):
+            return member
 
     raise ValueError(f"{identifier} is not a valid name or value for the enum {enum.__name__}")
 
@@ -238,6 +244,22 @@ def parse_value(value, annotation):
         return find_enum_member(annotation, value)
 
     origin = get_origin(annotation)
+
+    if origin in (Union, types.UnionType):
+        args = get_args(annotation)
+        enum_args = [arg for arg in args if isinstance(arg, enum.EnumMeta)]
+        # Optional[SomeEnum] (or a union of enums): pydantic only matches enum
+        # values, so a member name or stringified value would be rejected.
+        if enum_args and len(enum_args) == len([arg for arg in args if arg is not type(None)]):
+            if value is None or (isinstance(value, str) and value.strip() in ("null", "None")):
+                if type(None) in args:
+                    return None
+            for enum_arg in enum_args:
+                try:
+                    return find_enum_member(enum_arg, value)
+                except ValueError:
+                    continue
+            raise ValueError(f"{value} is not a valid name or value for any of {[arg.__name__ for arg in enum_args]}")
 
     if origin is Literal and isinstance(value, str):
         allowed = get_args(annotation)
