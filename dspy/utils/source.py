@@ -1,8 +1,12 @@
 import ast
 import inspect
+from collections.abc import Callable
+from types import CodeType, FrameType, ModuleType, TracebackType
+
+_SourceObject = ModuleType | type[object] | Callable[..., object] | TracebackType | FrameType | CodeType
 
 
-def getsource(obj) -> str:
+def getsource(obj: _SourceObject) -> str:
     """Like `inspect.getsource`, but also finds classes defined in notebook cells."""
     try:
         return inspect.getsource(obj)
