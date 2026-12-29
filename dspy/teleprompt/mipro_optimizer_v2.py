@@ -72,6 +72,10 @@ class MIPROv2(Teleprompter):
         self.num_candidates = num_candidates
         self.metric = metric
         self.init_temperature = init_temperature
+        if isinstance(task_model, str):
+            task_model = dspy.LM(task_model)
+        if isinstance(prompt_model, str):
+            prompt_model = dspy.LM(prompt_model, temperature=init_temperature)
         self.task_model = task_model if task_model else dspy.settings.lm
         self.prompt_model = prompt_model if prompt_model else dspy.settings.lm
         self.max_bootstrapped_demos = max_bootstrapped_demos
