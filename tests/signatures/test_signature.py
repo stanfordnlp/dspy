@@ -169,6 +169,22 @@ def test_empty_signature():
         Signature("")
 
 
+def test_signature_duplicate_same_side_raises():
+    with pytest.raises(ValueError, match="Duplicate output field names"):
+        Signature("q -> answer: int, answer: str")
+    with pytest.raises(ValueError, match="Duplicate input field names"):
+        Signature("q: int, q: str -> answer")
+
+
+def test_signature_preserves_posonly_and_kwonly_fields():
+    sig_kw = Signature("x, *, required: int -> y")
+    assert list(sig_kw.input_fields.keys()) == ["x", "required"]
+    assert sig_kw.input_fields["required"].annotation is int
+
+    sig_pos = Signature("x, /, y -> z")
+    assert list(sig_pos.input_fields.keys()) == ["x", "y"]
+
+
 def test_instructions_signature():
     with pytest.raises(ValueError):
         Signature("")
