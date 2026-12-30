@@ -132,9 +132,16 @@ class ParallelExecutor:
 
         if self.cancel_jobs.is_set():
             logger.warning("Execution cancelled due to errors or interruption.")
-            raise Exception("Execution cancelled due to errors or interruption.")
+            self._raise_cancellation_error()
 
         return [None if result is _UNSET else result for result in results]
+
+    def _raise_cancellation_error(self) -> None:
+        message = "Execution cancelled due to errors or interruption."
+        if self.exceptions_map:
+            cause = self.exceptions_map[min(self.exceptions_map)]
+            raise Exception(message) from cause
+        raise Exception(message)
 
     def _execute_parallel(self, function: Callable[[T], R], data: Collection[T]) -> list[R | None]:
         safe_function = self._wrap_function(function)
@@ -252,7 +259,7 @@ class ParallelExecutor:
 
         if self.cancel_jobs.is_set():
             logger.warning("Execution cancelled due to errors or interruption.")
-            raise Exception("Execution cancelled due to errors or interruption.")
+            self._raise_cancellation_error()
 
         return [None if result is _UNSET else result for result in results]
 
