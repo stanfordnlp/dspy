@@ -275,8 +275,10 @@ class GroundedProposer:
         self.verbose = verbose
         self.rng = rng or random
 
-        self.prompt_model = get_prompt_model(prompt_model)
         self.init_temperature = init_temperature
+        if isinstance(prompt_model, str):
+            prompt_model = dspy.LM(prompt_model, temperature=init_temperature)
+        self.prompt_model = get_prompt_model(prompt_model)
 
         self.program_code_string = None
         if self.program_aware:
@@ -292,7 +294,7 @@ class GroundedProposer:
         if self.use_dataset_summary:
             try:
                 self.data_summary = create_dataset_summary(
-                    trainset=trainset, view_data_batch_size=view_data_batch_size, prompt_model=prompt_model,
+                    trainset=trainset, view_data_batch_size=view_data_batch_size, prompt_model=self.prompt_model,
                 )
                 if self.verbose:
                     print(f"DATA SUMMARY: {self.data_summary}")
