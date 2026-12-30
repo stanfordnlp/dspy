@@ -224,8 +224,15 @@ def find_enum_member(enum, identifier):
 
     # If the identifier is not a valid enum member value, check if it's a valid enum member name,
     # since the identifier will be a member name for auto-valued enums
-    if identifier in enum.__members__:
+    if isinstance(identifier, str) and identifier in enum.__members__:
         return enum[identifier]
+
+    # Chat-style adapters hand us text, so a non-string value (e.g. an int-valued
+    # or auto() enum) arrives as its string form, e.g. "1" for a member valued 1.
+    if isinstance(identifier, str):
+        for member in enum:
+            if not isinstance(member.value, str) and str(member.value) == identifier:
+                return member
 
     raise ValueError(f"{identifier} is not a valid name or value for the enum {enum.__name__}")
 
@@ -238,6 +245,31 @@ def parse_value(value, annotation):
         return find_enum_member(annotation, value)
 
     origin = get_origin(annotation)
+
+    if origin in (Union, types.UnionType):
+        args = get_args(annotation)
+        enum_args = [arg for arg in args if isinstance(arg, enum.EnumMeta)]
+        # Optional[SomeEnum] (or a union of enums): pydantic only matches enum
+        # values, so a member name or stringified value would be rejected.
+        if enum_args and len(enum_args) == len([arg for arg in args if arg is not type(None)]):
+            candidates = [value]
+            # Chat adapters may leave a JSON-quoted string in the text, e.g. '"red"'.
+            # Only decode it as a fallback: the raw text may itself be a member
+            # value (QUOTED = '"red"'), which decoding would silently change.
+            if isinstance(value, str) and len(value.strip()) > 1 and value.strip()[0] == value.strip()[-1] == '"':
+                decoded = json_repair.loads(value.strip())
+                if isinstance(decoded, str):
+                    candidates.append(decoded)
+            for candidate in candidates:
+                if candidate is None or (isinstance(candidate, str) and candidate.strip() in ("null", "None")):
+                    if type(None) in args:
+                        return None
+                for enum_arg in enum_args:
+                    try:
+                        return find_enum_member(enum_arg, candidate)
+                    except ValueError:
+                        continue
+            raise ValueError(f"{value} is not a valid name or value for any of {[arg.__name__ for arg in enum_args]}")
 
     if origin is Literal and isinstance(value, str):
         allowed = get_args(annotation)
