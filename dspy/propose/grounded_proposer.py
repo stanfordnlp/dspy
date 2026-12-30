@@ -2,7 +2,6 @@ import random
 
 import dspy
 from dspy.propose.dataset_summary_generator import create_dataset_summary
-from dspy.propose.propose_base import Proposer
 from dspy.propose.utils import (
     create_example_string,
     create_predictor_level_history_string,
@@ -246,7 +245,7 @@ class GenerateModuleInstruction(dspy.Module):
 
 ### CLASS USED TO GENERATE THE FULL SET OF INSTRUCTIONS GIVEN THE SPECIFIED CRITERIA ###
 
-class GroundedProposer(Proposer):
+class GroundedProposer:
     def __init__(
         self,
         prompt_model,
@@ -265,7 +264,6 @@ class GroundedProposer(Proposer):
         rng=None,
         init_temperature: float = 1.0,
     ):
-        super().__init__()
         self.program_aware = program_aware
         self.use_dataset_summary = use_dataset_summary
         self.use_task_demos = use_task_demos

@@ -1,6 +1,6 @@
 import dspy
 from dspy import Example
-from dspy.teleprompt.signature_opt import COPRO
+from dspy.teleprompt import COPRO
 from dspy.utils.dummies import DummyLM
 
 

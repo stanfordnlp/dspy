@@ -9,7 +9,7 @@ keeps Deno in the same Python environment as DSPy:
 pip install "dspy[deno]"
 ```
 
-The `deno` extra installs the official Deno Python distribution (`>=2.4.5,<3.0.0`). DSPy prefers that managed
+The `deno` extra installs the official Deno Python distribution (`>=2.9.9,<3.0.0`). DSPy prefers that managed
 binary when it is installed, so Python dependency locking also locks the Deno runtime. The extra provides binaries
 for macOS x86-64/arm64, glibc Linux x86-64/arm64, and Windows x86-64 and adds approximately 40–50 MiB to the
 environment.
@@ -39,6 +39,23 @@ dspy still need its bundle (below): each process builds its own in a temporary d
 dependencies. `dspy.Flex` and `dspy.RLM` call it on the interpreters they create. Such an interpreter starts from a
 snapshot of one that has already imported dspy, which DSPy records once per dspy source, so it starts faster than a
 plain one. To start interpreters before they are needed, see [`InterpreterPool`](InterpreterPool.md).
+
+## Execution Timeout
+
+By default, code can run forever: a `while True: pass` never returns. `execution_timeout` limits each execution, in
+seconds. Time spent in host tools and LM calls counts, starting the sandbox doesn't. In `dspy.Flex`, one execution is
+the whole `forward()`, so leave room for its LM calls.
+
+```python
+rlm = dspy.RLM(
+    "question -> answer",
+    interpreter_factory=lambda: dspy.PythonInterpreter(execution_timeout=60),
+)
+```
+
+At the limit, DSPy stops the sandbox and raises `CodeInterpreterError`, which ends the RLM call. The sandbox's state is
+lost. Python cannot stop a host tool that is still running: it finishes in a background thread, and its result is
+discarded.
 
 ## Execution Instructions
 

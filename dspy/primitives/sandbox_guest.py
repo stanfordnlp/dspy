@@ -33,6 +33,7 @@ import importlib
 import inspect
 import json
 import math
+import re
 import secrets
 import sys
 import uuid
@@ -46,6 +47,7 @@ import dspy
 from dspy._vendor.lm15 import serde
 from dspy.adapters.base import Prompt
 from dspy.adapters.chat_adapter import ChatAdapter
+from dspy.adapters.decision import resolve_adapter
 from dspy.adapters.types.tool import Tool
 from dspy.adapters.utils import parse_value
 from dspy.clients.base_lm import BaseLM
@@ -89,6 +91,9 @@ class Wire:
     when it comes back unchanged.
     """
 
+    # The text of a value that has no JSON form.
+    text: Callable[[Any], str] = str
+
     def encode(self, value: Any) -> Any:
         if isinstance(value, enum.Enum):  # before int and str, which some enums are
             return self.encode_enum(value)
@@ -120,7 +125,7 @@ class Wire:
             return {TAG: "timedelta", "days": value.days, "seconds": value.seconds, "microseconds": value.microseconds}
         if isinstance(value, (decimal.Decimal, uuid.UUID)):
             return {TAG: "decimal" if isinstance(value, decimal.Decimal) else "uuid", "value": str(value)}
-        return self.encode(pydantic_core.to_jsonable_python(value, by_alias=False, round_trip=True, fallback=str))
+        return self.encode(pydantic_core.to_jsonable_python(value, by_alias=False, round_trip=True, fallback=self.text))
 
     def decode(self, data: Any) -> Any:
         if isinstance(data, list):
@@ -474,17 +479,25 @@ class HostLM(BaseLM):
 def _raise_lm_error(out: Any) -> Any:
     if isinstance(out, dict) and LM_ERROR_KEY in out:
         error = out[LM_ERROR_KEY]
-        raise getattr(exceptions, error["type"], exceptions.LMError)(error["message"])
+        raise getattr(exceptions, error["type"], exceptions.LMError)(message=error["message"])
     return out
 
 
 class HostAdapter(ChatAdapter):
     """The host's adapter as sandboxed predictors see it: each call runs on the host, with the host's adapter, as
     it would without a sandbox. It formats the request with the real types, calls the host's LM, metered, and parses
-    the answer there. Only the signature, the demos and the inputs cross, and the parsed outputs back. A predictor
-    given an LM of the sandbox's own runs this adapter here instead."""
+    the answer there. Only the signature, the demos, the inputs and the predictor's decision settings cross, and
+    the parsed outputs back. A predictor given an LM of the sandbox's own runs this adapter here instead."""
 
     _host: Any = None  # the LM_TOOL host tool, set by install()
+    _decisions: dict[str, Any] | None = None  # the predictor's decision settings (``Predict.fields``)
+
+    def with_decisions(self, fields: dict[str, Any]) -> HostAdapter:
+        """This adapter for a predictor with decision settings ``fields``. Decision outputs, like ``Choice``, are
+        translated where the LM runs: on the host, which knows whether its LM takes decision requests (TypeSafe)."""
+        adapter = copy.copy(self)
+        adapter._decisions = fields
+        return adapter
 
     def __call__(self, lm: Any, lm_kwargs: dict[str, Any], signature: Any, demos: list[Any], inputs: dict[str, Any]):
         # The host's LM, maybe behind proxies that meter and check each call, like those of an RLM built here.
@@ -492,7 +505,9 @@ class HostAdapter(ChatAdapter):
         while not isinstance(chain[-1], HostLM) and getattr(chain[-1], "_lm", None) is not None:
             chain.append(chain[-1]._lm)
         if not isinstance(chain[-1], HostLM) or HostAdapter._host is None:
-            return super().__call__(lm, lm_kwargs, signature, demos, inputs)
+            if self._decisions is None:
+                return super().__call__(lm, lm_kwargs, signature, demos, inputs)
+            return resolve_adapter(lm, ChatAdapter(), signature, self._decisions)(lm, lm_kwargs, signature, demos, inputs)
         for proxy in chain[:-1]:
             if callable(admit := getattr(proxy, "_admit", None)):
                 admit(dict(lm_kwargs or {}))
@@ -501,7 +516,7 @@ class HostAdapter(ChatAdapter):
         if lm._cache is not None:
             options.setdefault("cache", lm._cache)
         call = {"signature": signature_spec(signature), "inputs": _wire.encode(dict(inputs)),
-                "demos": [_wire.encode(dict(demo.items())) for demo in demos]}
+                "demos": [_wire.encode(dict(demo.items())) for demo in demos], "decisions": self._decisions}
         outputs = _wire.decode(_raise_lm_error(HostAdapter._host(op="adapter", prompt=call, options=encode_options(options))))
         return [{name: _read(value, signature.output_fields[name].annotation) if name in signature.output_fields
                  else value for name, value in completion.items()} for completion in outputs]
@@ -710,16 +725,28 @@ def bind(namespace: dict[str, Any]) -> None:
     # RLM's own host functions take JSON from the interpreter: each value goes in the wire form, marked with this
     # session so the host reads back only what was encoded (``read_wire``), never plain JSON that looks like a tagged
     # value. SUBMIT's values, and llm_query's prompts, whose lists may hold images.
+    prompts = copy.copy(wire)
+    prompts.text = _readable_text
     for name in _WIRE_CALLS:
         function = namespace.get(name)
         if callable(function) and not isinstance(function, HostTool) and not getattr(function, "__dspy_wire__", False):
-            namespace[name] = _wire_call(function, wire, spec["session"])
+            namespace[name] = _wire_call(function, wire if name == "SUBMIT" else prompts, spec["session"])
     for name, value in TYPING_NAMES.items():
         namespace.setdefault(name, value)
     namespace.update(namespace["__dspy_types"])
 
 
 _WIRE_CALLS = ("SUBMIT", "llm_query", "llm_query_batched")
+
+
+def _readable_text(value: Any) -> str:
+    """The text of a value in an ``llm_query`` prompt. One that only names an object's address in memory, as a PIL
+    image's does, is refused: the sub-LLM would answer without having seen the value."""
+    text = str(value)
+    if re.fullmatch(r"<.* at 0x[0-9a-fA-F]+>", text, re.DOTALL):
+        name = f"{type(value).__module__}.{type(value).__qualname__}"
+        raise TypeError(f"The sub-LLM can't read a {name}. Pass its content as text, or an image as dspy.Image(image).")
+    return text
 
 
 def _wire_call(function: Callable[..., Any], wire: Wire, session: str) -> Callable[..., Any]:

@@ -315,6 +315,9 @@ class GEPA(Teleprompter):
         max_merge_invocations: The maximum number of merge invocations to perform. Default is 5.
         num_threads: The total number of threads available for candidate and example evaluation. Multi-proposal
             candidate evaluations share this budget. Optional.
+        timeout: Seconds after which a slow example may be started a second time while the first copy is still
+            running. Both copies can make LM calls. Set it to `0` to start each example only once, or raise it
+            for slow programs. Default is 120.
         failure_score: The score to assign to failed examples. Default is 0.0.
         perfect_score: The maximum score achievable by the metric. Default is 1.0. Used by GEPA
             to determine if all examples in a minibatch are perfect.
@@ -415,6 +418,7 @@ class GEPA(Teleprompter):
         max_merge_invocations: int | None = 5,
         # Evaluation configuration
         num_threads: int | None = None,
+        timeout: float = 120,
         failure_score: float = 0.0,
         perfect_score: float = 1.0,
         # Logging
@@ -472,6 +476,7 @@ class GEPA(Teleprompter):
 
         # Evaluation Configuration
         self.num_threads = num_threads
+        self.timeout = timeout
         self.failure_score = failure_score
         self.perfect_score = perfect_score
 
@@ -642,6 +647,7 @@ class GEPA(Teleprompter):
             custom_code_proposer=self.custom_code_proposer,
             warn_on_score_mismatch=self.warn_on_score_mismatch,
             reflection_minibatch_size=self.reflection_minibatch_size,
+            timeout=self.timeout,
         )
 
         # Seed candidate: instruction text per non-flex predictor, plus the current module_src of

@@ -111,6 +111,23 @@ def test_gepa_adapter_disables_logging_on_minibatch_eval(monkeypatch, reflection
     assert captured_kwargs["callback_metadata"] == expected_callback_metadata
 
 
+@pytest.mark.parametrize("capture_traces", [False, True])
+def test_gepa_adapter_scores_metric_with_five_required_arguments(capture_traces):
+    from dspy.teleprompt.gepa.gepa_utils import DspyAdapter
+
+    class Echo(dspy.Module):
+        def forward(self, x):
+            return dspy.Prediction(answer=x)
+
+    def metric(gold, pred, trace, pred_name, pred_trace):
+        assert trace is pred_name is pred_trace is None
+        return float(gold.x == pred.answer)
+
+    adapter = DspyAdapter(Echo(), metric, {}, num_threads=1)
+    result = adapter.evaluate([Example(x=1).with_inputs("x")], {}, capture_traces=capture_traces)
+    assert result.scores == [1.0]
+
+
 def test_gepa_adapter_evaluate_keeps_outputs_aligned_when_program_crashes(monkeypatch):
     from dspy.teleprompt.gepa import gepa_utils
 
@@ -833,6 +850,36 @@ def test_gepa_rejects_unsupported_reflection_cost_budget():
             reflection_lm=DummyLM([]),
             gepa_kwargs={"max_reflection_cost": 1.0},
         )
+
+
+@pytest.mark.parametrize("kwargs, expected", [({}, 120), ({"timeout": 0}, 0)])
+@pytest.mark.parametrize("make_student", [
+    lambda: SimpleModule("input -> output"),
+    lambda: dspy.Flex("input -> output", interpreter_factory=dspy.LocalInterpreter),
+], ids=["module", "flex"])
+def test_timeout_reaches_every_evaluation(monkeypatch, make_student, kwargs, expected):
+    from dspy.utils.parallelizer import ParallelExecutor
+
+    timeouts = []
+
+    class RecordingExecutor(ParallelExecutor):
+        def __init__(self, *args, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr("dspy.evaluate.evaluate.ParallelExecutor", RecordingExecutor)
+    trainset = [Example(input="What is the color of the sky?", output="blue").with_inputs("input")]
+    reflection_lm = DummyLM([{"new_instruction": "Answer in one word.", "revised_source": "invalid"}] * 5)
+    optimizer = dspy.GEPA(
+        metric=simple_metric, reflection_lm=reflection_lm, max_metric_calls=3, reflection_minibatch_size=1, **kwargs
+    )
+
+    with dspy.context(lm=DummyLM([{"output": "red"}] * 20)):
+        optimizer.compile(make_student(), trainset=trainset)
+
+    # The first evaluation scores the validation set; the next ones also capture traces.
+    assert len(timeouts) >= 2
+    assert set(timeouts) == {expected}
 
 
 def test_adapter_state_round_trips_rng():

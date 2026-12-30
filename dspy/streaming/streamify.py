@@ -6,13 +6,12 @@ from asyncio import iscoroutinefunction
 from queue import Queue
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Generator
 
-import orjson
-
 from dspy.dsp.utils.settings import settings
 from dspy.primitives.prediction import Prediction
 from dspy.streaming.messages import StatusMessage, StatusMessageProvider, StatusStreamingCallback, _StreamSignature
 from dspy.streaming.streaming_listener import StreamListener, find_predictor_for_stream_listeners
 from dspy.utils.asyncify import asyncify
+from dspy.utils.json_utils import dumps
 from dspy.utils.lazy_import import require
 
 anyio = require("anyio")
@@ -186,12 +185,13 @@ def streamify(
     elif not iscoroutinefunction(program):
         program = asyncify(program)
 
-    callbacks = list(settings.callbacks)
     status_streaming_callback = StatusStreamingCallback(status_message_provider)
-    if not any(isinstance(c, StatusStreamingCallback) for c in callbacks):
-        callbacks.append(status_streaming_callback)
 
     async def generator(args, kwargs, stream: "MemoryObjectSendStream"):
+        callbacks = list(settings.callbacks or [])
+        if not any(isinstance(c, StatusStreamingCallback) for c in callbacks):
+            callbacks.append(status_streaming_callback)
+
         with settings.context(send_stream=stream, callbacks=callbacks, stream_listeners=stream_listeners):
             prediction = await program(*args, **kwargs)
 
@@ -321,10 +321,10 @@ async def streaming_response(streamer: AsyncGenerator) -> AsyncGenerator:
     async for value in streamer:
         if isinstance(value, Prediction):
             data = {"prediction": dict(value.items(include_dspy=False))}
-            yield f"data: {orjson.dumps(data).decode()}\n\n"
+            yield f"data: {dumps(data)}\n\n"
         elif _is_lm_stream_chunk(value):
             data = {"chunk": value.json()}
-            yield f"data: {orjson.dumps(data).decode()}\n\n"
+            yield f"data: {dumps(data)}\n\n"
         elif isinstance(value, str) and value.startswith("data:"):
             # The chunk value is an OpenAI-compatible streaming chunk value,
             # e.g. "data: {"finish_reason": "stop", "index": 0, "is_finished": True, ...}",

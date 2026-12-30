@@ -9,6 +9,21 @@ if TYPE_CHECKING:
     import pandas as pd
 
 
+def _to_examples(rows, fields, input_keys) -> list[dspy.Example]:
+    examples = []
+    for row in rows:
+        keys = row.keys() if fields is None else fields
+        examples.append(dspy.Example({key: row[key] for key in keys}).with_inputs(*input_keys))
+    return examples
+
+
+def _from_file(file_format, file_path, fields, input_keys) -> list[dspy.Example]:
+    from datasets import load_dataset
+
+    dataset = load_dataset(file_format, data_files=file_path)["train"]
+    return _to_examples(dataset, fields or list(dataset.features), input_keys)
+
+
 class DataLoader(Dataset):
     def __init__(self):
         pass
@@ -34,31 +49,10 @@ class DataLoader(Dataset):
         if isinstance(dataset, list) and isinstance(kwargs["split"], list):
             dataset = {split_name: dataset[idx] for idx, split_name in enumerate(kwargs["split"])}
 
-        try:
-            returned_split = {}
-            for split_name in dataset.keys():
-                if fields:
-                    returned_split[split_name] = [
-                        dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys)
-                        for row in dataset[split_name]
-                    ]
-                else:
-                    returned_split[split_name] = [
-                        dspy.Example({field: row[field] for field in row.keys()}).with_inputs(*input_keys)
-                        for row in dataset[split_name]
-                    ]
-
-            return returned_split
-        except AttributeError:
-            if fields:
-                return [
-                    dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset
-                ]
-            else:
-                return [
-                    dspy.Example({field: row[field] for field in row.keys()}).with_inputs(*input_keys)
-                    for row in dataset
-                ]
+        fields = fields or None
+        if isinstance(dataset, Mapping):
+            return {name: _to_examples(rows, fields, input_keys) for name, rows in dataset.items()}
+        return _to_examples(dataset, fields, input_keys)
 
     def from_csv(
         self,
@@ -66,14 +60,7 @@ class DataLoader(Dataset):
         fields: list[str] | None = None,
         input_keys: tuple[str] = (),
     ) -> list[dspy.Example]:
-        from datasets import load_dataset
-
-        dataset = load_dataset("csv", data_files=file_path)["train"]
-
-        if not fields:
-            fields = list(dataset.features)
-
-        return [dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset]
+        return _from_file("csv", file_path, fields, input_keys)
 
     def from_pandas(
         self,
@@ -85,10 +72,8 @@ class DataLoader(Dataset):
             fields = list(df.columns)
 
         # Object dtype preserves individual values when iterrows combines numeric columns.
-        return [
-            dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys)
-            for _, row in df.astype(object).iterrows()
-        ]
+        rows = (row for _, row in df.astype(object).iterrows())
+        return _to_examples(rows, fields, input_keys)
 
     def from_json(
         self,
@@ -96,14 +81,7 @@ class DataLoader(Dataset):
         fields: list[str] | None = None,
         input_keys: tuple[str] = (),
     ) -> list[dspy.Example]:
-        from datasets import load_dataset
-
-        dataset = load_dataset("json", data_files=file_path)["train"]
-
-        if not fields:
-            fields = list(dataset.features)
-
-        return [dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset]
+        return _from_file("json", file_path, fields, input_keys)
 
     def from_parquet(
         self,
@@ -111,31 +89,20 @@ class DataLoader(Dataset):
         fields: list[str] | None = None,
         input_keys: tuple[str] = (),
     ) -> list[dspy.Example]:
-        from datasets import load_dataset
-
-        dataset = load_dataset("parquet", data_files=file_path)["train"]
-
-        if not fields:
-            fields = list(dataset.features)
-
-        return [dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys) for row in dataset]
+        return _from_file("parquet", file_path, fields, input_keys)
 
     def from_rm(self, num_samples: int, fields: list[str], input_keys: list[str]) -> list[dspy.Example]:
         try:
             rm = dspy.settings.rm
             try:
-                return [
-                    dspy.Example({field: row[field] for field in fields}).with_inputs(*input_keys)
-                    for row in rm.get_objects(num_samples=num_samples, fields=fields)
-                ]
+                rows = rm.get_objects(num_samples=num_samples, fields=fields)
+                return _to_examples(rows, fields, input_keys)
             except AttributeError:
                 raise ValueError(
                     "Retrieval module does not support `get_objects`. Please use a different retrieval module."
                 )
         except AttributeError:
-            raise ValueError(
-                "Retrieval module not found. Please set a retrieval module using `dspy.configure`."
-            )
+            raise ValueError("Retrieval module not found. Please set a retrieval module using `dspy.configure`.")
 
     def sample(
         self,

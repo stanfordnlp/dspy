@@ -20,6 +20,21 @@ def test_initialization_with_string_signature():
     assert predict(question="What is 1+1?").answer == "2"
 
 
+def test_plan_signature_is_private_to_adapter_callbacks():
+    class EditPlan(dspy.utils.BaseCallback):
+        def on_adapter_format_start(self, call_id, instance, inputs):
+            inputs["signature"].instructions = "Instructions for one call only"
+
+    cot = ChainOfThought("question -> answer")
+    lm = DummyLM([{"plan": "look up", "answer": "Paris"}, {"plan": "calculate", "answer": "4"}])
+    with dspy.context(lm=lm):
+        with dspy.context(callbacks=[EditPlan()]):
+            assert cot(question="Capital of France?").answer == "Paris"
+        assert cot(question="2+2?").answer == "4"
+    assert "Instructions for one call only" in lm.history[0]["messages"][0]["content"]
+    assert "Instructions for one call only" not in lm.history[1]["messages"][0]["content"]
+
+
 @pytest.mark.asyncio
 async def test_async_chain_of_thought():
     lm = DummyLM([{"plan": "find the number after 1", "answer": "2"}])
