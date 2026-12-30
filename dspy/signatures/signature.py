@@ -648,12 +648,15 @@ def make_signature(
         fixed_fields[name] = (type_, field)
 
     # SignatureMeta derives default instructions from the final fields.
-    return create_model(
+    cls = create_model(
         signature_name,
         __base__=Signature,
         __doc__=instructions,
         **fixed_fields,
     )
+    if instructions == "":
+        cls.__doc__ = ""
+    return cls
 
 
 def _split_signature(signature: str) -> list[str]:
