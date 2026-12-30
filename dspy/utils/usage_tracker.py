@@ -71,6 +71,11 @@ class UsageTracker:
         if len(usage_entry) > 0:
             self.usage_data[lm].append(self._flatten_usage_entry(usage_entry))
 
+    def add_all(self, other: "UsageTracker") -> None:
+        """Add everything another tracker has recorded so far."""
+        for lm, entries in list(other.usage_data.items()):
+            self.usage_data[lm].extend(entries)
+
     def get_total_tokens(self) -> dict[str, dict[str, Any]]:
         """Calculate total tokens from all tracked usage."""
         total_usage_by_lm: dict[str, dict[str, Any]] = {}
@@ -97,5 +102,4 @@ def track_usage() -> Generator[UsageTracker, None, None]:
             yield tracker
         finally:
             if parent is not None:
-                for lm, entries in tracker.usage_data.items():
-                    parent.usage_data[lm].extend(entries)
+                parent.add_all(tracker)
