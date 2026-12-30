@@ -3,7 +3,7 @@ import io
 import mimetypes
 import os
 from functools import lru_cache
-from typing import Any, Union
+from typing import Any, Literal, Union
 from urllib.parse import urlparse
 
 import pydantic
@@ -24,6 +24,7 @@ except ImportError:
 
 class Image(Type):
     url: str
+    detail: Literal["low", "high", "auto"] | None = None
 
     model_config = pydantic.ConfigDict(
         frozen=True,
@@ -45,6 +46,11 @@ class Image(Type):
             - ``PIL.Image.Image``: a PIL image instance
             - ``dict`` with a single ``{"url": value}`` entry (legacy form)
             - already encoded data URI
+
+        detail:
+            Optional per-image fidelity/resolution hint (``"low"``, ``"high"``
+            or ``"auto"``), forwarded to providers that support it. It is only
+            sent when explicitly set, so default behavior is unchanged.
 
         Any additional keyword arguments are passed to :class:`pydantic.BaseModel`.
 
@@ -71,6 +77,8 @@ class Image(Type):
                 data["url"] = source["url"]
             else:
                 data["url"] = source
+            if isinstance(source, Image) and "detail" not in data:
+                data["detail"] = getattr(source, "detail", None)
 
         if "url" in data:
             # Normalize any accepted input into a base64 data URI or plain URL.
@@ -88,12 +96,24 @@ class Image(Type):
         inline = split_data_uri(image_url)
         if inline is not None:
             media_type, data = inline
-            return [image(data=data, media_type=media_type)]
+            return [image(data=data, media_type=media_type, detail=getattr(self, "detail", None))]
         guessed = mimetypes.guess_type(image_url)[0]
-        return [image(url=image_url, media_type=guessed if guessed and guessed.startswith("image/") else None)]
+        return [
+            image(
+                url=image_url,
+                media_type=guessed if guessed and guessed.startswith("image/") else None,
+                detail=getattr(self, "detail", None),
+            )
+        ]
 
     @classmethod
-    def from_url(cls, url: str, verify: bool = True, timeout: float | None = 30.0) -> "Image":
+    def from_url(
+        cls,
+        url: str,
+        verify: bool = True,
+        timeout: float | None = 30.0,
+        detail: Literal["low", "high", "auto"] | None = None,
+    ) -> "Image":
         """Download an HTTP(S) resource and encode it as a data URI.
 
         Security: this performs an explicit, caller-initiated fetch and applies no
@@ -104,14 +124,14 @@ class Image(Type):
         """
         if not _is_http_url(url):
             raise ValueError(f"Image.from_url requires an HTTP(S) URL, received: {url}")
-        return cls(_encode_image_from_url(url, verify=verify, timeout=timeout))
+        return cls(_encode_image_from_url(url, verify=verify, timeout=timeout), detail=detail)
 
     @classmethod
-    def from_path(cls, file_path: str) -> "Image":
+    def from_path(cls, file_path: str, detail: Literal["low", "high", "auto"] | None = None) -> "Image":
         """Read a local file and encode it as a data URI."""
         if not os.path.isfile(file_path):
             raise ValueError(f"File not found: {file_path}")
-        return cls(_encode_image_from_file(file_path))
+        return cls(_encode_image_from_file(file_path), detail=detail)
 
     def to_pil(self) -> "PILImage.Image":
         """Decode this image into a PIL image. Needs Pillow and an embedded data URI, not a remote URL.
