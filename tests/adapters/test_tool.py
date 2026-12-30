@@ -216,6 +216,22 @@ def test_tool_nullable_native_scalar_and_model_values():
         assert Tool(read)(value=value) is value
 
 
+def test_tool_leaves_native_values_without_top_level_type_alone():
+    class Batch(BaseModel):
+        items: Any
+
+    def read(value):
+        return list(value.items if isinstance(value, Batch) else value)
+
+    for annotation, make in [(Any, lambda: iter([1, 2])), (Batch | None, lambda: Batch(items=iter([1, 2])))]:
+        read.__annotations__ = {"value": annotation}
+        assert Tool(read)(value=make()) == [1, 2]
+
+    cyclic = {}
+    cyclic["self"] = cyclic
+    assert Tool(lambda value: value)(value=cyclic) is cyclic
+
+
 def test_tool_accepts_custom_type_instances_for_custom_type_args():
     def caption(image: dspy.Image, prefix: str) -> str:
         return f"{prefix}: {image.url}"

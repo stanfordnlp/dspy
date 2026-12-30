@@ -58,9 +58,10 @@ def _json_schema_instance(value: Any, bytes_mode: Literal["utf8", "base64", "hex
         return {k: _json_schema_instance(v, bytes_mode) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_json_schema_instance(v, bytes_mode) for v in value]
-    # Scalar native values (dates, UUIDs, paths, enums) must match their JSON schema even at the root of an anyOf.
-    # Keep numbers numeric so explicitly numeric schemas continue to accept Decimal values.
-    return value if isinstance(value, Number) else _json_field_value(value, bytes_mode or "utf8")
+    # Root values need JSON conversion too, but numbers already support numeric schema constraints.
+    if bytes_mode is not None and not isinstance(value, Number):
+        return _json_field_value(value, bytes_mode)
+    return value
 
 
 def _is_json(value: Any) -> bool:
@@ -209,7 +210,9 @@ class Tool(Type):
                 and isinstance(schema.get("description", ""), str)
             ):
                 continue
-            if type_str != "Any":
+            # Without a top-level type (an enum or anyOf), check JSON data, as an LM sends. Pydantic parses native values below.
+            constrained = type_str is not None or (schema.keys() - {"default", "description"} and _is_json(v))
+            if constrained and type_str != "Any":
                 from jsonschema import ValidationError, validate
 
                 try:
