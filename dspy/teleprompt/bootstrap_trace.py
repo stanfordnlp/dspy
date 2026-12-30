@@ -40,9 +40,10 @@ def bootstrap_trace_data(
     callback_metadata: dict[str, Any] | None = None,
     capture_crashes: bool = False,
     timeout: float = 120,
+    pass_trace_to_metric: bool = False,
 ) -> list[TraceData]:
     # Return a list of dicts with the following keys: example_ind, example, prediction, trace, and score
-    # (if metric != None)
+    # (if metric != None). The metric's `trace` argument is None unless pass_trace_to_metric is set.
     evaluator = Evaluate(
         devset=dataset,
         num_threads=num_threads,
@@ -54,9 +55,11 @@ def bootstrap_trace_data(
     )
 
     def wrapped_metric(example, prediction, trace=None):
-        prediction, _ = prediction
+        prediction, captured_trace = prediction
         if isinstance(prediction, FailedPrediction):
             return prediction.format_reward if prediction.format_reward is not None else format_failure_score
+        if pass_trace_to_metric:
+            trace = captured_trace
         return metric(example, prediction, trace) if metric else True
 
     # Use `object.__getattribute__` to bypass the custom hook `Module.__getattribute__` so that we avoid

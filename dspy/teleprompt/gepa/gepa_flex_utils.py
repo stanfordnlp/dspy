@@ -221,10 +221,27 @@ def evaluate_with_trace(
     scoring time (e.g. to penalize LM calls and reward deterministic code); its ``trace``
     argument stays None, preserving the eval-mode semantics of non-Flex GEPA scoring.
     """
+
+    def score_example(example, prediction, program_trace):
+        try:
+            result = metric_fn(example, prediction, **_metric_scoring_kwargs(metric_fn, program_trace))
+            if isinstance(result, Prediction) and result.score is None:
+                # Evaluate needs a numeric score, but GEPA still uses the objectives and feedback.
+                return result.copy(score=failure_score)
+        except Exception as e:
+            logger.warning(
+                "Metric raised while scoring an example; scoring it at failure_score: %s: %s",
+                type(e).__name__,
+                e,
+            )
+            return failure_score
+        return failure_score if result is None else result
+
     trajs = bootstrap_trace_module.bootstrap_trace_data(
         program=program,
         dataset=batch,
-        metric=None,  # capture traces only; we score with the trace just below
+        metric=score_example,
+        pass_trace_to_metric=True,
         num_threads=num_threads,
         raise_on_error=False,
         capture_failed_parses=True,
@@ -240,26 +257,14 @@ def evaluate_with_trace(
     for t in trajs:
         pred = t["prediction"]
         outputs[t["example_ind"]] = pred
-        if isinstance(pred, FailedPrediction):
-            result = failure_score
-        else:
-            try:
-                result = metric_fn(t["example"], pred, **_metric_scoring_kwargs(metric_fn, t["trace"]))
-            except Exception as e:
-                logger.warning(
-                    "Metric raised while scoring an example; scoring it at failure_score: %s: %s",
-                    type(e).__name__,
-                    e,
-                )
-                result = failure_score
-        t["score"] = result  # make_reflective_dataset reads this for the (trace-aware) feedback
+        result = t["score"]
         if isinstance(result, Prediction):
             score = result.score
             objectives = dict(result.get("objective_scores") or {})
         else:
             score = result
             objectives = {}
-        scores[t["example_ind"]] = failure_score if score is None else score
+        scores[t["example_ind"]] = score
         objective_scores[t["example_ind"]] = objectives
     return EvaluationBatch(
         outputs=outputs,
