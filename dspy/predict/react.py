@@ -251,6 +251,7 @@ class ReAct(Module):
                 values.append(f"Execution error in {tool_call.name}: {format_error_for_lm(err, traceback_frames=5)}")
                 is_errors.append(True)
 
+        final_outputs = _reject_submit_after_failures(tool_calls, values, is_errors, final_outputs)
         return ToolCallResults.from_tool_calls_and_values(tool_calls, values, is_errors), final_outputs
 
     async def _aexecute_tool_calls(self, tool_calls: ToolCalls) -> tuple[ToolCallResults, dict[str, Any] | None]:
@@ -274,6 +275,7 @@ class ReAct(Module):
                 values.append(f"Execution error in {tool_call.name}: {format_error_for_lm(err, traceback_frames=5)}")
                 is_errors.append(True)
 
+        final_outputs = _reject_submit_after_failures(tool_calls, values, is_errors, final_outputs)
         return ToolCallResults.from_tool_calls_and_values(tool_calls, values, is_errors), final_outputs
 
     def _history_event(
@@ -412,6 +414,32 @@ def _ensure_tool_call_ids(tool_calls: ToolCalls, turn_index: int) -> ToolCalls:
             tool_call = tool_call.model_copy(update={"id": f"call_{turn_index}_{call_index}"})
         ensured.append(tool_call)
     return ToolCalls(tool_calls=ensured)
+
+
+def _reject_submit_after_failures(
+    tool_calls: ToolCalls,
+    values: list[Any],
+    is_errors: list[bool],
+    final_outputs: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Reject `submit` if another call in the same turn failed, regardless of call order.
+
+    Replaces the `submit` result in `values` and `is_errors` in place, so the model sees why.
+    """
+    calls = tool_calls.tool_calls
+    failed = [call.name for call, is_error in zip(calls, is_errors, strict=True) if is_error and call.name != "submit"]
+    if final_outputs is None or not failed:
+        return final_outputs
+
+    names = ", ".join(failed)
+    for index, call in enumerate(calls):
+        if call.name == "submit" and not is_errors[index]:
+            values[index] = (
+                f"Submission rejected: {names} failed in the same turn. Review the errors, then retry "
+                "or call `submit` with outputs that reflect what happened."
+            )
+            is_errors[index] = True
+    return None
 
 
 def _append_history_event(history: dspy.History, event: dict[str, Any]) -> None:
