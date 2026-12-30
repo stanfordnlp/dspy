@@ -93,5 +93,6 @@ These are community-maintained projects and are not officially supported by the 
 | **OpenLIT** | [Link](https://docs.openlit.io/latest/sdk/integrations/dspy) |
 | **Relevance AI** | [Link](https://relevanceai.com/blog/dspy-programming---not-prompting---language-models) |
 | **Advancing Analytics** | [Link](https://www.advancinganalytics.co.uk/blog/prompt-optimisation-an-introduction-to-dspy) |
+| **ClickHouse Loom** | [Link](https://github.com/ClickHouse/loom/blob/main/docs/features/integrations/frameworks.md#dspy) |
 
 Credit: Some of these resources were originally compiled in the [Awesome DSPy](https://github.com/ganarajpr/awesome-dspy/tree/master) repo.
