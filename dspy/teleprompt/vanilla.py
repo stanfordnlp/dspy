@@ -5,6 +5,8 @@ from dspy.teleprompt.teleprompt import Teleprompter
 
 class LabeledFewShot(Teleprompter):
     def __init__(self, k=16):
+        if k < 0:
+            raise ValueError("k must be non-negative")
         self.k = k
 
     def compile(self, student, *, trainset, sample=True):
