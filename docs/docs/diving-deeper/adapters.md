@@ -2,7 +2,7 @@
 
 ## Intent
 
-An adapter is the layer between a `Signature` and the LM. It formats the signature’s instructions, fields, and demos into chat messages, sends the call, and parses the LM’s response back into typed Python values. Different adapters use different prompt shapes — chat markers, JSON, XML, or a two-stage extract — so the same Signature can run against models with widely different formatting strengths.
+An adapter is the layer between a `Signature` and the LM. It formats the signature’s instructions, fields, and demos into chat messages, sends the call, and parses the LM’s response back into typed Python values. Different adapters use different prompt shapes — chat markers, JSON, or XML — so the same Signature can run against models with widely different formatting strengths.
 
 Read this when you want to know what the prompt looks like on the wire, why a typed field parses one way and not another, where the `[[ ## field_name ## ]]` markers come from, or which adapter to switch to when ChatAdapter is misbehaving.
 
@@ -40,21 +40,13 @@ Toggleable; on by default. The first time the LM produces malformed `[[ ## ## ]]
 
 It checks `lm.supported_params` and falls through tiers: OpenAI-style `response_format: json_schema` first, then `json_object` mode, then plain text JSON. The first tier is the most reliable because the model is constrained at decoding time, not only instructed.
 
-### 9. TwoStepAdapter splits generation from extraction
-
-!!! warning "Deprecated in DSPy 3.5"
-
-    `dspy.TwoStepAdapter` will be removed in DSPy 3.6. Use `dspy.JSONAdapter()` for models supporting structured outputs, or `dspy.XMLAdapter()` otherwise. `JSONAdapter` automatically requests native structured outputs when the LM and output schema support them. Neither replacement uses a separate extraction LM; migration changes the prompting and extraction strategy.
-
-TwoStepAdapter remains available until removal. Stage one: the main LM gets the task as plain prose, no field markers, and produces free-form text. Stage two: a smaller extractor LM with ChatAdapter reads the output and pulls out the declared fields.
-
-### 10. Field marker format is hard-coded
+### 9. Field marker format is hard-coded
 
 `[[ ## name ## ]]` is the pattern, chosen for low collision and clean regex. The brackets-plus-hashes shape is unlikely to appear in real text or code, and the symmetry makes the parser simple. There’s no config knob to change it. JSONAdapter and XMLAdapter use their own formats; if you want a different chat-style format, subclass `Adapter`.
 
-### 11. Finetuning data export is per-adapter
+### 10. Finetuning data export is per-adapter
 
-`format_finetune_data` is implemented on ChatAdapter (OpenAI message format); JSONAdapter raises `NotImplementedError`; TwoStepAdapter doesn’t support it either. If you’re using `BootstrapFinetune`, stay on ChatAdapter or implement `format_finetune_data` on the adapter of your choice.
+`format_finetune_data` is implemented on ChatAdapter (OpenAI message format); JSONAdapter raises `NotImplementedError`. If you’re using `BootstrapFinetune`, stay on ChatAdapter or implement `format_finetune_data` on the adapter of your choice.
 
 ## API walkthrough
 
@@ -72,9 +64,6 @@ Outputs structured JSON. Internally extends ChatAdapter — formatting is simila
 The implicit default passes `use_native_function_calling=True`; explicit construction leaves it disabled unless requested. Uses `<field_name>...</field_name>` tags, with nested fields for objects and `<item>` for lists. Supports streaming and leading reasoning blocks. Use `<field/>` for null, `<field></field>` for an empty string. Untyped (`Any`) values still require user validation.
 
 Container-closing tag sequences are reserved inside strings. Undeclared object fields are rejected unless the schema allows extras.
-
-**`dspy.TwoStepAdapter(extraction_model: BaseLM, **kwargs)`**  
-Deprecated in DSPy 3.5; removal in DSPy 3.6. Prefer `dspy.JSONAdapter()` for models supporting structured outputs, or `dspy.XMLAdapter()` otherwise (see section 9). Two LM calls per inference, with a separate extraction LM using ChatAdapter. Doesn’t support finetuning.
 
 **`dspy.BAMLAdapter`**  
 JSON-backed, but renders the output schema in BAML-style commented Pydantic form. Worth trying when JSONAdapter’s raw JSON schema is too verbose for complex nested types.

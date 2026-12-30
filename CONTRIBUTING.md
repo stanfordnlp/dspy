@@ -87,6 +87,8 @@ typing scope on every commit, rather than only staged files, because changes to 
 
 ### Step 4. Create a Pull Request
 
+If your PR changes defaults, public APIs, saved-program or cache compatibility, deprecations, or dependencies, add a short entry under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) (and under `## Scheduled Removals` if you introduce a deprecation with a removal version). Internal refactors, docs, routine bug fixes, and additive features that keep existing defaults do not need an entry.
+
 Once your changes are ready, open a pull request from your branch in your fork to the main branch in the
 [DSPy repo](https://github.com/stanfordnlp/dspy).
 

@@ -6,6 +6,5 @@ API reference for DSPy adapters. Select a page below.
 - [Adapter](Adapter.md)
 - [ChatAdapter](ChatAdapter.md)
 - [JSONAdapter](JSONAdapter.md)
-- [TwoStepAdapter](TwoStepAdapter.md)
 - [XMLAdapter](XMLAdapter.md)
 <!-- END_API_INDEX -->

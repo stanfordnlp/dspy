@@ -28,9 +28,6 @@ def _is_openai_reasoning_model(model: str) -> bool:
 
 
 _ENGINE_SELECTIONS = ("auto", "lm15", "litellm")
-# Serialized custom engines: {"class": "pkg.module:Qual.Name", "state": {...}}.
-_ENGINE_CLASS_KEY = "class"
-_ENGINE_STATE_KEY = "state"
 
 
 def _check_engines(engine, async_engine) -> None:
@@ -64,81 +61,6 @@ def _refuse_client_settings(engine, kwargs, *, where: str = "dspy.LM") -> None:
             "Configure them on the engine, or for an HTTP provider declare it with "
             "dspy.lm15.register_provider(...) and drop engine="
         )
-
-
-def _engine_class_path(engine) -> str:
-    cls = type(engine)
-    return f"{cls.__module__}:{cls.__qualname__}"
-
-
-def _dump_engine(engine, name: str) -> dict[str, Any]:
-    dump = getattr(engine, "dump_state", None)
-    load = getattr(type(engine), "load_state", None)
-    if not callable(dump) or not callable(load):
-        raise TypeError(
-            f"{name}={type(engine).__name__} cannot be saved: a custom engine is saved when it implements "
-            "dump_state() -> dict (JSON-serializable, no secrets) and the classmethod load_state(state) "
-            "-> engine. Otherwise save the program without this LM and set it again after loading."
-        )
-    path = _engine_class_path(engine)
-    # The path must lead back to this class when loading (pickle's rule): a
-    # class defined inside a function or built dynamically would save fine
-    # and never load.
-    try:
-        found = _import_engine_class(path)
-    except (ImportError, TypeError, ValueError):
-        found = None
-    if found is not type(engine):
-        raise TypeError(
-            f"{name}={type(engine).__name__} cannot be saved: its class is not importable as `{path}`. "
-            "Define the engine class at module level so a loader can import it."
-        )
-    state = dump()
-    if not isinstance(state, dict):
-        raise TypeError(f"{name}.dump_state() must return a dict, got {type(state).__name__}")
-    import json
-
-    try:
-        json.dumps(state)
-    except (TypeError, ValueError) as exc:
-        raise TypeError(f"{name}.dump_state() must return JSON-serializable data: {exc}") from exc
-    return {_ENGINE_CLASS_KEY: path, _ENGINE_STATE_KEY: state}
-
-
-def _import_engine_class(class_path: str) -> type:
-    import importlib
-
-    module_name, _, qualname = class_path.partition(":")
-    if not module_name or not qualname:
-        raise ValueError(f"Serialized engine class path must be 'module:QualName', got {class_path!r}")
-    obj = importlib.import_module(module_name)
-    for part in qualname.split("."):
-        try:
-            obj = getattr(obj, part)
-        except AttributeError as exc:
-            raise ImportError(f"Serialized engine class `{class_path}` cannot be imported: {exc}") from exc
-    if not isinstance(obj, type):
-        raise TypeError(f"Serialized engine `{class_path}` is not a class")
-    return obj
-
-
-def _load_engine(record, name: str, *, allow_custom_lm_class: bool):
-    if not isinstance(record, dict) or _ENGINE_CLASS_KEY not in record:
-        raise ValueError(f"Serialized {name} must be a selection string or a {{'class', 'state'}} record")
-    class_path = record[_ENGINE_CLASS_KEY]
-    if not allow_custom_lm_class:
-        raise ValueError(
-            f"Refusing to import custom serialized engine class `{class_path}`. "
-            "Pass allow_unsafe_lm_state=True when loading trusted files to enable custom engines."
-        )
-    cls = _import_engine_class(class_path)
-    load = getattr(cls, "load_state", None)
-    if not callable(load):
-        raise TypeError(f"Serialized engine `{class_path}` has no load_state(state) classmethod")
-    engine = load(record.get(_ENGINE_STATE_KEY, {}))
-    if not callable(getattr(engine, "complete", None)):
-        raise TypeError(f"`{class_path}.load_state` must return an engine with complete(Request)")
-    return engine
 
 
 class LM(BaseLM):
@@ -298,7 +220,7 @@ class LM(BaseLM):
     @property
     def supports_decision_requests(self) -> bool:
         """Whether the engine accepts typed System One judgments instead of chat prompts."""
-        from dspy.clients.capabilities import resolve
+        from dspy.clients.backend_selection import resolve
         from dspy.lm15 import UnknownModelError, UnsupportedFeatureError
 
         if not isinstance(self.engine, str):
@@ -397,6 +319,8 @@ class LM(BaseLM):
         state = dict(self.__dict__)
         state.pop("_engine_lock", None)
         state.pop("_engine_store", None)
+        state.pop("_offline_route", None)
+        state.pop("_native_hints", None)
         return state
 
     def __setstate__(self, state):
@@ -532,14 +456,7 @@ class LM(BaseLM):
                 state["max_tokens"] = state["max_completion_tokens"]
             state.pop("max_completion_tokens")
 
-        if not isinstance(state.get("engine", "auto"), str):
-            if state["engine"] is not None:
-                state["engine"] = _load_engine(state["engine"], "engine", allow_custom_lm_class=allow_custom_lm_class)
-            if state.get("async_engine") is not None:
-                state["async_engine"] = _load_engine(
-                    state["async_engine"], "async_engine", allow_custom_lm_class=allow_custom_lm_class
-                )
-        elif state.get("async_engine") is not None:
+        if isinstance(state.get("engine", "auto"), str) and state.get("async_engine") is not None:
             raise ValueError("Serialized async_engine without a custom engine")
 
         return super().load_state(state, allow_custom_lm_class=allow_custom_lm_class)

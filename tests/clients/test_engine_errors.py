@@ -87,6 +87,21 @@ def test_all_exported_canonical_error_classes_have_an_explicit_policy():
     assert exported <= set(EXPECTED)
 
 
+def test_litellm_stream_error_names_the_provider_litellm_routed_to(monkeypatch):
+    from dspy.clients.engines import litellm_engine
+
+    class Source(list):
+        custom_llm_provider = "groq"  # LiteLLM's stream wrapper records the provider it routed to.
+
+    chunk = {"error": {"message": "slow down", "type": "rate_limit_error", "code": "rate_limit_exceeded"}}
+    backend = SimpleNamespace(completion=lambda **kwargs: Source([chunk]))
+    monkeypatch.setattr(litellm_engine, "get_litellm", lambda **kwargs: backend)
+    request = lm15.Request(model="test", messages=(lm15.Message.user("hello"),))
+    with pytest.raises(lm15.RateLimitError) as caught:
+        list(litellm_engine.LiteLLMEngine(custom_llm_provider="groq").stream(request))
+    assert caught.value.provider == "groq"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])

@@ -152,13 +152,19 @@ class SIMBA(Teleprompter):
             programs.append(prog)
             program_scores[new_idx] = score_list
 
+        def scores_by_program(outputs, num_programs: int, num_examples: int) -> list[list[float]]:
+            return [
+                [output["score"] for output in outputs[i * num_examples : (i + 1) * num_examples]]
+                for i in range(num_programs)
+            ]
+
         # Initialize the baseline program: index=0
         student = student.deepcopy()
         student.simba_idx = 0
         programs.append(student)
         program_scores[0] = []
 
-        winning_programs = [student]
+        winning_programs = [(None, student)]
 
         # Data shuffling
         data_indices = list(range(len(trainset)))
@@ -308,13 +314,8 @@ class SIMBA(Teleprompter):
             assert len(outputs) == len(exec_pairs) == len(system_candidates) * self.bsize
 
             # STEP 6: Compute average mini-batch scores for each new candidate
-            candidate_scores = []
-            for idx_cand, _ in enumerate(system_candidates):
-                start = idx_cand * self.bsize
-                end = (idx_cand + 1) * self.bsize
-                sys_scores = [outputs[i]["score"] for i in range(start, end)]
-                avg_sys_score = sum(sys_scores) / len(sys_scores)
-                candidate_scores.append(avg_sys_score)
+            batch_scores = scores_by_program(outputs, len(system_candidates), self.bsize)
+            candidate_scores = [sum(scores) / len(scores) for scores in batch_scores]
 
             logger.info(
                 f"Scores after {batch_idx+1} batches: {candidate_scores}, "
@@ -325,13 +326,10 @@ class SIMBA(Teleprompter):
             if candidate_scores:
                 best_idx_among_candidates = candidate_scores.index(max(candidate_scores))
                 best_program = system_candidates[best_idx_among_candidates]
-                winning_programs.append(best_program.deepcopy())
+                winning_programs.append((batch_idx, best_program.deepcopy()))
 
             # STEP 8: Register all new candidate systems in our global pool
-            for idx_cand, cand_sys in enumerate(system_candidates):
-                start = idx_cand * self.bsize
-                end = (idx_cand + 1) * self.bsize
-                sys_scores = [outputs[i]["score"] for i in range(start, end)]
+            for cand_sys, sys_scores in zip(system_candidates, batch_scores, strict=True):
                 register_new_program(cand_sys, sys_scores)
 
         M = len(winning_programs) - 1  # noqa: N806
@@ -343,20 +341,19 @@ class SIMBA(Teleprompter):
 
         program_idxs = list(dict.fromkeys(program_idxs))
 
-        candidate_programs = [winning_programs[i].deepcopy() for i in program_idxs]
+        selected_winners = [winning_programs[i] for i in program_idxs]
+        candidate_programs = [program.deepcopy() for _, program in selected_winners]
         logger.info(f"VALIDATION: Evaluating {len(candidate_programs)} programs on the full trainset.")
         exec_pairs = [(wrap_program(sys, self.metric), ex) for sys in candidate_programs for ex in trainset]
         outputs = run_parallel(exec_pairs)
 
         scores = []
-        for idx_prog, _ in enumerate(candidate_programs):
-            start = idx_prog * len(trainset)
-            end = (idx_prog + 1) * len(trainset)
-            sys_scores = [outputs[i]["score"] for i in range(start, end)]
+        train_scores = scores_by_program(outputs, len(candidate_programs), len(trainset))
+        for (batch_idx, _), sys_scores in zip(selected_winners, train_scores, strict=True):
             avg_score = sum(sys_scores) / len(sys_scores) if sys_scores else 0.0
             scores.append(avg_score)
-            if idx_prog != 0:
-                trial_logs[idx_prog - 1]["train_score"] = avg_score
+            if batch_idx is not None:
+                trial_logs[batch_idx]["train_score"] = avg_score
 
         # Build sorted list of {"score", "program"} dicts
         assert len(scores) == len(candidate_programs)

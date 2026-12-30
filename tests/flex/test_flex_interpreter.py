@@ -230,6 +230,19 @@ def test_lm_call_budget_is_enforced_per_forward(factory) -> None:
         assert flex(value=2).result == 1  # each forward starts with a fresh budget
 
 
+def test_concurrent_reservations_leave_room_for_a_smaller_call() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    budget = bridge._Budget(5)
+    with ThreadPoolExecutor(4) as pool:
+        calls = [pool.submit(budget.reserve, 2) for _ in range(8)]
+    assert sum(call.exception() is None for call in calls) == 2
+    assert sum(isinstance(call.exception(), CodeInterpreterError) for call in calls) == 6
+    budget.reserve(1)
+    with pytest.raises(CodeInterpreterError, match=r"budget \(5\)"):
+        budget.reserve(1)
+
+
 def test_lm_call_budget_can_be_disabled() -> None:
     flex = Flex(Doubler, interpreter_factory=dspy.LocalInterpreter, max_predictor_calls=None)
     assert flex._bridge._max_predictor_calls is None
@@ -838,15 +851,6 @@ def test_json_fields_exclusions_and_settings_cross_as_the_type_writes_them(facto
     out = flex(ship=_Ship(order=_Order(items="[1, 2]", secret="s"), count_=3))
     assert out.report == "[1,2] 6162 3 ['items', 'note']"  # the type's round-trip JSON: no excluded field in it
     assert (out.same.order.items, out.same.order.note, out.same.count, out.same.order.secret) == ([1, 2], b"ab", 3, "")
-
-
-def test_a_two_step_adapter_serves_the_sandbox_from_the_host() -> None:
-    main = DummyLM([{"result": "four, I think"}], adapter=dspy.ChatAdapter())
-    extraction = DummyLM([{"result": "4"}], adapter=dspy.ChatAdapter())
-    flex = Flex(Doubler, interpreter_factory=dspy.LocalInterpreter)
-    with dspy.context(lm=main, adapter=dspy.TwoStepAdapter(extraction)):
-        assert flex(value=2).result == 4
-    assert len(main.history) == len(extraction.history) == 1
 
 
 @pytest.mark.parametrize("factory", BACKENDS)

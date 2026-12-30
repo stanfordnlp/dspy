@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from dspy._vendor.lm15.registry import lookup
 from dspy.clients.engines.lm15_engine import LM15Engine, timeouts_for
-from dspy.lm15 import RouterConfig, UnknownModelError, UnsupportedFeatureError, _definitions
+from dspy.lm15 import RouterConfig, UnknownModelError, UnsupportedFeatureError, _binding_for, _definitions
 
 CLIENT_KEYS = {"api_key", "api_base", "base_url", "headers", "extra_headers", "timeout", "api_version",
                "azure_ad_token_provider", "organization", "project", "extra_query", "custom_llm_provider"}
@@ -26,6 +26,22 @@ class BackendSelection:
     resolution: object = None
     clients: dict = field(default_factory=dict, repr=False)
     model_type: str = "chat"
+
+
+def resolve(lm):
+    """Reuse only the offline route. Client settings and request options can change on every call."""
+    model, model_type, bindings = lm.model, lm.model_type, getattr(lm, "_providers", ())
+    # A copy may change the model or protocol. Catalog str subclasses can even
+    # name different providers for the same string, so resolve those each time.
+    key = model, model_type, bindings
+    cached = getattr(lm, "_offline_route", None)
+    if type(model) is str and cached is not None and cached[0] == key:
+        return cached[1]
+    config = RouterConfig(env={}, providers=_definitions(bindings))
+    route = LM15Engine(config, model_type=model_type).resolve(model)
+    if type(model) is str:
+        lm._offline_route = key, route
+    return route
 
 
 def compatibility_model(lm, selection):
@@ -55,13 +71,13 @@ def select_backend(lm, options=None, request=None):
     clients.update({key: val for key, val in (options or {}).items() if key in CLIENT_KEYS})
     native = spec != "litellm" and lm.model_type != "text"
     resolution = None
-    providers = _definitions(getattr(lm, "_providers", ()))
+    bindings = getattr(lm, "_providers", ())
     # A declared provider is resolved even under engine="litellm": its
     # LiteLLM route is built from the declaration (address, credential), not
     # from a model-string prefix LiteLLM may read as another service.
-    if native or lm.model_type == "auto" or (providers and lm.model_type != "text"):
+    if native or lm.model_type == "auto" or (bindings and lm.model_type != "text"):
         try:
-            resolution = LM15Engine(RouterConfig(env={}, providers=providers), model_type=lm.model_type).resolve(lm.model)
+            resolution = resolve(lm)
         except (UnknownModelError, UnsupportedFeatureError):
             if spec == "lm15":
                 raise
@@ -72,7 +88,8 @@ def select_backend(lm, options=None, request=None):
         # must not send a Responses route to Chat Completions on fallback.
         definition = None
         if resolution is not None:
-            definition = next((d for d in providers if d.id == resolution.provider), None) or lookup(resolution.provider)
+            binding = _binding_for(bindings, resolution.provider) if resolution.declared else None
+            definition = binding.definition if binding is not None else lookup(resolution.provider)
         model_type = "responses" if definition is not None and definition.dialect == "openai-responses" else "chat"
     if native and request is not None:
         from dspy.clients.requests import passthrough_keys
