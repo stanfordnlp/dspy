@@ -298,6 +298,7 @@ jobs:
           sed -i "/#replace_package_version_marker/{n;s/__version__ *= *\"[^\"]*\"/__version__=\"$VERSION\"/;}" ./dspy/__metadata__.py
           sed -i "/#replace_package_version_marker/{n;s/version *= *\"[^\"]*\"/version=\"$VERSION\"/;}" .github/.internal_dspyai/pyproject.toml
           sed -i "/#replace_dspy_version_marker/{n;s/dspy>=[^\"]*/dspy>=$VERSION/;}" .github/.internal_dspyai/pyproject.toml
+          sed -i "/^name = \"dspy\"$/{n;s/version = \"[^\"]*\"/version = \"$VERSION\"/;}" uv.lock
       - name: Open version bump PR for main
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:
@@ -307,6 +308,7 @@ jobs:
             pyproject.toml
             dspy/__metadata__.py
             .github/.internal_dspyai/pyproject.toml
+            uv.lock
           commit-message: Update versions for ${{ needs.extract-tag.outputs.version }}
           title: Update versions for ${{ needs.extract-tag.outputs.version }}
           body: |

@@ -8,8 +8,7 @@ from typing_extensions import TypedDict
 import dspy
 from dspy.adapters.chat_adapter import FieldInfoWithName
 from dspy.adapters.xml_adapter import XMLAdapter
-from dspy.primitives.repl_types import REPLEntry
-from tests.adapters.conftest import format_messages_and_lm_kwargs
+from tests.adapters.conftest import capability_lm, format_messages_and_lm_kwargs
 from tests.test_utils.engines import make_response, recording_lm
 
 
@@ -906,48 +905,6 @@ def test_xml_adapter_formats_nested_images():
     assert ImagePart(url="https://example.com/image4.jpg", media_type="image/jpeg") in messages[-1].parts
 
 
-def test_xml_adapter_with_code():
-    # Test with code as input field
-    class CodeAnalysis(dspy.Signature):
-        """Analyze the time complexity of the code"""
-
-        code: dspy.Code = dspy.InputField()
-        result: str = dspy.OutputField()
-
-    adapter = dspy.XMLAdapter()
-    prompt = adapter.format(CodeAnalysis, [], {"code": "print('Hello, world!')"})
-
-    assert len(prompt.messages) == 1
-
-    # The output field type description should be included in the system message even if the output field is nested
-    assert dspy.Code.description() in prompt.system
-
-    # The user message should include the question and the tools
-    assert "print('Hello, world!')" in prompt.messages[0].text
-
-    # Test with code as output field
-    class CodeGeneration(dspy.Signature):
-        """Generate code to answer the question"""
-
-        question: str = dspy.InputField()
-        code: dspy.Code = dspy.OutputField()
-
-    adapter = dspy.XMLAdapter()
-    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
-        mock_completion.return_value = make_response(
-            '<code>print("Hello, world!")</code>',
-            model="openai/gpt-4o-mini",
-        )
-        result = adapter(
-            dspy.LM(model="openai/gpt-4o-mini", cache=False),
-            {},
-            CodeGeneration,
-            [],
-            {"question": "Write a python program to print 'Hello, world!'"},
-        )
-        assert result[0]["code"].code == 'print("Hello, world!")'
-
-
 def test_xml_adapter_full_prompt():
     class QA(dspy.Signature):
         query: str = dspy.InputField()
@@ -986,15 +943,6 @@ def test_xml_adapter_full_prompt():
 
 
 def test_xml_adapter_native_only_outputs_do_not_request_text_fields():
-    class NativeLM(dspy.utils.DummyLM):
-        @property
-        def supports_function_calling(self):
-            return True
-
-        @property
-        def supports_reasoning(self):
-            return True
-
     def search(query: str) -> str:
         return query
 
@@ -1009,7 +957,7 @@ def test_xml_adapter_native_only_outputs_do_not_request_text_fields():
         Agent,
         [],
         {"question": "Find cats", "tools": [dspy.Tool(search)]},
-        lm=NativeLM([{}]),
+        lm=capability_lm(function_calling=True, reasoning=True),
     )
     assert messages[-1]["content"] == "<question>\nFind cats\n</question>"
     assert "Output format" not in messages[0]["content"]
@@ -1524,155 +1472,6 @@ def test_xml_adapter_format_exact_messages_with_incomplete_demo():
     assert messages == expected_messages
     expected_lm_kwargs = {}
     assert lm_kwargs == expected_lm_kwargs
-
-
-def test_xml_adapter_format_messages_and_lm_kwargs_with_repl_history_non_reasoning_lm():
-    class NonReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return False
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 20",
-                    max_output_chars=100,
-                ),
-            }
-        ]
-    )
-
-    messages, lm_kwargs = format_messages_and_lm_kwargs(
-        dspy.XMLAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=NonReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": "<reasoning>\nFirst explore the data\n</reasoning>\n\n<code>\nx = 10\nprint(f'x = {x}')\n</code>",
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "<repl_output>\nx = 20\n</repl_output>",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
-    assert "reasoning_effort" not in lm_kwargs
-
-
-def test_xml_adapter_format_messages_and_lm_kwargs_with_repl_history_reasoning_lm():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 20",
-                    max_output_chars=100,
-                ),
-            }
-        ]
-    )
-
-    messages, lm_kwargs = format_messages_and_lm_kwargs(
-        dspy.XMLAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=ReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": "<code>\nx = 10\nprint(f'x = {x}')\n</code>",
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "<repl_output>\nx = 20\n</repl_output>",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
-    assert "reasoning_effort" in lm_kwargs
-
-
-def test_xml_adapter_format_messages_and_lm_kwargs_with_repl_history_and_truncation():
-    class ReasoningLM(dspy.utils.DummyLM):
-        @property
-        def supports_reasoning(self):
-            return True
-
-    class REPLHistorySignature(dspy.Signature):
-        history: dspy.History = dspy.InputField()
-        variables_info: str = dspy.InputField()
-        reasoning: dspy.Reasoning = dspy.OutputField()
-        code: str = dspy.OutputField()
-
-    history = dspy.History(
-        messages=[
-            {
-                "variables_info": "INFO_1",
-                "repl_entry": REPLEntry(
-                    reasoning="First explore the data",
-                    code="x = 10\nprint(f'x = {x}')",
-                    output="x = 20",
-                    max_output_chars=4,
-                ),
-            }
-        ]
-    )
-
-    messages, _ = format_messages_and_lm_kwargs(
-        dspy.XMLAdapter(),
-        REPLHistorySignature,
-        [],
-        {"variables_info": "INFO_2", "history": history},
-        lm=ReasoningLM([{}]),
-    )
-
-    assert messages[1]["role"] == "user"
-    assert "INFO_1" in messages[1]["content"]
-    assert messages[2] == {
-        "role": "assistant",
-        "content": "<code>\nx = 10\nprint(f'x = {x}')\n</code>",
-    }
-    assert messages[3] == {
-        "role": "user",
-        "content": "<repl_output>\nx \n\n... (2 characters omitted) ...\n\n20\n</repl_output>",
-    }
-    assert messages[4]["role"] == "user"
-    assert "INFO_2" in messages[4]["content"]
-    assert "history" not in messages[4]["content"]
 
 
 def test_format_system_message():

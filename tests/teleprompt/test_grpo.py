@@ -40,6 +40,27 @@ def test_grpo_dataset_shuffler_with_num_ex_per_step_less_dataset():
         assert counter[i] == 10
 
 
+def test_grpo_validation_percentage_is_independent_of_train_reporting(caplog):
+    import logging
+
+    logger = logging.getLogger(__name__)
+    caplog.set_level(logging.INFO, logger=__name__)
+    valset = [dspy.Example(q="val", score=0.5).with_inputs("q")]
+    trainset = [dspy.Example(q="train", score=0.75).with_inputs("q")]
+    for report_train_scores in (False, True):
+        caplog.clear()
+        grpo = GRPO(
+            metric=lambda example, prediction: example.score,
+            exclude_demos=True,
+            report_train_scores=report_train_scores,
+            num_threads=1,
+        )
+        grpo.report_validation_metrics(lambda q: dspy.Prediction(a=q), trainset, valset, logger)
+        assert "Student program validation set score before training loop: 50.0" in caplog.messages
+        if report_train_scores:
+            assert "Student program training set score before training loop: 75.0" in caplog.messages
+
+
 def test_grpo_dataset_shuffler_with_num_ex_per_step_greater_dataset():
     dataset = [1, 2, 3]
     grpo = GRPO(

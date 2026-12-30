@@ -185,15 +185,45 @@ def test_remote_first_once_and_fallback(monkeypatch):
     assert metadata.source_info()["fallback_reason"] == "OSError"
 
 
-def test_valid_remote_map_is_adopted(monkeypatch):
+@pytest.mark.parametrize("encoding", ["", "gzip"])
+def test_valid_remote_map_is_adopted(monkeypatch, encoding):
+    import gzip
     import io
 
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
     data = metadata._snapshot()
     data["openai/test-remote"] = {"supports_reasoning": True}
-    with patch.object(metadata.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(data).encode())):
+    body = json.dumps(data).encode()
+    response = io.BytesIO(gzip.compress(body) if encoding else body)
+    response.headers = {"Content-Encoding": encoding}
+    with patch.object(metadata.urllib.request, "urlopen", return_value=response):
         assert metadata.model_info("openai-chat", "test-remote")["supports_reasoning"]
     assert metadata.source_info()["source"] == "remote"
+
+
+def test_slow_remote_map_falls_back_for_the_whole_process(monkeypatch):
+    import io
+    import threading
+
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
+    monkeypatch.setattr(metadata, "_FETCH_WAIT", 0.05)
+    data = metadata._snapshot()
+    data["openai/test-remote"] = {"supports_reasoning": True}
+    release, finished = threading.Event(), threading.Event()
+
+    def download(*args, **kwargs):
+        release.wait(5)
+        finished.set()
+        return io.BytesIO(json.dumps(data).encode())
+
+    with patch.object(metadata.urllib.request, "urlopen", side_effect=download):
+        assert metadata.model_info("openai-chat", "test-remote") == {}
+        release.set()
+        assert finished.wait(5)
+    # A download that finishes late never replaces the map chosen at first use.
+    assert metadata.model_info("openai-chat", "test-remote") == {}
+    assert metadata.source_info()["source"] == "local"
+    assert metadata.source_info()["fallback_reason"] == "TimeoutError"
 
 
 def answer(model, **usage):

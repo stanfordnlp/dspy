@@ -59,8 +59,8 @@ confidence thresholds, and tiling.
 
 ## Use with generative LMs
 
-The same type works with `ChatAdapter`, `JSONAdapter`, `XMLAdapter`, and
-`TwoStepAdapter`, including nested models, `list[BoundingBox]`, and optional
+The same type works with `ChatAdapter`, `JSONAdapter`, and `XMLAdapter`,
+including nested models, `list[BoundingBox]`, and optional
 boxes, subject to provider support. Generated coordinates receive the same
 validation but have no native TypeSafe confidence.
 

@@ -116,11 +116,6 @@ A meta-optimizer that runs a sequence specified as a string like `"p -> w -> p"`
 **`dspy.Ensemble(reduce_fn=None, size=None, deterministic=False)`**
 Not an optimizer in the usual sense — it composes already-compiled programs into one. `.compile(programs)` returns a module that runs each input through every program in parallel and reduces with `reduce_fn` (a custom function; defaults to majority voting via `dspy.majority`). Useful when several optimizer runs each produce a competent candidate and you want to combine them at inference time.
 
-### Specialized
-
-**`dspy.AvatarOptimizer(metric, max_iters=10, lower_bound=0, upper_bound=1, max_positive_inputs=10, max_negative_inputs=10, optimize_for="max")`**
-Built for agent-style programs. Partitions the trainset by metric into positive examples (high scores) and negative examples (low scores). On each iteration, asks an LM to read positive and negative examples and propose instruction edits that explain the difference, then evaluates the new instructions. Niche but useful when the metric is a clean pass/fail and you need readable agent instructions.
-
 ## Selection cheat sheet
 
 | Situation | Try |
@@ -134,7 +129,7 @@ Built for agent-style programs. Partitions the trainset by metric into positive 
 | Prompt-only has plateaued; the model is tunable | `BootstrapFinetune` |
 | You want to combine prompt + weight tuning | `BetterTogether` |
 | You have multiple competent programs to combine | `Ensemble` |
-| Agent / tool-use task | `AvatarOptimizer` or `GEPA` |
+| Agent / tool-use task | `GEPA` |
 
 ## Cross-links
 

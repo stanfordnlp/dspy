@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import shutil
 import textwrap
+from unittest.mock import Mock
 
 import pytest
 
@@ -251,6 +252,30 @@ def test_direct_tool_calls_go_through_the_tool_wrapper() -> None:
     program._bind_code(src('"3"'))
     with pytest.raises(CodeInterpreterError, match="not of type 'integer'"):
         program(q="x")
+
+
+def test_async_tool_called_directly_and_from_nested_rlm() -> None:
+    async def twice(n: int) -> str:
+        return str(2 * n)
+
+    tool = dspy.Tool(twice)
+    callback = Mock()
+    tool._validate_and_parse_args = Mock(wraps=tool._validate_and_parse_args)
+    program = Flex(Echo, tools=[tool], interpreter_factory=dspy.LocalInterpreter)
+    program._bind_code(
+        textwrap.dedent("""
+        class EchoModule(dspy.Module):
+            def forward(self, q):
+                direct = twice(3)
+                agent = dspy.RLM("q -> a", tools=[twice], max_iters=1)
+                return dspy.Prediction(a=direct + agent(q=q).a)
+    """)
+    )
+    lm = DummyLM([{"plan": "double", "code": "```python\nSUBMIT(a=twice(4))\n```"}])
+    with dspy.context(lm=lm, callbacks=[callback]):
+        assert program(q="x").a == "68"
+    assert tool._validate_and_parse_args.call_count == 2
+    assert callback.on_tool_start.call_count == callback.on_tool_end.call_count == 2
 
 
 @deno_required

@@ -252,6 +252,18 @@ def test_batch_with_failed_examples():
     assert str(exceptions[0]) == "test error"
 
 
+def test_parallel_reports_failures_per_call():
+    parallel = dspy.Parallel(num_threads=2, return_failed_examples=True, disable_progress_bar=True)
+
+    results, failed, errors = parallel([(int, ("bad",))])
+    assert parallel([(int, ("42",))]) == ([42], [], [])
+
+    assert results == [None]
+    assert failed == [("bad",)]
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+
+
 def test_parallel_timeout_and_straggler_limit_params():
     parallel_default = dspy.Parallel()
     assert parallel_default.timeout == 120

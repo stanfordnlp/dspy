@@ -391,6 +391,7 @@ os.environ[${JSON.stringify(key)}] = ${JSON.stringify(val)}
 }
 
 // Main loop using shared stdin reader
+let registeredToolNames = [];
 while (true) {
   const { value: line, done } = await stdinReader.next();
   if (done) break;
@@ -470,10 +471,13 @@ while (true) {
       }
     }
 
-    // Register SUBMIT with output signature
-    if (params.outputs) {
-      pyodide.runPython(makeSubmitWrapper(params.outputs));
+    for (const name of registeredToolNames) {
+      if (!toolNames.includes(name) && pyodide.globals.has(name)) pyodide.globals.delete(name);
     }
+    registeredToolNames = toolNames;
+
+    // Omitted outputs restore the default SUBMIT after a typed registration.
+    pyodide.runPython(makeSubmitWrapper(params.outputs));
 
     console.log(jsonrpcResult({
       tools: toolNames,
