@@ -224,7 +224,7 @@ def find_enum_member(enum, identifier):
 
     # If the identifier is not a valid enum member value, check if it's a valid enum member name,
     # since the identifier will be a member name for auto-valued enums
-    if identifier in enum.__members__:
+    if isinstance(identifier, str) and identifier in enum.__members__:
         return enum[identifier]
 
     raise ValueError(f"{identifier} is not a valid name or value for the enum {enum.__name__}")
