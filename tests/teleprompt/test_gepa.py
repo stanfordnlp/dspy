@@ -169,7 +169,16 @@ def test_gepa_adapter_evaluate_keeps_outputs_aligned_when_program_crashes(monkey
     assert result.outputs[1] is None
     assert result.outputs[2].output == "third"
     assert result.scores == [1.0, -0.5, 1.0]
-    assert [t["example_ind"] for t in result.trajectories] == [0, 2]
+    assert [t["example_ind"] for t in result.trajectories] == [0, 1, 2]
+    assert [t["example"] for t in result.trajectories] == batch
+    assert [t["score"] for t in result.trajectories] == result.scores
+    assert result.trajectories[1]["trace"] == []
+    assert result.trajectories[2]["prediction"].output == "third"
+
+    # GEPA skips component selection when there are no usable trajectories.
+    failed = adapter.evaluate(batch=[batch[1]], candidate={}, capture_traces=True)
+    assert failed.scores == [-0.5]
+    assert failed.trajectories == []
 
 
 def test_gepa_adapter_forwards_sparse_objective_scores():
