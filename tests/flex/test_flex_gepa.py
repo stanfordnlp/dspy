@@ -716,3 +716,21 @@ def test_flex_evaluation_reports_metric_scores_to_callbacks() -> None:
 
     assert result.scores == [1.0, 0.0, 0.0, 0.0]
     assert reported == [25.0]
+
+
+def test_flex_missing_score_preserves_objectives_and_feedback() -> None:
+    metric_result = dspy.Prediction(score=None, objective_scores={"cost": 0.25}, feedback="Try fewer calls.")
+    adapter = DspyAdapter(
+        student_module=dspy.Flex(Echo, interpreter_factory=dspy.LocalInterpreter),
+        metric_fn=lambda gold, pred: metric_result,
+        feedback_map={},
+        failure_score=-0.5,
+    )
+    with dspy.context(lm=DummyLM([{"a": "hi"}])):
+        result = adapter.evaluate([dspy.Example(q="hi").with_inputs("q")], {}, capture_traces=True)
+
+    assert result.scores == [-0.5]
+    assert result.objective_scores == [{"cost": 0.25}]
+    records = adapter.make_reflective_dataset({}, result, ["self"])["self"]
+    assert records[0]["Feedback"] == "Try fewer calls."
+    assert metric_result.score is None

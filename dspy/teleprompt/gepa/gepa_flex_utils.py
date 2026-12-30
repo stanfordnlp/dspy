@@ -225,7 +225,9 @@ def evaluate_with_trace(
     def score_example(example, prediction, program_trace):
         try:
             result = metric_fn(example, prediction, **_metric_scoring_kwargs(metric_fn, program_trace))
-            score = result.score if isinstance(result, Prediction) else result
+            if isinstance(result, Prediction) and result.score is None:
+                # Evaluate needs a numeric score, but GEPA still uses the objectives and feedback.
+                return result.copy(score=failure_score)
         except Exception as e:
             logger.warning(
                 "Metric raised while scoring an example; scoring it at failure_score: %s: %s",
@@ -233,7 +235,7 @@ def evaluate_with_trace(
                 e,
             )
             return failure_score
-        return failure_score if score is None else result  # Evaluate cannot average a None score
+        return failure_score if result is None else result
 
     trajs = bootstrap_trace_module.bootstrap_trace_data(
         program=program,
