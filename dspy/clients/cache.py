@@ -64,6 +64,7 @@ class Cache:
 
         self.enable_disk_cache = enable_disk_cache
         self.enable_memory_cache = enable_memory_cache
+        self.memory_max_entries = memory_max_entries
         self.disk_cache_dir = os.fspath(disk_cache_dir) if disk_cache_dir is not None else None
         # Each tier imports its backend in its own branch, so declining a tier also drops its dependency.
         if self.enable_memory_cache:
@@ -217,7 +218,15 @@ class Cache:
 
         with self._lock:
             with open(filepath, "rb") as f:
-                self.memory_cache = cloudpickle.load(f)
+                loaded = cloudpickle.load(f)
+
+            # A saved cache may have a larger capacity than this instance.
+            # Restore into the configured LRU so future writes remain bounded.
+            from cachetools import LRUCache
+
+            restored = LRUCache(maxsize=self.memory_max_entries)
+            restored.update(loaded)
+            self.memory_cache = restored
 
 
 def request_cache(

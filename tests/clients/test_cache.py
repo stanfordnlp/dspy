@@ -325,6 +325,34 @@ def test_save_and_load_memory_cache(cache, tmp_path):
         assert result == f"Response {requests.index(req)}"
 
 
+def test_load_memory_cache_respects_configured_capacity(tmp_path):
+    def make_cache(capacity):
+        return Cache(
+            enable_memory_cache=True,
+            enable_disk_cache=False,
+            disk_cache_dir=None,
+            memory_max_entries=capacity,
+        )
+
+    source = make_cache(5)
+    for i in range(5):
+        source.put({"prompt": str(i)}, str(i))
+    path = str(tmp_path / "cache.pkl")
+    source.save_memory_cache(path)
+
+    restored = make_cache(2)
+    restored.load_memory_cache(path, allow_pickle=True)
+    assert isinstance(restored.memory_cache, LRUCache)
+    assert restored.memory_cache.maxsize == 2
+    assert len(restored.memory_cache) == 2
+
+    for i in range(5, 10):
+        restored.put({"prompt": str(i)}, str(i))
+    assert len(restored.memory_cache) == 2
+    assert restored.get({"prompt": "9"}) == "9"
+    assert restored.get({"prompt": "0"}) is None
+
+
 def test_request_cache_decorator(cache):
     """Test the lm_cache decorator."""
     from dspy.clients.cache import request_cache
