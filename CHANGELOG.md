@@ -62,6 +62,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.PythonInterpreter` now picks up added, removed or replaced tools and edits to `output_fields` on the next `execute()` call. Calling a removed tool raises `NameError` in the sandbox instead of reporting an unknown host tool. Replace the callable to change its signature. ([#11217](https://github.com/stanfordnlp/dspy/pull/11217))
 - `dspy.BestOfN` and `dspy.Refine` now count failures separately for each call, raise immediately for `fail_count=0`, and raise the last error instead of returning `None` when every attempt fails.
 - `dspy.SIMBA` now records each evaluated winner's `train_score` in `trial_logs` under its original batch index, not its position among sampled winners.
+- `dspy.track_usage()` now gets the usage of items run by `dspy.Evaluate`, `dspy.Parallel` and `Module.batch` once all items are done, not after each item. The total includes slow items that were started again, and no longer changes later.
 - `DataLoader.from_huggingface` now propagates `AttributeError` raised while reading a split instead of retrying the split names as rows and raising a misleading `TypeError`.
 - OpenAI fine-tuning status checks and cancellation now propagate SDK errors instead of reporting transport failures as missing jobs or files. Polling no longer sleeps after observing a terminal status.
 - Tool results in a `dspy.History` are now sorted into the order of their calls, by ID. Before, results in another order were dropped together with their calls (with native tool calling) or looked like the answers to other calls (without it).
@@ -69,7 +70,7 @@ Add entries under the subsections below, creating a subsection if needed:
 - `dspy.LM` now matches OpenAI Chat compatibility overrides against the resolved model, not the provider prefix. For example, `gateway/reasoner` uses the reasoning settings for `reasoner`, just as capability checks do.
 - `dspy.LM` can now reload saved custom engines that subclass `dict` without mistaking the restored engine for a second serialized record.
 - On first use, DSPy now requests the upstream LiteLLM model metadata map gzip-compressed (about 0.4 MB instead of 6.6 MB) and waits at most 2 seconds in total for it, DNS included. Previously the 5-second timeout applied to each socket operation, so a dropped connection cost 5 seconds and a slow link could take much longer. If the download doesn't finish in time, the bundled snapshot is used for the rest of the process, as it already was when the download failed. `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. ([#11204](https://github.com/stanfordnlp/dspy/pull/11204))
-- `dspy.track_usage()` now counts LM calls made in the worker threads of `dspy.Evaluate`, `dspy.Parallel` and `Module.batch`. While an item runs, `dspy.settings.usage_tracker` holds only that item's usage, no longer what was used before it. The caller's tracker gets the usage once all items are done.
+- `dspy.track_usage()` now counts LM calls made in the worker threads of `dspy.Evaluate`, `dspy.Parallel` and `Module.batch`. While an item runs, `dspy.settings.usage_tracker` holds only that item's usage, no longer what was used before it.
 
 ### Deprecations
 
