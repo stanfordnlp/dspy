@@ -276,6 +276,78 @@ def test_react_unknown_tool_observation_can_continue():
     assert pred.answer == "done"
 
 
+def _tool_turn(*calls):
+    return {
+        "next_thought": "Call the tools.",
+        "tool_calls": dspy.ToolCalls.from_dict_list([{"name": name, "args": args} for name, args in calls]),
+    }
+
+
+async def _run_react(react, use_async, **inputs):
+    return await react.acall(**inputs) if use_async else react(**inputs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("submit_first", [False, True])
+@pytest.mark.parametrize("failed_tool", ["save_note", "missing_tool"])
+async def test_react_rejects_submit_when_another_call_in_the_turn_fails(use_async, submit_first, failed_tool):
+    def save_note(text: str) -> str:
+        raise RuntimeError("database offline")
+
+    calls = [(failed_tool, {"text": "soup"}), ("submit", {"answer": "Saved"})]
+    if submit_first:
+        calls.reverse()
+    lm = dspy.utils.DummyLM([_tool_turn(*calls), _tool_turn(("submit", {"answer": "Not saved"}))])
+
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        react = dspy.ReAct("question -> answer", tools=[save_note])
+        pred = await _run_react(react, use_async, question="Save a note")
+
+    assert (pred.answer, pred.termination_reason) == ("Not saved", "submit")
+    first_event = pred.history.messages[0]
+    assert "answer" not in first_event
+    results = {r.name: r for r in first_event["tool_calls"].tool_call_results.tool_call_results}
+    assert results[failed_tool].is_error is True
+    assert results["submit"].is_error is True
+    # The model must see the reason on its next turn.
+    assert f"Submission rejected: {failed_tool} failed" in str(lm.history[1]["messages"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_react_accepts_submit_when_other_calls_in_the_turn_succeed(use_async):
+    def save_note(text: str) -> str:
+        return "ok"
+
+    lm = dspy.utils.DummyLM([_tool_turn(("save_note", {"text": "soup"}), ("submit", {"answer": "Saved"}))])
+
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        react = dspy.ReAct("question -> answer", tools=[save_note])
+        pred = await _run_react(react, use_async, question="Save a note")
+
+    assert (pred.answer, pred.termination_reason) == ("Saved", "submit")
+    assert len(lm.history) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_react_rejected_submit_on_last_turn_falls_back_to_forced_submit(use_async):
+    def save_note(text: str) -> str:
+        raise RuntimeError("database offline")
+
+    lm = dspy.utils.DummyLM([
+        _tool_turn(("save_note", {"text": "soup"}), ("submit", {"answer": "Saved"})),
+        _tool_turn(("submit", {"answer": "Not saved"})),
+    ])
+
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
+        react = dspy.ReAct("question -> answer", tools=[save_note], max_iters=1)
+        pred = await _run_react(react, use_async, question="Save a note")
+
+    assert (pred.answer, pred.termination_reason) == ("Not saved", "forced_submit")
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("adapter_type", [dspy.ChatAdapter, dspy.JSONAdapter, dspy.XMLAdapter])
 def test_react_native_replay_preserves_tool_error_status(asynchronous, adapter_type):
