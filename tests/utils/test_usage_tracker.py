@@ -1,10 +1,12 @@
 import asyncio
+import threading
 from unittest import mock
 
 import pytest
 from pydantic import BaseModel
 
 import dspy
+from dspy.utils.parallelizer import ParallelExecutor
 from dspy.utils.usage_tracker import UsageTracker, track_usage
 
 
@@ -417,6 +419,36 @@ def test_track_usage_counts_calls_made_in_workers(num_threads):
         program.batch(devset, num_threads=num_threads, max_errors=9)
     assert tracker.get_total_tokens() == {"openai/gpt-4o-mini": {"total_tokens": 90}}
     assert seen == [10] * 9  # each item sees its own usage only
+
+
+def test_a_slow_item_that_was_started_again_counts_only_until_the_end():
+    release, finished = threading.Event(), threading.Event()
+    attempts = []
+
+    def work(item):
+        attempts.append(item)
+        add_usage = dspy.settings.usage_tracker.add_usage
+        if attempts.count("slow") == 1 and item == "slow":
+            add_usage("lm", {"total_tokens": 100})
+            release.wait(10)
+            add_usage("lm", {"total_tokens": 1000})
+            add_usage("another lm", {"total_tokens": 1000})
+            finished.set()
+        else:
+            add_usage("lm", {"total_tokens": 10})
+        return item
+
+    with dspy.track_usage() as outer:
+        with dspy.track_usage() as tracker:
+            executor = ParallelExecutor(num_threads=2, timeout=0.1, disable_progress_bar=True)
+            assert executor.execute(work, ["slow", "fast"]) == ["slow", "fast"]
+    assert sorted(attempts) == ["fast", "slow", "slow"]
+
+    used = {"lm": {"total_tokens": 120}}
+    assert tracker.get_total_tokens() == outer.get_total_tokens() == used
+    release.set()
+    assert finished.wait(10)
+    assert tracker.get_total_tokens() == outer.get_total_tokens() == used
 
 
 def test_non_numeric_usage_values_are_not_accumulated():

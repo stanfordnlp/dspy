@@ -17,7 +17,7 @@ import tqdm
 
 from dspy.dsp.utils.settings import settings, thread_local_overrides
 from dspy.utils.callback_context import _bind_active_call_id
-from dspy.utils.usage_tracker import track_usage
+from dspy.utils.usage_tracker import UsageTracker
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -78,18 +78,33 @@ class ParallelExecutor:
         """
         tqdm.tqdm._instances.clear()
         function = _bind_active_call_id(function)
-        if self.num_threads == 1:
-            return self._execute_sequential(function, data)
-        return self._execute_parallel(function, data)
+        run = self._execute_sequential if self.num_threads == 1 else self._execute_parallel
+        caller_tracker = settings.usage_tracker
+        if caller_tracker is None:
+            return run(function, data)
+
+        item_trackers: list[UsageTracker] = []
+
+        def tracked_function(item: T) -> R:
+            tracker = UsageTracker()
+            item_trackers.append(tracker)
+            with settings.context(usage_tracker=tracker):
+                return function(item)
+
+        try:
+            return run(tracked_function, data)
+        finally:
+            # A slow item that was started again may still be running. Count what it has used so far, but don't let it
+            # change the caller's totals later.
+            for tracker in list(item_trackers):
+                caller_tracker.add_all(tracker)
 
     def _wrap_function(self, user_function: Callable[[T], R]) -> Callable[[T], R | Exception | None]:
         def safe_func(item: T) -> R | Exception | None:
             if self.cancel_jobs.is_set():
                 return None
             try:
-                # Each item tracks its own usage, which the caller's tracker gets once the item is done.
-                with track_usage() if settings.usage_tracker else contextlib.nullcontext():
-                    return user_function(item)
+                return user_function(item)
             except Exception as e:
                 with self.error_lock:
                     self.error_count += 1
