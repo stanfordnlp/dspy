@@ -3,7 +3,7 @@ import types
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from functools import lru_cache
-from typing import Any, Union, get_args, get_origin
+from typing import Any, Literal, Union, get_args, get_origin
 from xml.sax.saxutils import quoteattr
 
 import pydantic
@@ -11,10 +11,12 @@ import regex
 from pydantic import TypeAdapter
 from typing_extensions import is_typeddict
 
-from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName
+from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _StreamBoundary
+from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
+    format_tool_calls,
     parse_value,
     serialize_for_json,
     translate_field_type,
@@ -26,6 +28,26 @@ from dspy.utils.exceptions import AdapterParseError
 _compile_xml_pattern = lru_cache(maxsize=128)(regex.compile)
 _xml_whitespace = re.compile(r"\s*")
 _xml_newline = re.compile(r"[ \t]*\r?\n")
+_literal_field = re.compile(r"<([A-Za-z_][\w.-]*)>(?:\n([^<]*)\n|([^<\r\n]*))</\1>(?:\n\s*|\Z)", re.ASCII)
+
+
+def _literal_fields(outputs, text):
+    """Recognize only complete, ordered scalar responses without embedded tags."""
+    fields = {}
+    pos = 0
+    for name, field in outputs.items():
+        if field.annotation not in (str, int, float, bool, Reasoning):
+            return None
+        match = _literal_field.match(text, pos)
+        if not match or name != match[1]:
+            return None
+        # Multiline leaves preserve whitespace inside the two framing newlines.
+        value = match[2].removesuffix("\r") if match[2] is not None else match[3].strip()
+        if field.annotation is Reasoning and not value.strip():
+            return None  # An empty object lacks the required content field.
+        fields[name] = value
+        pos = match.end()
+    return fields if pos == len(text) else None
 
 
 class XMLAdapter(ChatAdapter):
@@ -35,9 +57,14 @@ class XMLAdapter(ChatAdapter):
     and prose without escaping them.
     """
 
+    @staticmethod
+    def _stream_boundary(field_name: str) -> _StreamBoundary:
+        return _StreamBoundary(f"<{field_name}>", re.compile(rf"</{field_name}>"), ("<", "</"), "</")
+
     def format_field_with_value(self, fields_with_values: dict[FieldInfoWithName, Any]) -> str:
         output = []
         for field, value in fields_with_values.items():
+            value = format_tool_calls(field.info, value)
             serialized = serialize_for_json(value)
             is_output = (field.info.json_schema_extra or {}).get("__dspy_field_type") == "output"
             nested = isinstance(serialized, (dict, list)) and self._uses_nested_xml(field.info.annotation)
@@ -106,6 +133,8 @@ class XMLAdapter(ChatAdapter):
         )
         nodes = []
         for field in signature.output_fields.values():
+            if field.annotation in (str, int, float, bool):
+                continue  # Scalar leaves cannot introduce nulls or dictionary keys.
             schema = TypeAdapter(field.annotation).json_schema()
             if self._uses_nested_xml(field.annotation):
                 nodes.append(schema)
@@ -122,7 +151,10 @@ class XMLAdapter(ChatAdapter):
             elif isinstance(node, list):
                 nodes.extend(node)
         if nullable:
-            text += " Use <field/> for null and <field></field> for an empty string."
+            text += (
+                " For null, self-close the field's own tag."
+                " For an empty string, use an opening and closing tag with no content."
+            )
         if mapping:
             text += ' Dictionary keys: <entry key="...">; escape key attributes only.'
         return self.format_field_structure(signature) + "\n\n" + text
@@ -130,14 +162,21 @@ class XMLAdapter(ChatAdapter):
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         fields = {}
         context = "Failed to parse XML"
-        schemas = {
-            name: TypeAdapter(field.annotation).json_schema(by_alias=False)
-            for name, field in signature.output_fields.items()
-        }
+        outputs = signature.output_fields
+        text = completion.strip()
+        literals = _literal_fields(outputs, text)
+        if literals is None:
+            schemas = {name: TypeAdapter(field.annotation).json_schema(by_alias=False) for name, field in outputs.items()}
         try:
+            if literals is not None:
+                for name, value in literals.items():
+                    context = f"Failed to parse field {name}"
+                    fields[name] = parse_value(value, outputs[name].annotation)
+                return fields
+
             root = ET.Element("dspy_root")
-            prefix = _XMLPrefixParser(signature.output_fields)
-            text = prefix.feed(completion.strip(), final=True)
+            prefix = _XMLPrefixParser(outputs)
+            text = prefix.feed(text, final=True)
             if text is None:
                 raise ET.ParseError("Incomplete leading thought block")
             if prefix.fenced:
@@ -150,9 +189,9 @@ class XMLAdapter(ChatAdapter):
             parser = _XMLParser(root, {"properties": schemas}, {})
             parser.feed(text, final=True)
             elements = self._group_children(root)
-            if "<" in parser.buffer or {child.tag for child in root} - signature.output_fields.keys():
+            if "<" in parser.buffer or {child.tag for child in root} - outputs.keys():
                 raise ET.ParseError("Unexpected output field or closing tag")
-            for name, field in signature.output_fields.items():
+            for name, field in outputs.items():
                 if name not in elements:
                     continue
                 context = f"Failed to parse field {name}"
@@ -176,8 +215,8 @@ class XMLAdapter(ChatAdapter):
                 lm_response=completion,
                 message=f"{context}: {e}",
             ) from e
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="XMLAdapter", signature=signature, lm_response=completion, parsed_result=fields
             )
@@ -192,7 +231,8 @@ class XMLAdapter(ChatAdapter):
         for choice in choices:
             if choice.get("type") == "array":
                 names.add("item")
-                siblings.extend(cls._schemas(choice.get("items", {}), definitions))
+                for item in choice.get("prefixItems", [choice.get("items", {})]):
+                    siblings.extend(cls._schemas(item, definitions))
             else:
                 siblings.append(choice)
         for sibling in siblings:
@@ -210,14 +250,15 @@ class XMLAdapter(ChatAdapter):
         return rf"(?:{opening}|{enclosing})"
 
     @classmethod
-    def _schemas(cls, schema: dict, definitions: dict, child: str | None = None) -> list[dict]:
+    def _schemas(cls, schema: dict, definitions: dict, child: str | None = None, index: int = 0) -> list[dict]:
         schema = definitions.get(schema.get("$ref", "").rsplit("/", 1)[-1], schema)
         if choices := schema.get("anyOf", schema.get("oneOf")):
-            return [s for branch in choices for s in cls._schemas(branch, definitions, child)]
+            return [s for branch in choices for s in cls._schemas(branch, definitions, child, index)]
         if child is None:
             return [schema]
         if schema.get("type") == "array":
-            item = schema.get("items", {})
+            prefix = schema.get("prefixItems", [])
+            item = prefix[index] if child == "item" and index < len(prefix) else schema.get("items", {})
             return [item] if child == "item" else cls._schemas(item, definitions, child)
         if schema.get("type") not in ("object", None):
             return []
@@ -258,8 +299,12 @@ class XMLAdapter(ChatAdapter):
                 return "..." if name in seen else example(schema["$defs"][name], seen | {name})
             if choices := node.get("anyOf", node.get("oneOf")):
                 return example(next(s for s in choices if s.get("type") != "null"), seen)
+            if "const" in node:
+                return node["const"]
+            if "enum" in node:
+                return "one of: " + "; ".join(str(value) for value in node["enum"])
             if node.get("type") == "array":
-                return [example(node.get("items", {}), seen)]
+                return [example(item, seen) for item in node.get("prefixItems", [node.get("items", {})])]
             if not node.get("properties") and isinstance(node.get("additionalProperties"), dict):
                 return {"example key": example(node["additionalProperties"], seen)}
             return {name: example(child, seen) for name, child in node.get("properties", {}).items()} or "..."
@@ -269,6 +314,7 @@ class XMLAdapter(ChatAdapter):
     @classmethod
     def _elements_to_value(cls, elements: list[ET.Element], schema: dict, definitions: dict) -> Any:
         schema = definitions.get(schema.get("$ref", "").rsplit("/", 1)[-1], schema)
+        coerce_literal = True
         if (
             len(elements) == 1
             and (schema.get("type") == "null" or {"type": "null"} in schema.get("anyOf", []))
@@ -282,6 +328,7 @@ class XMLAdapter(ChatAdapter):
             if len(tags) == 1 and (ref := discriminator.get("mapping", {}).get((tags[0].text or "").strip())):
                 return cls._elements_to_value(elements, {"$ref": ref}, definitions)
             choices = [choice for choice in choices if choice.get("type") != "null"]
+            coerce_literal = len(choices) == 1  # Leave multi-branch scalar unions to annotation validation.
             schema = choices[0]
             if list(elements[0]):
                 schema = next((choice for choice in choices if choice.get("type") != "string"), schema)
@@ -294,7 +341,11 @@ class XMLAdapter(ChatAdapter):
                     return [] if not text else text
             if len(elements) == 1 and (items := cls._group_children(elements[0]).get("item")):
                 elements = items
-            return [cls._elements_to_value([element], schema.get("items", {}), definitions) for element in elements]
+            prefix = schema.get("prefixItems", [])
+            return [
+                cls._elements_to_value([element], prefix[i] if i < len(prefix) else schema.get("items", {}), definitions)
+                for i, element in enumerate(elements)
+            ]
         element = elements[0]
         if schema.get("type") not in ("object", None) and list(element):
             raise ValueError("Scalar values cannot contain child fields")
@@ -303,6 +354,12 @@ class XMLAdapter(ChatAdapter):
             if schema.get("type") == "object" and not (element.text or "").strip():
                 return {}
             values = [element.text or "" for element in elements]
+            if coerce_literal and ("enum" in schema or "const" in schema):
+                annotation = Literal[tuple(schema["enum"] if "enum" in schema else [schema["const"]])]
+                try:
+                    values = [parse_value(value, annotation) for value in values]
+                except ValueError:
+                    pass  # Enum member names need the original annotation during field validation.
             return values[0] if len(values) == 1 else values
         properties = schema.get("properties", {})
         child_schema = schema.get("additionalProperties", {})
@@ -404,7 +461,7 @@ class _XMLParser:
             name = opening[1]
             element = ET.fromstring(opening[0] if opening[2] else opening[0] + f"</{name}>")
             key = element.get("key", name) if name == "entry" else name
-            children = XMLAdapter._schemas(schema, definitions, key)
+            children = XMLAdapter._schemas(schema, definitions, key, len(parent))
             if not children:
                 raise ET.ParseError(f"Unexpected field {key}")
             parent.append(element)

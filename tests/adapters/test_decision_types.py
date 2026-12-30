@@ -135,6 +135,17 @@ def test_predict_outputs_and_generated_schema(adapter, rich):
         assert schema["properties"]["category"]["enum"] == ["billing", "technical"]
 
 
+def test_reused_output_field_keeps_distinct_decision_instructions():
+    field = dspy.OutputField()
+    signature = dspy.Signature({"a": (Noul, field), "b": (Noul, field)})
+    config = {"a": {"instructions": "one"}, "b": {"instructions": "two"}}
+    adapter = resolve_adapter(None, dspy.ChatAdapter(), signature, config)
+    prepared = adapter._prepare(None, signature, [], {}, {})["signature"]
+    for name, question in config.items():
+        description = prepared.output_fields[name].json_schema_extra["desc"]
+        assert json.loads(description)["instructions"] == question["instructions"]
+
+
 @pytest.mark.parametrize("rich", [False, True])
 @pytest.mark.parametrize("evidence", [False, True])
 def test_inputs_to_both_backends_preserve_values_and_context(rich, evidence):

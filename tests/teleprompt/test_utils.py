@@ -1,8 +1,48 @@
+import subprocess
+import sys
 from unittest.mock import Mock, patch
 
 import dspy
+from dspy.teleprompt.simba_utils import recursive_mask
 from dspy.teleprompt.utils import create_n_fewshot_demo_sets, eval_candidate_program
 from dspy.utils.dummies import DummyLM
+
+
+def test_importing_optimizers_preserves_inspect_getfile():
+    # Use a fresh interpreter because test collection already imports the optimizers.
+    code = """
+import inspect
+original = inspect.getfile
+import dspy
+dspy.MIPROv2
+dspy.BootstrapFewShot
+assert inspect.getfile is original
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_simba_feedback_preserves_reasoning():
+    output = {"reasoning": dspy.Reasoning(content="because")}
+    assert recursive_mask(output) == {"reasoning": "because"}
+
+
+def test_simba_logs_subsampled_winner_under_original_batch():
+    class Program(dspy.Module):
+        step = 0
+
+        def __init__(self):
+            self.predict = dspy.Predict("x -> y")
+
+        def forward(self, x):
+            return self.step
+
+    steps = iter([1, 2, 3])
+    optimizer = dspy.SIMBA(metric=lambda example, pred: pred, bsize=1, num_candidates=1, max_steps=3, num_threads=1)
+    optimizer.strategies = [lambda bucket, program, **kwargs: setattr(program, "step", next(steps))]
+    with dspy.context(lm=DummyLM([])):
+        result = optimizer.compile(Program(), trainset=[dspy.Example(x=1).with_inputs("x")])
+
+    assert result.trial_logs == {0: {}, 1: {}, 2: {"train_score": 3.0}}
 
 
 class DummyModule(dspy.Module):

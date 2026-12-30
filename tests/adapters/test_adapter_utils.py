@@ -87,6 +87,13 @@ def test_parse_value_literal_non_string_members():
         parse_value("42", Literal[1, 2, 3])
 
 
+def test_parse_value_literal_equal_values_with_different_types():
+    # Native JSON values can compare equal to a member without having its type.
+    assert type(parse_value(True, Literal[1])) is int
+    assert type(parse_value(1.0, Literal[1])) is int
+    assert parse_value(1, Literal[True]) is True
+
+
 def test_parse_value_union():
     # Test Union with None (Optional)
     assert parse_value("test", Optional[str]) == "test"

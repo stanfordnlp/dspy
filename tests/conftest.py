@@ -1,4 +1,5 @@
 import copy
+import logging
 import os
 from collections.abc import Iterator
 from typing import Any
@@ -22,6 +23,26 @@ def _close_cache(cache: Any) -> None:
     disk_cache = getattr(cache, "disk_cache", None)
     if hasattr(disk_cache, "close"):
         disk_cache.close()
+
+
+@pytest.fixture(autouse=True)
+def propagate_dspy_logs() -> Iterator[None]:
+    """Let `caplog` see dspy's log records.
+
+    `configure_dspy_loggers` sets `propagate = False` on the `dspy` logger. Up to pytest 8.2 the
+    capture handler lives only on the root logger, so that flag stops `caplog` from seeing any dspy
+    record (pytest 9 also attaches it to the logger named in `caplog.at_level`, which is why these
+    assertions pass locally but fail under the minimum dependency profile). Without this fixture,
+    tests asserting on dspy log output instead depend on an earlier test having leaked
+    `propagate = True`, which is order-dependent under `-n auto --dist worksteal`.
+    """
+    logger = logging.getLogger("dspy")
+    original = logger.propagate
+    logger.propagate = True
+    try:
+        yield
+    finally:
+        logger.propagate = original
 
 
 @pytest.fixture(autouse=True)
@@ -116,10 +137,8 @@ def _interpreter_pool() -> Iterator[dict[str, Any]]:
 def pooled_interpreter(_interpreter_pool: dict[str, Any]):
     """A shared PythonInterpreter with per-test namespace restoration.
 
-    Per-test tools and output_fields may be set by mutating ``.tools`` /
-    ``.output_fields`` and clearing ``_tools_registered`` (the same protocol
-    RLM uses for caller-owned interpreters); teardown restores both along
-    with the sandbox's global namespace.
+    Tests may mutate ``.tools`` and ``.output_fields``. Teardown restores
+    both along with the sandbox's global namespace.
     """
     from dspy.primitives.code_interpreter import CodeInterpreterError
     from dspy.primitives.python_interpreter import PythonInterpreter
@@ -135,7 +154,6 @@ def pooled_interpreter(_interpreter_pool: dict[str, Any]):
     try:
         interpreter.tools.clear()
         interpreter.output_fields = None
-        interpreter._tools_registered = False
         interpreter.execute("_pool_reset()")
     except CodeInterpreterError:
         # The test that just ran killed the session. Surface that loudly on
@@ -154,7 +172,6 @@ def configure_pooled_interpreter(pooled_interpreter):
             pooled_interpreter.tools.update(tools)
         if output_fields is not None:
             pooled_interpreter.output_fields = output_fields
-        pooled_interpreter._tools_registered = False
         return pooled_interpreter
 
     return configure

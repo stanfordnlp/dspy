@@ -39,22 +39,24 @@ question='What is the color of the sky?'
 pred = generate_answer(question=question)
 ```
 
-### dspy.ProgramOfThought
+### dspy.RLM
+
+Use [RLM](api/modules/RLM.md) for sandboxed Python reasoning, with optional tools.
 
 ```python
-pot = dspy.ProgramOfThought(BasicQA)
+rlm = dspy.RLM(BasicQA)
 
 question = 'Sarah has 5 apples. She buys 7 more apples from the store. How many apples does Sarah have now?'
-result = pot(question=question)
+result = rlm(question=question)
 
 print(f"Question: {question}")
-print(f"Final Predicted Answer (after ProgramOfThought process): {result.answer}")
+print(f"Final Predicted Answer (after RLM process): {result.answer}")
 ```
 
 ### dspy.ReAct
 
 ```python
-react_module = dspy.ReAct(BasicQA)
+react_module = dspy.ReAct(BasicQA, tools=[])
 
 question = 'Sarah has 5 apples. She buys 7 more apples from the store. How many apples does Sarah have now?'
 result = react_module(question=question)
@@ -79,22 +81,6 @@ topK_passages = retriever(query).passages
 
 for idx, passage in enumerate(topK_passages):
     print(f'{idx+1}]', passage, '\n')
-```
-
-### dspy.CodeAct
-
-```python
-from dspy import CodeAct
-
-def factorial(n):
-    """Calculate factorial of n"""
-    if n == 1:
-        return 1
-    return n * factorial(n-1)
-
-act = CodeAct("n->factorial", tools=[factorial])
-result = act(n=5)
-result # Returns 120
 ```
 
 ### dspy.Parallel
@@ -254,30 +240,38 @@ your_dspy_program_compiled_ensemble = ensemble_optimizer.compile(programs[:3])
 
 ### BootstrapFinetune
 
+Use an existing program with LMs assigned as the teacher. Choose a training model
+and a provider that supports fine-tuning, and install that provider's dependencies
+and configure its credentials first. `model_to_finetune`, `finetuning_provider`,
+and `provider_train_kwargs` below are provider-specific: inference support alone
+does not imply fine-tuning support. Compiling generates teacher responses and
+starts training, which can incur costs.
+
 ```python
-from dspy.teleprompt import BootstrapFewShotWithRandomSearch, BootstrapFinetune
+import dspy
 
-#Compile program on current dspy.settings.lm
-fewshot_optimizer = BootstrapFewShotWithRandomSearch(metric=your_defined_metric, max_bootstrapped_demos=2, num_threads=NUM_THREADS)
-your_dspy_program_compiled = fewshot_optimizer.compile(your_dspy_program, trainset=trainset[:some_num], valset=trainset[some_num:])
+teacher = your_dspy_program
+student = teacher.deepcopy()
+student.set_lm(dspy.LM(model_to_finetune, provider=finetuning_provider))
 
-#Configure model to finetune
-config = dict(target=model_to_finetune, epochs=2, bf16=True, bsize=6, accumsteps=2, lr=5e-5)
-
-#Compile program on BootstrapFinetune
-finetune_optimizer = BootstrapFinetune(metric=your_defined_metric)
-finetune_program = finetune_optimizer.compile(your_dspy_program, trainset=some_new_dataset_for_finetuning_model, **config)
-
-finetune_program = your_dspy_program
-
-#Load program and activate model's parameters in program before evaluation
-ckpt_path = "saved_checkpoint_path_from_finetuning"
-LM = dspy.HFModel(checkpoint=ckpt_path, model=model_to_finetune)
-
-for p in finetune_program.predictors():
-    p.lm = LM
-    p.activated = False
+# Training options belong on the optimizer, not compile().
+finetune_optimizer = dspy.BootstrapFinetune(
+    metric=your_defined_metric,
+    train_kwargs=provider_train_kwargs,
+)
+finetune_program = finetune_optimizer.compile(
+    student, teacher=teacher, trainset=trainset,
+)
+# The returned program already has its fine-tuned LMs assigned.
 ```
+
+`trainset` contains `dspy.Example` objects with input keys set using
+`.with_inputs(...)`. The metric filters teacher traces, so enough successful
+examples must remain to meet the provider's training requirements. For example,
+OpenAI uses `{"n_epochs": 2}` for training options; local training uses
+`{"num_train_epochs": 2}`. Check provider availability before running a job.
+Local models also need their inference server launched before using the compiled
+program. See the [BootstrapFinetune API](api/optimizers/BootstrapFinetune.md).
 
 ### COPRO
 
@@ -371,6 +365,8 @@ qa_compiled = knn_optimizer.compile(student=ChainOfThought("question -> answer")
 ```
 
 ### BootstrapFewShotWithOptuna
+
+Deprecated in DSPy 3.6 for removal in 4.0. For demo-only search, use `BootstrapFewShotWithRandomSearch`; for Optuna-backed instruction and demo-set tuning, use `MIPROv2`. Neither reproduces choosing one demo per predictor from a single bootstrapped program. The `dspy[optuna]` extra remains available for `MIPROv2`.
 
 ```python
 from dspy.teleprompt import BootstrapFewShotWithOptuna

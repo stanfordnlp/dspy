@@ -1,3 +1,4 @@
+import collections
 import threading
 import time
 from unittest import mock
@@ -173,6 +174,62 @@ def test_sequential_tracks_failed_indices_and_exceptions():
     assert str(executor.exceptions_map[4]) == "test error for 5"
 
 
+def test_straggler_resubmission_completes_without_error():
+    """A task slower than the straggler timeout should still resolve (via resubmission)
+    rather than crashing the executor."""
+    def task(item):
+        time.sleep(1.3 if item == 0 else 0.01)
+        return item
+
+    data = [0, 1, 2]
+    executor = ParallelExecutor(num_threads=3, timeout=0.2, straggler_limit=3, disable_progress_bar=True)
+    results = executor.execute(task, data)
+
+    assert results == [0, 1, 2]
+
+
+def test_straggler_resubmitted_at_most_once_per_item():
+    """A persistently slow straggler must not be resubmitted unboundedly: the
+    "at most once per item" invariant means the task is invoked at most twice."""
+    calls = collections.Counter()
+    lock = threading.Lock()
+
+    def task(item):
+        with lock:
+            calls[item] += 1
+        # item 0 stays slow long enough for its resubmission to also become a
+        # straggler; without the fix it would be resubmitted again and again.
+        time.sleep(2.6 if item == 0 else 0.01)
+        return item
+
+    data = [0, 1, 2]
+    executor = ParallelExecutor(num_threads=4, timeout=0.2, straggler_limit=3, disable_progress_bar=True)
+    results = executor.execute(task, data)
+
+    assert results == [0, 1, 2]
+    assert calls[0] <= 2, f"straggler resubmitted more than once (invoked {calls[0]} times)"
+
+
+def test_timeout_zero_disables_straggler_resubmission():
+    """With timeout=0, straggler resubmission is disabled: a slow task is invoked
+    exactly once and the eval still completes."""
+    calls = collections.Counter()
+    lock = threading.Lock()
+
+    def task(item):
+        with lock:
+            calls[item] += 1
+        time.sleep(1.3 if item == 0 else 0.01)
+        return item
+
+    data = [0, 1, 2]
+    executor = ParallelExecutor(num_threads=4, timeout=0, straggler_limit=3, disable_progress_bar=True)
+    results = executor.execute(task, data)
+
+    assert results == [0, 1, 2]
+    assert calls[0] == 1
+
+
 def test_sequential_compare_results():
     """Sequential execution should track and display comparison metrics correctly."""
     def task(item):
@@ -183,6 +240,27 @@ def test_sequential_compare_results():
     results = executor.execute(task, data)
 
     assert results == [(1, False), (2, False), (3, True), (4, True), (5, True)]
+
+
+@pytest.mark.parametrize("num_threads", [1, 3])
+def test_scored_progress_excludes_none_and_failures(num_threads):
+    def task(i):
+        if i == 7:
+            raise ValueError("failed")
+        return None if i == 11 else (i, i / 4)
+
+    executor = ParallelExecutor(num_threads=num_threads, compare_results=True, disable_progress_bar=True)
+    with mock.patch.object(executor, "_update_progress") as update:
+        results = executor.execute(task, range(40))
+
+    assert executor.failed_indices == [7]
+    assert results == [None if i in (7, 11) else (i, i / 4) for i in range(40)]
+    assert update.call_args == mock.call(mock.ANY, (780 - 7 - 11) / 4, 38)
+
+
+def test_parallel_results_can_be_arbitrary_strings():
+    values = ["ready", "cancelled", "done"] * 20
+    assert ParallelExecutor(num_threads=2, disable_progress_bar=True).execute(str, values) == values
 
 
 @pytest.mark.parametrize("num_threads", [1, 3])

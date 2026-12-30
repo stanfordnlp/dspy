@@ -1,9 +1,11 @@
 import tempfile
 import uuid
+from unittest.mock import Mock, patch
 
 import pytest
 
 from dspy import Example
+from dspy.datasets import HotPotQA
 from dspy.datasets.dataset import Dataset
 
 dummy_data = """content,question,answer
@@ -15,6 +17,7 @@ dummy_data = """content,question,answer
 class CSVDataset(Dataset):
     def __init__(self, file_path, input_keys=None, **kwargs) -> None:
         import pandas as pd
+
         super().__init__(input_keys=input_keys, **kwargs)
         df = pd.read_csv(file_path)
         data = df.to_dict(orient="records")
@@ -34,6 +37,25 @@ def csv_file():
         tmp_file.write(dummy_data)
         tmp_file.flush()
         yield tmp_file.name
+
+
+def test_hotpotqa_without_unofficial_dev():
+    row = {
+        "id": "id",
+        "level": "hard",
+        "type": "bridge",
+        "question": "q",
+        "answer": "a",
+        "supporting_facts": {"title": ["t"]},
+    }
+    datasets = Mock()
+    datasets.load_dataset.side_effect = [[row] * 4, [row]]
+    with patch.dict("sys.modules", datasets=datasets):
+        dataset = HotPotQA(unofficial_dev=False)
+
+    assert len(dataset.train) == 3
+    assert dataset.dev == []
+    assert len(dataset.test) == 1
 
 
 def test_reset_seeds_accepts_zero():

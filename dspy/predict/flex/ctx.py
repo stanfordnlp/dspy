@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import ast
-import builtins
 import math
 import types
 import typing
 from dataclasses import dataclass, field
 from typing import Any, get_args, get_origin
 
+from dspy.adapters.types.decision import Choice, Noul, Score
 from dspy.primitives.facade import is_reserved_sandbox_name
 from dspy.signatures.field import PYDANTIC_CONSTRAINT_MAP
 
@@ -108,9 +108,6 @@ class FlexContext:
             except ValueError:
                 lines.append(f"    {fname} = {field}")
                 continue
-            # Quote annotations naming non-builtins, so the sandbox needn't import or define them.
-            if not {n.id for n in ast.walk(ast.parse(ann, mode="eval")) if isinstance(n, ast.Name)} <= vars(builtins).keys():
-                ann = repr(ann)
             lines.append(f"    {fname}: {ann} = {field}")
         return "\n".join(lines)
 
@@ -133,10 +130,16 @@ class FlexContext:
             parts.append("Available tools (in scope by name):\n" + "\n".join(tool_lines))
         if sandboxed:
             parts.append(
-                "This module runs in a sandbox: only the tools listed above may be passed to "
-                "dspy.ReActV2/dspy.RLM (their functions live on the host). A function you define inside "
-                "the module can be called directly in forward, but cannot be handed to those predictors."
+                "This module runs in a sandbox: the tools listed above run on the host, and functions you "
+                "define inside the module run in the sandbox. Either kind can be called directly in forward "
+                "or passed to dspy.ReAct/dspy.RLM."
             )
+            if custom := [name for name, t in self.custom_types().items() if _is_user_type(t)]:
+                parts.append(
+                    f"In the sandbox, values of {', '.join(sorted(custom))} are plain data, the JSON the type writes, "
+                    "like a dict of a model's fields: read them that way, and where the signature names the type, return "
+                    "such data, which the host reads as the type. The types' methods and properties stay on the host."
+                )
         return "\n\n".join(parts) if parts else "(no extra context)"
 
 
@@ -149,10 +152,25 @@ def _type_name(t: Any) -> str:
     return str(t).replace("typing.", "")
 
 
+def _is_user_type(t: type) -> bool:
+    """A type of the user's, whose values are plain data in the sandbox (see ``facade.HostValues``)."""
+    from dspy.primitives.facade import _import_path
+
+    return _import_path(t) is None
+
+
+def _decision_base(annotation: Any) -> type | None:
+    """The ``Noul``, ``Score`` or ``Choice`` that a configured decision type, like ``Choice[...]``, subscripts."""
+    if isinstance(annotation, type) and not annotation.__name__.isidentifier():
+        return next((base for base in (Noul, Score, Choice) if issubclass(annotation, base)), None)
+    return None
+
+
 def _collect_custom_types(annotation: Any, out: dict[str, type]) -> None:
     """Add every non-builtin type named anywhere in ``annotation`` to ``out``, keyed by name."""
     for arg in get_args(annotation):
         _collect_custom_types(arg, out)
+    annotation = _decision_base(annotation) or annotation  # Choice[...] is written with the name Choice
     if get_origin(annotation) is not None or annotation is type(None):
         return
     name = getattr(annotation, "__name__", None)
@@ -175,6 +193,10 @@ def _render_type_node(annotation: Any, custom_types: dict[str, type]) -> ast.exp
         return ast.Constant(value=None)
 
     origin = get_origin(annotation)
+    base = _decision_base(annotation)
+    if base is not None and custom_types.get(base.__name__) is base:
+        # dspy names a configured decision type as it is written, e.g. `Choice[('spam', 'Unsolicited'), ...]`.
+        return ast.parse(annotation.__name__, mode="eval").body
     if origin is None:
         name = getattr(annotation, "__name__", None)
         if annotation in _BUILTIN_TYPES:

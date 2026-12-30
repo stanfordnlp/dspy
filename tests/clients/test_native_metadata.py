@@ -1,6 +1,8 @@
 """Metadata loading, native capability decisions, and provider token accounting."""
 
 import json
+from dataclasses import replace
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +31,36 @@ def token_rates(monkeypatch):
                                        "cache_creation_input_token_cost": 3.75e-6},
         "gemini/gemini-2.5-flash": {"input_cost_per_token": 3e-7, "output_cost_per_token": 2.5e-6},
     })
+
+
+def test_tool_result_media_follows_route_policy():
+    lm = dspy.LM("openai/gpt-4o", engine="lm15", model_type="chat")
+    claude = dspy.LM("anthropic/claude-sonnet-4-5", engine="lm15")
+    # Media inside tool results follows each route's lm15 policy, not the Chat/Responses split.
+    assert lm.supported_tool_result_media == set()
+    assert claude.supported_tool_result_media == {"image", "document"}
+    assert dspy.LM("openai/gpt-4o", engine="lm15", model_type="responses").supported_tool_result_media == {
+        "image", "document",
+    }
+    assert dspy.LM("xai/grok-4", engine="lm15").supported_tool_result_media == {"image"}
+    # Gemini nests media in functionResponse parts only on the Gemini 3 class; 2.5 answers HTTP 400.
+    assert dspy.LM("gemini/gemini-3-flash-preview", engine="lm15").supported_tool_result_media == {"image", "document"}
+    assert dspy.LM("gemini/gemini-2.5-flash", engine="lm15").supported_tool_result_media == set()
+
+
+def test_tool_result_media_follows_the_backend_that_runs_the_request():
+    from dspy.clients.capabilities import tool_result_media
+    from dspy.clients.requests import build_request
+
+    claude = dspy.LM("anthropic/claude-sonnet-4-5", api_key="k")
+    assert tool_result_media(claude, {}, build_request(claude, "hi", {})) == {"image", "document"}
+    # Provider options lm15 cannot map send this request to LiteLLM, whose Chat writer carries no tool-result media.
+    options = {"extra_body": {"metadata": {"run": "1"}}}
+    assert tool_result_media(claude, options, build_request(claude, "hi", options)) == set()
+    # So does a part native planning refuses: Anthropic's Messages writer takes no audio.
+    audio = dspy.lm15.AudioPart(media_type="audio/wav", data="UklGRg==")
+    request = build_request(claude, dspy.adapters.Prompt(messages=(dspy.lm15.Message.user((audio,)),)), {})
+    assert tool_result_media(claude, {}, request) == set()
 
 
 def test_snapshot_loads():
@@ -61,6 +93,7 @@ def test_unknown_and_custom_capabilities(monkeypatch):
     class Engine:
         supports_function_calling = True
         supported_params = frozenset({"tools"})
+        supported_tool_result_media = frozenset({"image"})
 
         def complete(self, request):
             raise AssertionError("No generation during capability lookup")
@@ -68,6 +101,8 @@ def test_unknown_and_custom_capabilities(monkeypatch):
     lm = dspy.LM("custom", engine=Engine())
     assert lm.supports_function_calling
     assert lm.supported_params == {"tools"}
+    assert lm.supported_tool_result_media == {"image"}
+    assert dspy.LM("custom", engine=type("E", (), {"complete": lambda self, r: None})()).supported_tool_result_media == set()
 
 
 def test_lm15_restriction_beats_catalog(monkeypatch):
@@ -94,6 +129,52 @@ def test_missing_flags_inherit_but_false_and_prices_do_not(monkeypatch):
     assert metadata.model_info("openai-chat", "test")["supports_reasoning"] is False
 
 
+@pytest.mark.parametrize("prefix,target", [("", "gpt-7-test"), ("openai/", "gpt-7-test"),
+                                          ("openai/", "openai/gpt-7-test")])
+def test_pointer_aliases_supply_capabilities_and_prices(monkeypatch, prefix, target):
+    catalog = {
+        prefix + "test-latest": {"alias_of": target},
+        target: {"litellm_provider": "openai", "supports_function_calling": True,
+                 "supports_response_schema": False, "input_cost_per_token": 2e-6,
+                 "output_cost_per_token": 7e-6},
+        "fallback_generalizations": {"rules": [{
+            "pattern": "^gpt-7-test$", "model_info": {"supports_reasoning": True,
+                                                       "supports_response_schema": True},
+        }]},
+    }
+    monkeypatch.setattr(metadata, "_data", catalog)
+    lm = dspy.LM("openai:test-latest", engine="lm15")
+    assert lm.supports_function_calling
+    assert not lm.supports_response_schema
+    assert lm.supports_reasoning  # Rules match the target, not the alias spelling.
+    assert metadata.model_info("openai-chat", "gpt-7-test")["supports_reasoning"]
+    cost, _ = estimate_cost(answer("test-latest", input_tokens=3, output_tokens=5),
+                            provider="openai-chat", requested_model="test-latest")
+    assert cost == pytest.approx(41e-6)
+    assert metadata.model_info("gateway", "test-latest", namespaces=("openai",))["supports_function_calling"]
+    assert metadata.model_info("gateway", "test-latest", namespaces=()) == {}
+    assert metadata.model_info("azure", "test-latest") == {}
+    info = metadata.model_info("openai-chat", "test-latest")
+    info["supports_function_calling"] = False
+    assert metadata.model_info("openai-chat", "test-latest")["supports_function_calling"]
+    assert catalog[prefix + "test-latest"] == {"alias_of": target}
+
+
+@pytest.mark.parametrize("pointer", [
+    {"alias_of": "missing"}, {"alias_of": "openai/test-latest"},
+    {"alias_of": "another-alias"}, {"alias_of": []},
+    {"alias_of": "fallback_generalizations"},
+    {"alias_of": "target", "supports_function_calling": True},
+])
+def test_invalid_pointer_aliases_do_not_supply_metadata(monkeypatch, pointer):
+    monkeypatch.setattr(metadata, "_data", {
+        "openai/test-latest": pointer, "another-alias": {"alias_of": "target"},
+        "target": {"litellm_provider": "openai", "supports_function_calling": True},
+        "fallback_generalizations": {"rules": []},
+    })
+    assert metadata.model_info("openai-chat", "test-latest") == {}
+
+
 def test_remote_first_once_and_fallback(monkeypatch):
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
     with patch.object(metadata.urllib.request, "urlopen", side_effect=OSError("secret")) as fetch:
@@ -104,15 +185,45 @@ def test_remote_first_once_and_fallback(monkeypatch):
     assert metadata.source_info()["fallback_reason"] == "OSError"
 
 
-def test_valid_remote_map_is_adopted(monkeypatch):
+@pytest.mark.parametrize("encoding", ["", "gzip"])
+def test_valid_remote_map_is_adopted(monkeypatch, encoding):
+    import gzip
     import io
 
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
     data = metadata._snapshot()
     data["openai/test-remote"] = {"supports_reasoning": True}
-    with patch.object(metadata.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(data).encode())):
+    body = json.dumps(data).encode()
+    response = io.BytesIO(gzip.compress(body) if encoding else body)
+    response.headers = {"Content-Encoding": encoding}
+    with patch.object(metadata.urllib.request, "urlopen", return_value=response):
         assert metadata.model_info("openai-chat", "test-remote")["supports_reasoning"]
     assert metadata.source_info()["source"] == "remote"
+
+
+def test_slow_remote_map_falls_back_for_the_whole_process(monkeypatch):
+    import io
+    import threading
+
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP")
+    monkeypatch.setattr(metadata, "_FETCH_WAIT", 0.05)
+    data = metadata._snapshot()
+    data["openai/test-remote"] = {"supports_reasoning": True}
+    release, finished = threading.Event(), threading.Event()
+
+    def download(*args, **kwargs):
+        release.wait(5)
+        finished.set()
+        return io.BytesIO(json.dumps(data).encode())
+
+    with patch.object(metadata.urllib.request, "urlopen", side_effect=download):
+        assert metadata.model_info("openai-chat", "test-remote") == {}
+        release.set()
+        assert finished.wait(5)
+    # A download that finishes late never replaces the map chosen at first use.
+    assert metadata.model_info("openai-chat", "test-remote") == {}
+    assert metadata.source_info()["source"] == "local"
+    assert metadata.source_info()["fallback_reason"] == "TimeoutError"
 
 
 def answer(model, **usage):
@@ -127,28 +238,97 @@ def test_openai_cached_input_and_reasoning_are_not_double_counted(token_rates):
     assert details["kind"] == "estimate"
 
 
-def test_anthropic_disjoint_cache_counters(token_rates):
-    response = answer("claude-sonnet-4-5", input_tokens=100, output_tokens=30,
+def test_anthropic_cache_is_part_of_canonical_input(token_rates):
+    response = answer("claude-sonnet-4-5", input_tokens=160, output_tokens=30,
                       cache_read_tokens=40, cache_write_tokens=20)
     cost, _ = estimate_cost(response, provider="anthropic", requested_model=response.model)
     assert cost == pytest.approx(100 * 3e-6 + 40 * 3e-7 + 20 * 3.75e-6 + 30 * 1.5e-5)
 
 
-def test_gemini_reasoning_is_additional_output(token_rates):
-    response = answer("gemini-2.5-flash", input_tokens=100, output_tokens=30, reasoning_tokens=10)
-    cost, _ = estimate_cost(response, provider="gemini", requested_model=response.model)
+@pytest.mark.parametrize("served_tier", [None, "unspecified"])
+def test_gemini_reasoning_is_part_of_canonical_output(token_rates, served_tier):
+    response = answer("gemini-2.5-flash", input_tokens=100, output_tokens=40, reasoning_tokens=10)
+    if served_tier is not None:
+        response = replace(response, provider_data={"usageMetadata": {"serviceTier": served_tier}})
+    cost, details = estimate_cost(response, provider="gemini", requested_model=response.model)
     assert cost == pytest.approx(100 * 3e-7 + 40 * 2.5e-6)
+    assert details["kind"] == "estimate"
 
 
-def test_long_context_and_priority_rates(monkeypatch):
-    monkeypatch.setattr(metadata, "_data", {"openai/test": {
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("inputs", [200000, 200001])
+def test_long_context_and_priority_rates(monkeypatch, provider, inputs):
+    monkeypatch.setattr(metadata, "_data", {f"{provider}/test": {
+        "input_cost_per_token_priority": 1e-6,
+        "output_cost_per_token_priority": 4e-6,
         "input_cost_per_token_above_200k_tokens_priority": 2e-6,
         "output_cost_per_token_above_200k_tokens_priority": 8e-6,
     }})
-    response = answer("test", input_tokens=200001, output_tokens=30, reasoning_tokens=10)
+    response = answer("test", input_tokens=inputs, output_tokens=30, reasoning_tokens=10, cache_read_tokens=100000)
     request = Request(model="test", messages=(Message.user("hi"),), config=Config(service_tier="priority"))
-    cost, _ = estimate_cost(response, provider="openai-chat", requested_model="test", request=request)
-    assert cost == pytest.approx(200001 * 2e-6 + 30 * 8e-6)
+    cost, _ = estimate_cost(response, provider=provider, requested_model="test", request=request)
+    assert cost == pytest.approx((inputs * 1e-6 + 30 * 4e-6) * (2 if inputs > 200000 else 1))
+
+
+@pytest.mark.parametrize("inputs", [200000, 200001])
+@pytest.mark.parametrize("tier", [None, "priority"])
+def test_price_thresholds_belong_to_each_dimension_and_tier(monkeypatch, inputs, tier):
+    monkeypatch.setattr(metadata, "_data", {"vertex_ai/test": {
+        "input_cost_per_token": 1e-6,
+        "input_cost_per_token_above_100k_tokens": 2e-6,
+        "output_cost_per_token": 3e-6,
+        "input_cost_per_audio_token": 7e-6,
+        "input_cost_per_audio_token_above_200k_tokens": 9e-6,
+        "input_cost_per_token_priority": 4e-6,
+        "output_cost_per_token_priority": 6e-6,
+        "input_cost_per_audio_token_priority": 11e-6,
+        "input_cost_per_audio_token_above_300k_tokens_priority": 13e-6,
+    }})
+    response = answer("test", input_tokens=inputs, input_audio_tokens=50, cache_read_tokens=10,
+                      output_tokens=5, reasoning_tokens=2)
+    request = Request(model="test", messages=(Message.user("hi"),), config=Config(service_tier=tier))
+    cost, _ = estimate_cost(response, provider="vertex", requested_model="test", request=request)
+    # Cache/reasoning fall back to their ordinary dimension's independently selected rate.
+    expected = ((inputs - 50) * 4e-6 + 50 * 11e-6 + 5 * 6e-6 if tier else
+                (inputs - 50) * 2e-6 + 50 * (9e-6 if inputs > 200000 else 7e-6) + 5 * 3e-6)
+    assert cost == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("namespaces", [None, ("databricks",)])
+def test_scheduled_prices_follow_current_time_without_changing_catalog(monkeypatch, namespaces):
+    monkeypatch.setattr(metadata, "_data", {
+        "databricks/test": {
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_token_above_200k_tokens": 2e-6,
+            "output_cost_per_token": 4e-6,
+            "scheduled_pricing": [
+                None,
+                {"effective_at": "2027-01-01", "input_cost_per_token": 999},
+                {"effective_at": "invalid", "input_cost_per_token": 999},
+                {"effective_at": None, "input_cost_per_token": 999},
+                {"effective_at": "2027-02-02T08:00:00", "input_cost_per_token": 5e-6},
+                {"effective_at": "2027-02-01T09:00:00+01:00", "input_cost_per_token": 3e-6,
+                 "output_cost_per_token": 6e-6, "input_cost_per_token_above_200k_tokens": None,
+                 "source": "https://example.com/prices"},
+            ],
+        },
+        "databricks/alias": {"alias_of": "databricks/test"},
+    })
+    provider = "declared" if namespaces else "databricks"
+    # Deliberately revisit the promo period after both switches to detect catalog mutation.
+    for moment, input_rate, output_rate in (
+        ("2027-02-01T07:59:59", 2e-6, 4e-6),
+        ("2027-02-01T08:00:00", 3e-6, 6e-6),
+        ("2027-02-02T08:00:00", 5e-6, 6e-6),
+        ("2027-02-01T07:59:59", 2e-6, 4e-6),
+    ):
+        with patch("dspy.clients.costs.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(moment).replace(tzinfo=timezone.utc)
+            for model in ("test", "alias"):
+                cost, details = estimate_cost(answer(model, input_tokens=200001, output_tokens=10, cache_write_tokens=20),
+                                              provider=provider, requested_model=model, namespaces=namespaces)
+                assert cost == pytest.approx(200001 * input_rate + 10 * output_rate)
+                assert details["kind"] == "estimate"
 
 
 def test_unknown_price_and_malformed_metadata_do_not_fail_generation(monkeypatch):
@@ -262,6 +442,67 @@ async def test_native_estimated_cost_through_public_calls_and_cache(monkeypatch,
     assert lm.history[-1]["cost"] == cold["cost"]
     assert lm.history[-1]["cost_details"] == details
     assert lm.history[-1]["usage"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "xai", "openai"])
+async def test_canonical_usage_and_cost_through_provider_wire(monkeypatch, provider, asynchronous):
+    from dspy.utils.usage_tracker import track_usage
+    from tests.clients.test_lm_engine_execution import DualResponse, native_transport
+
+    monkeypatch.setattr(metadata, "_data", {f"{provider}/test": {
+        "input_cost_per_token": 2e-6, "output_cost_per_token": 7e-6,
+        "cache_read_input_token_cost": 1e-6, "cache_creation_input_token_cost": 3e-6,
+        "output_cost_per_reasoning_token": 11e-6,
+    }})
+    if provider == "anthropic":
+        body = {"model": "test", "role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 30,
+                    "cache_read_input_tokens": 40, "cache_creation_input_tokens": 20}}
+        inputs, outputs, cost = 160, 30, 510e-6
+    elif provider == "gemini":
+        body = {"modelVersion": "test", "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 30,
+                "thoughtsTokenCount": 10, "toolUsePromptTokenCount": 5, "totalTokenCount": 145}}
+        inputs, outputs, cost = 105, 40, 530e-6
+    else:
+        body = {"model": "test", "choices": [{"message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 30,
+                "total_tokens": 140 if provider == "xai" else 130,
+                "completion_tokens_details": {"reasoning_tokens": 10}}}
+        inputs, outputs, cost = 100, 40 if provider == "xai" else 30, 520e-6 if provider == "xai" else 450e-6
+    transport = native_transport(monkeypatch, [DualResponse(status=200, body=json.dumps(body).encode())])
+    lm = dspy.LM(f"{provider}/test", engine="lm15", model_type="chat", api_key="fake", cache=True)
+    with track_usage() as tracker:
+        assert (await lm.acall("canonical usage") if asynchronous else lm("canonical usage")) == ["ok"]
+        cold = lm.history[-1]
+        assert cold["usage"]["prompt_tokens"] == inputs
+        assert cold["usage"]["completion_tokens"] == outputs
+        assert cold["usage"]["total_tokens"] == inputs + outputs
+        assert cold["cost"] == pytest.approx(cost)
+        assert (await lm.acall("canonical usage") if asynchronous else lm("canonical usage")) == ["ok"]
+        assert tracker.get_total_tokens()[lm.model]["total_tokens"] == inputs + outputs
+    assert len(transport.requests) == 1
+    assert lm.history[-1]["usage"] == {}
+    assert lm.history[-1]["cost"] == cold["cost"]
+
+
+def test_pre_canonical_usage_cache_record_is_a_miss(monkeypatch):
+    from tests.clients.test_lm_engine_execution import native_transport, wire
+
+    transport = native_transport(monkeypatch, [wire("fresh")])
+    lm = dspy.LM("openai/gpt-4o-mini", engine="lm15", model_type="chat", api_key="fake", cache=True)
+    old = {"_dspy_format": "dspy-lm15-result-v1", "outputs": ["stale"], "usage": {}, "cost": 123,
+           "response_model": "test", "responses": [{"model": "test", "message": {"role": "assistant", "parts": []},
+           "usage": {"input_tokens": 10, "cache_read_tokens": 40, "output_tokens": 2}}]}
+    with monkeypatch.context() as m:
+        m.setattr(dspy.cache, "get", lambda *args: old)
+        assert lm("old accounting cache") == ["fresh"]
+    assert lm("old accounting cache") == ["fresh"]
+    assert len(transport.requests) == 1
+    assert lm.history[-1]["usage"] == {}
+    assert lm.history[-1]["cost"] != 123
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,14 @@ from dspy.lm15 import Request
 from tests.test_utils.engines import AsyncRecordingEngine, RecordingEngine
 
 
+def capability_lm(*, function_calling=False, reasoning=False, tool_result_media=()):
+    lm = dspy.utils.DummyLM([{}])
+    lm.engine.supports_function_calling = function_calling
+    lm.engine.supports_reasoning = reasoning
+    lm.engine.supported_tool_result_media = tool_result_media
+    return lm
+
+
 class StopAdapterCallCapture(BaseException):
     """Stop adapter execution after capturing the LM call.
 
@@ -69,6 +77,10 @@ class CapturingLM(dspy.BaseLM):
     @property
     def supported_params(self):
         return self.source_lm.supported_params
+
+    @property
+    def supported_tool_result_media(self):
+        return self.source_lm.supported_tool_result_media
 
 
 def format_request(adapter, signature, demos, inputs, lm_kwargs=None, lm=None) -> Request:

@@ -14,8 +14,7 @@ from dspy.adapters.json_adapter import JSONAdapter
 from dspy.adapters.types import History
 from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.tool import ToolCallResults, ToolCalls
-from dspy.primitives.repl_types import REPLHistory
-from dspy.utils.annotation import experimental
+from dspy.primitives.repl_types import REPLEntry, REPLHistory, restore_repl_events
 
 ReflectiveExample = TypedDict(
     "ReflectiveExample",
@@ -221,19 +220,22 @@ _COMPACTED_CHARS = 500
 
 
 def compact_history(history: History, max_chars: int = _COMPACTED_CHARS) -> History:
-    """Return a copy of `history` with every tool result longer than `max_chars` cut to that length.
+    """Return a copy of `history` with long tool results and REPL observations shortened.
 
-    Only the `value` of each `ToolCallResult` attached to a `ToolCalls` message value is shortened; a cut
-    value ends with a marker naming how many characters were removed. Thoughts, tool names, tool
-    arguments, user inputs, and error flags are untouched. The input is never mutated: `dspy.ReActV2`
-    appends to its `History` in place and the trace shares that object.
+    Tool result values use a prefix and a cut-count marker; REPL outputs retain their head and tail and
+    respect any smaller per-entry limit. Thoughts, code, user inputs, and error flags are untouched.
+    The input is never mutated: traces can share their History with the running program.
     """
     messages = []
-    for message in history.messages:
+    for message in restore_repl_events(history.messages):
         new_message = dict(message)
         for key, value in message.items():
             if isinstance(value, ToolCalls) and isinstance(value.tool_call_results, ToolCallResults):
                 new_message[key] = _compact_tool_calls(value, max_chars)
+            elif isinstance(value, REPLEntry):
+                new_message[key] = value.model_copy(update={
+                    "output": value.format_output(value.output, min(value.max_output_chars, max_chars)),
+                })
         messages.append(new_message)
     return history.model_copy(update={"messages": messages})
 
@@ -266,7 +268,6 @@ def compact_repl_history(history: REPLHistory, max_chars: int = _COMPACTED_CHARS
 # --------------------------------------------------------------------------- #
 
 
-@experimental(version="3.4.1")
 class InstructionProposer(ProposalFn):
     """GEPA's default instruction proposer.
 
@@ -341,29 +342,25 @@ class InstructionProposer(ProposalFn):
         self.truncate_history_outputs = truncate_history_outputs
         self.adapter = adapter if adapter is not None else JSONAdapter()
 
-        # Static fields come first so provider-side prompt caching can reuse them across calls. Each
-        # prepend lands at index 0, so they are added in reverse order of their final position.
-        signature = ProposeInstruction
-        if self._length_limit_text():
-            signature = signature.prepend(
-                "length_limit", dspy.InputField(desc="Hard limit on the length of the new instruction."), str
+        # Static fields come first so provider-side prompt caching can reuse them across calls.
+        static_fields = {}
+        if self.skills:
+            static_fields["reference_skills"] = dspy.InputField(
+                desc="Trusted reference material chosen by the user. Draw on it when writing the new instruction."
             )
         if self.additional_instructions:
-            signature = signature.prepend(
-                "additional_instructions",
-                dspy.InputField(desc="Additional requirements from the user for the new instruction. Follow them."),
-                str,
+            static_fields["additional_instructions"] = dspy.InputField(
+                desc="Additional requirements from the user for the new instruction. Follow them."
             )
-        if self.skills:
-            signature = signature.prepend(
-                "reference_skills",
-                dspy.InputField(
-                    desc="Trusted reference material chosen by the user. Draw on it when writing the new instruction."
-                ),
-                str,
+        if self._length_limit_text():
+            static_fields["length_limit"] = dspy.InputField(desc="Hard limit on the length of the new instruction.")
+
+        signature = ProposeInstruction
+        if static_fields or self.base_instructions:
+            signature = dspy.Signature(
+                {**static_fields, **ProposeInstruction.fields},
+                self.base_instructions or ProposeInstruction.instructions,
             )
-        if self.base_instructions:
-            signature = signature.with_instructions(self.base_instructions)
 
         self.propose = dspy.Predict(signature)
         self.compress = dspy.Predict(CompressInstruction) if self._length_limit_text() else None

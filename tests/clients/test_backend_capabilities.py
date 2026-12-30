@@ -34,7 +34,26 @@ def test_copy_recomputes_capabilities_without_mutating_source(monkeypatch):
     lm = dspy.LM("openai/gpt-4o")
     assert lm.supports_response_schema
     assert not lm.copy(model="openai/unlisted").supports_response_schema
+    assert lm.supported_tool_result_media == {"image", "document"}
+    assert not lm.copy(model_type="chat").supported_tool_result_media
     assert lm.supports_response_schema
+
+
+def test_decision_requests_follow_provider_on_equal_model_strings():
+    class CatalogModel(str):
+        provider = "typesafe"
+
+    lm = dspy.LM("gpt-4o")
+    assert not lm.supports_decision_requests
+    assert lm.copy(model=CatalogModel("gpt-4o")).supports_decision_requests
+
+
+def test_warm_capabilities_recheck_client_defaults(metadata):
+    lm = dspy.LM("openai/gpt-4o", engine="lm15")
+    assert lm.supports_reasoning
+    lm.kwargs["headers"] = {"x-test": "yes"}
+    with pytest.raises(dspy.LMUnsupportedFeatureError):
+        _ = lm.supports_reasoning
 
 
 def test_configuration_refusal_matches_execution(metadata):
@@ -49,6 +68,7 @@ def test_configuration_refusal_matches_execution(metadata):
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_adapter_rejects_unsupported_call_time_client_without_leaking_override(asynchronous, metadata):
     lm = dspy.LM("openai/gpt-4o", engine="lm15", cache=False)
+    assert lm.supports_response_schema
     adapter = dspy.JSONAdapter()
     args = (lm, {"custom_llm_provider": "alternate"}, dspy.Signature("question -> answer"), [], {"question": "hi"})
     with pytest.raises(dspy.LMUnsupportedFeatureError):

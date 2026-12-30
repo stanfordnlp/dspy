@@ -17,6 +17,13 @@ if importlib.util.find_spec("mcp") is None:
 _UNSET = object()
 
 
+def _without_titles(schema):
+    """``schema`` without the titles, which some versions of the MCP SDK add and others don't."""
+    if not isinstance(schema, dict):
+        return schema
+    return {key: _without_titles(value) for key, value in schema.items() if key != "title"}
+
+
 def make_call_tool_result(field_style, texts=(), structured=_UNSET, is_error=False):
     from mcp.types import TextContent
 
@@ -153,10 +160,7 @@ async def test_convert_mcp_tool():
             add_tool = convert_mcp_tool(session, response.tools[0])
             assert add_tool.name == "add"
             assert add_tool.desc == "Add two numbers"
-            assert add_tool.args == {
-                "a": {"title": "A", "type": "integer"},
-                "b": {"title": "B", "type": "integer"},
-            }
+            assert _without_titles(add_tool.args) == {"a": {"type": "integer"}, "b": {"type": "integer"}}
             assert add_tool.arg_types == {"a": int, "b": int}
             assert add_tool.arg_desc == {
                 "a": "No description provided. (Required)",
@@ -168,7 +172,7 @@ async def test_convert_mcp_tool():
             hello_tool = convert_mcp_tool(session, response.tools[1])
             assert hello_tool.name == "hello"
             assert hello_tool.desc == "Greet people"
-            assert hello_tool.args == {"names": {"title": "Names", "type": "array", "items": {"type": "string"}}}
+            assert _without_titles(hello_tool.args) == {"names": {"type": "array", "items": {"type": "string"}}}
             assert hello_tool.arg_types == {"names": list}
             assert hello_tool.arg_desc == {"names": "No description provided. (Required)"}
             assert await hello_tool.acall(names=["Bob", "Tom"]) == ["Hello, Bob!", "Hello, Tom!"]
@@ -185,22 +189,20 @@ async def test_convert_mcp_tool():
 
             assert nested_pydantic_tool.name == "get_account_name"
             assert nested_pydantic_tool.desc == "This extracts the name from account"
-            assert nested_pydantic_tool.args == {
+            assert _without_titles(nested_pydantic_tool.args) == {
                 "account": {
-                    "title": "Account",
                     "type": "object",
                     "required": ["profile", "account_id"],
                     "properties": {
                         "profile": {
-                            "title": "Profile",
                             "type": "object",
                             "properties": {
-                                "name": {"title": "Name", "type": "string"},
-                                "age": {"title": "Age", "type": "integer"},
+                                "name": {"type": "string"},
+                                "age": {"type": "integer"},
                             },
                             "required": ["name", "age"],
                         },
-                        "account_id": {"title": "Account Id", "type": "string"},
+                        "account_id": {"type": "string"},
                     },
                 }
             }
@@ -226,7 +228,7 @@ async def test_convert_mcp_tool():
 
 @pytest.mark.asyncio
 @pytest.mark.extra
-async def test_react_v2_native_mcp_end_to_end():
+async def test_react_native_mcp_end_to_end():
     """Exercise native messages and a real stdio MCP server without an API key."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -238,7 +240,7 @@ async def test_react_v2_native_mcp_end_to_end():
         supports_function_calling = True
 
         def complete(self, request):
-            pytest.fail("ReActV2 must use the async LM path")
+            pytest.fail("ReAct must use the async LM path")
 
     class NativeMCPEngine:
         def __init__(self):
@@ -277,7 +279,7 @@ async def test_react_v2_native_mcp_end_to_end():
             tools = [Tool.from_mcp_tool(session, tool) for tool in response.tools]
             with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_native_function_calling=True)):
                 pred = await asyncio.wait_for(
-                    dspy.ReActV2("question -> answer: int", tools=tools).acall(question="What is 25 + 17?"),
+                    dspy.ReAct("question -> answer: int", tools=tools).acall(question="What is 25 + 17?"),
                     timeout=15,
                 )
 
