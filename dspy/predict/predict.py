@@ -170,12 +170,13 @@ class Predict(Module, Parameter):
         elif not isinstance(lm, BaseLM):
             raise ValueError(f"LM must be a dspy.BaseLM, not {type(lm)}.")
 
-        # If temperature is unset or <=0.15, and n > 1, set temperature to 0.7 to keep randomness.
+        # With n > 1, raise a temperature <=0.15 to 0.7, so that the answers differ. Leave an unset one alone: models
+        # sample by default, and newer ones reject 0.7.
         defaults = lm.kwargs
         temperature = config.get("temperature") or defaults.get("temperature")
         num_generations = config.get("n") or defaults.get("n") or defaults.get("num_generations") or 1
 
-        if (temperature is None or temperature <= 0.15) and num_generations > 1:
+        if temperature is not None and temperature <= 0.15 and num_generations > 1:
             config["temperature"] = 0.7
 
         if "prediction" in kwargs:
