@@ -68,12 +68,16 @@ def _model_string(model: str, model_type: str, providers=()) -> str:
     """
     head, separator, rest = model.partition("/")
     if separator and rest:
+        spelling = canonical_provider(head)
+        from dspy.clients.backend_selection import NATIVE_ONLY_DIALECTS
+
+        if spelling in NATIVE_ONLY_DIALECTS:
+            return f"{spelling}:{rest}"
         if head in LITELLM_PROVIDER_PREFIXES:
             provider = LITELLM_PROVIDER_PREFIXES[head]
             if model_type in {"auto", "responses"}:
                 provider = {"openai-chat": "openai", "azure-chat": "azure"}.get(provider, provider)
             return f"{provider}:{rest}"
-        spelling = canonical_provider(head)
         for definition in providers:
             if spelling in definition.spellings:
                 return f"{definition.id}:{rest}"

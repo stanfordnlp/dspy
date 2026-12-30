@@ -156,6 +156,11 @@ def _capabilities(lm, options=None):
         )
     selection = select_backend(lm, options)
     route = selection.resolution
+    if route is not None:
+        from dspy.clients.backend_selection import dialect_spec_for
+
+        if dialect_spec_for(route.provider, getattr(lm, "_providers", ())) is not None:
+            return Capabilities()
     if not selection.native and not (route is not None and route.declared):
         return _litellm_capabilities(lm, selection)
     # Only the offline route and the process-wide metadata snapshot determine

@@ -7,8 +7,8 @@ from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic_core import PydanticUndefined
 
-from dspy.adapters.decision import resolve_adapter
 from dspy.adapters.decision_state import DecisionState
+from dspy.adapters.routing import resolve_adapter, validate_predict_fields
 from dspy.adapters.utils import _get_adapter, annotation_allows_none
 from dspy.clients.base_lm import BaseLM
 from dspy.dsp.utils.settings import _extend_trace, settings
@@ -86,7 +86,7 @@ class Predict(Module, Parameter):
 
         state["signature"] = self.signature.dump_state()
         if self.fields:
-            DecisionState(self.signature, self.fields)
+            validate_predict_fields(self.signature, self.fields)
             state["fields"] = copy.deepcopy(self.fields)
         state["lm"] = self.lm.dump_state() if self.lm else None
         return state
@@ -107,7 +107,7 @@ class Predict(Module, Parameter):
 
         restored_signature = self.signature.load_state(state["signature"])
         restored_fields = copy.deepcopy(state.get("fields", {}))
-        DecisionState(restored_signature, restored_fields)
+        validate_predict_fields(restored_signature, restored_fields)
         sanitized_lm_state = _sanitize_lm_state(state["lm"], allow_unsafe_lm_state) if state["lm"] else None
         restored_lm = (
             BaseLM.load_state(sanitized_lm_state, allow_custom_lm_class=allow_unsafe_lm_state)
