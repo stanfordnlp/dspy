@@ -173,7 +173,9 @@ class Predict(Module, Parameter):
         # With n > 1, raise a temperature <=0.15 to 0.7, so that the answers differ. Leave an unset one alone: models
         # sample by default, and newer ones reject 0.7.
         defaults = lm.kwargs
-        temperature = config.get("temperature") or defaults.get("temperature")
+        temperature = config.get("temperature")
+        if temperature is None:
+            temperature = defaults.get("temperature")
         num_generations = config.get("n") or defaults.get("n") or defaults.get("num_generations") or 1
 
         if temperature is not None and temperature <= 0.15 and num_generations > 1:

@@ -614,7 +614,16 @@ def test_config_management():
 
 
 @pytest.mark.parametrize(
-    "default, asked, sent", [(None, None, None), (0.0, None, 0.7), (None, 0.1, 0.7), (1.0, None, 1.0), (0.0, 1.0, 1.0)]
+    "default, asked, sent",
+    [
+        (None, None, None),
+        (0.0, None, 0.7),
+        (None, 0.0, 0.7),
+        (None, 0.1, 0.7),
+        (1.0, 0.0, 0.7),
+        (1.0, None, 1.0),
+        (0.0, 1.0, 1.0),
+    ],
 )
 def test_several_answers_raise_only_a_low_temperature(default, asked, sent):
     lm = DummyLM([{"answer": "a"}, {"answer": "b"}])
