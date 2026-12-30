@@ -324,3 +324,9 @@ def test_optuna_compile_uses_constructor_demo_limit_when_omitted(override, expec
         )
     assert compiled.predictor.demos
     assert len(optimizer.compiled_teleprompter.predictor.demos) == expected_demos
+
+
+def test_bootstrap_empty_trainset():
+    compiled = BootstrapFewShot().compile(Predict("question -> answer"), trainset=[])
+    assert compiled._compiled is True
+    assert compiled.demos == []
