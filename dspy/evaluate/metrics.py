@@ -4,11 +4,12 @@ import re
 import string
 import unicodedata
 from collections import Counter
+from typing import Protocol
 
 from dspy.dsp.utils.utils import print_message
 
 
-def EM(prediction, answers_list):  # noqa: N802
+def EM(prediction: str, answers_list: list[str]) -> bool:  # noqa: N802
     """Compute the Exact Match (EM) metric between a prediction and reference answers.
 
     Returns True if any reference exactly matches the prediction after normalization;
@@ -36,7 +37,7 @@ def EM(prediction, answers_list):  # noqa: N802
     return max(em_score(prediction, ans) for ans in answers_list)
 
 
-def F1(prediction, answers_list):  # noqa: N802
+def F1(prediction: str, answers_list: list[str]) -> float:  # noqa: N802
     """Compute the maximum token-level F1 score against reference answers.
 
     Strings are normalized (same as in `EM`) and whitespace-tokenized. The function
@@ -60,7 +61,7 @@ def F1(prediction, answers_list):  # noqa: N802
     return max(f1_score(prediction, ans) for ans in answers_list)
 
 
-def HotPotF1(prediction, answers_list):  # noqa: N802
+def HotPotF1(prediction: str, answers_list: list[str]) -> float:  # noqa: N802
     """Compute the maximum HotPotQA-style F1 score against reference answers.
 
     Like `F1`, but if either normalized side is one of {"yes", "no", "noanswer"}
@@ -84,7 +85,7 @@ def HotPotF1(prediction, answers_list):  # noqa: N802
     return max(hotpot_f1_score(prediction, ans) for ans in answers_list)
 
 
-def normalize_text(s):
+def normalize_text(s: str) -> str:
     """Normalize text for string and token comparisons.
 
     Steps:
@@ -107,23 +108,23 @@ def normalize_text(s):
     """
     s = unicodedata.normalize("NFD", s)
 
-    def remove_articles(text):
+    def remove_articles(text: str) -> str:
         return re.sub(r"\b(a|an|the)\b", " ", text)
 
-    def white_space_fix(text):
+    def white_space_fix(text: str) -> str:
         return " ".join(text.split())
 
-    def remove_punc(text):
+    def remove_punc(text: str) -> str:
         exclude = set(string.punctuation)
         return "".join(ch for ch in text if ch not in exclude)
 
-    def lower(text):
+    def lower(text: str) -> str:
         return text.lower()
 
     return white_space_fix(remove_articles(remove_punc(lower(s))))
 
 
-def em_score(prediction, ground_truth):
+def em_score(prediction: str, ground_truth: str) -> bool:
     """Compute boolean exact match after normalization.
 
     Args:
@@ -141,7 +142,7 @@ def em_score(prediction, ground_truth):
     return normalize_text(prediction) == normalize_text(ground_truth)
 
 
-def f1_score(prediction, ground_truth):
+def f1_score(prediction: str, ground_truth: str) -> float:
     """Compute token-level F1 between prediction and reference (after normalization).
 
     Strings are normalized (see `normalize_text`) and split by whitespace. F1 is
@@ -180,7 +181,7 @@ def f1_score(prediction, ground_truth):
     return f1
 
 
-def hotpot_f1_score(prediction, ground_truth):
+def hotpot_f1_score(prediction: str, ground_truth: str) -> float:
     """Compute HotPotQA-style token F1 with special labels.
 
     If either normalized string is in {"yes", "no", "noanswer"} and they differ,
@@ -218,7 +219,7 @@ def hotpot_f1_score(prediction, ground_truth):
     return f1
 
 
-def precision_score(prediction, ground_truth):
+def precision_score(prediction: str, ground_truth: str) -> float:
     """Compute token-level precision of prediction against reference (after normalization).
 
     Precision is (# overlapping tokens) / (# tokens in prediction). If there is no
@@ -270,7 +271,7 @@ def _passage_match(passages: list[str], answers: list[str]) -> bool:
     return any(passage_has_answers(psg, answers) for psg in passages)
 
 
-def _answer_match(prediction, answers, frac=1.0):
+def _answer_match(prediction: str, answers: list[str], frac: float = 1.0) -> bool:
     """Return True if prediction matches any answer.
 
     When `frac >= 1.0`, require exact match (EM). Otherwise, return whether the
@@ -282,7 +283,24 @@ def _answer_match(prediction, answers, frac=1.0):
     return F1(prediction, answers) >= frac
 
 
-def answer_exact_match(example, pred, trace=None, frac=1.0):
+class _Reference(Protocol):
+    @property
+    def answer(self) -> str | list[str]: ...
+
+
+class _AnswerPrediction(Protocol):
+    @property
+    def answer(self) -> str: ...
+
+
+class _PassagePrediction(Protocol):
+    @property
+    def context(self) -> list[str]: ...
+
+
+def answer_exact_match(
+    example: _Reference, pred: _AnswerPrediction, trace: object | None = None, frac: float = 1.0
+) -> bool:
     """Evaluate exact match or F1-thresholded match for an example/prediction pair.
 
     If `example.answer` is a string, compare `pred.answer` against it. If it's a list,
@@ -317,7 +335,7 @@ def answer_exact_match(example, pred, trace=None, frac=1.0):
     raise ValueError(f"Invalid answer type: {type(example.answer)}")
 
 
-def answer_passage_match(example, pred, trace=None):
+def answer_passage_match(example: _Reference, pred: _PassagePrediction, trace: object | None = None) -> bool:
     """Return True if any passage in `pred.context` contains the answer(s).
 
     Strings are normalized (and passages also use DPR normalization internally).

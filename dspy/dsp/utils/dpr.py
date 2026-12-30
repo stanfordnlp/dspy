@@ -6,6 +6,7 @@ Original license: https://github.com/facebookresearch/DPR/blob/main/LICENSE
 
 import logging
 import unicodedata
+from collections.abc import Iterable as _Iterable
 
 import regex
 
@@ -99,7 +100,7 @@ class SimpleTokenizer(Tokenizer):
         return Tokens(data, self.annotators)
 
 
-def has_answer(tokenized_answers, text):
+def has_answer(tokenized_answers: _Iterable[list[str]], text: str) -> bool:
     text = DPR_normalize(text)
 
     for single_answer in tokenized_answers:
