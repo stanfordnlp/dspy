@@ -1,4 +1,3 @@
-from dspy.teleprompt.avatar_optimizer import AvatarOptimizer
 from dspy.teleprompt.bettertogether import BetterTogether
 from dspy.teleprompt.bootstrap import BootstrapFewShot
 from dspy.teleprompt.bootstrap_finetune import BootstrapFinetune
@@ -34,7 +33,6 @@ except ModuleNotFoundError as error:
             )
 
 __all__ = [
-    "AvatarOptimizer",
     "BetterTogether",
     "BootstrapFewShot",
     "BootstrapFinetune",

@@ -1,3 +1,5 @@
+import pytest
+
 import dspy
 from dspy.utils.dummies import DummyLM
 
@@ -24,6 +26,26 @@ completions = [
         answer="blue",
     ),
 ]
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_construction_preserves_prefixes_without_deprecation_warnings():
+    comparison = dspy.MultiChainComparison("question -> answer")
+
+    assert comparison.predict.signature.dump_state() == {
+        "instructions": "Given the fields `question`, produce the fields `answer`.",
+        "fields": [
+            {"prefix": "Question:", "description": "${question}"},
+            {"prefix": "Student Attempt #1:", "description": "${reasoning attempt}"},
+            {"prefix": "Student Attempt #2:", "description": "${reasoning attempt}"},
+            {"prefix": "Student Attempt #3:", "description": "${reasoning attempt}"},
+            {
+                "prefix": "Accurate Reasoning: Thank you everyone. Let's now holistically",
+                "description": "${corrected reasoning}",
+            },
+            {"prefix": "Answer:", "description": "${answer}"},
+        ],
+    }
 
 
 def test_basic_example():

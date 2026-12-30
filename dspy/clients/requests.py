@@ -173,7 +173,10 @@ def build_request(lm, prompt, options: dict | None = None) -> Request:
         compat = selection.resolution.compat
         if isinstance(compat, str):
             compat = OpenAIChatCompat.preset(compat)
-        compat = compat.for_model(lm.model) if compat is not None else None
+        if compat is not None and compat.model_overrides:
+            # The Chat reader also checks overrides against the stub's model.
+            body["model"] = selection.resolution.model
+            compat = compat.for_model(body["model"])
     native_thinking = None
     if provider_controls and selection is not None:
         if not selection.native:
@@ -220,7 +223,8 @@ def build_request(lm, prompt, options: dict | None = None) -> Request:
             elif isinstance(kind, str) and kind and kind != "function":
                 try:
                     tool = request_from_openai_chat(
-                        {"model": lm.model, "messages": _STUB_MESSAGES, "tools": [tool]}, compat=compat,
+                        {"model": body["model"], "messages": _STUB_MESSAGES, "tools": [tool]},
+                        compat=compat,
                     ).tools[0]
                 except UnsupportedFeatureError:
                     tool = BuiltinTool(name=kind, config={key: value for key, value in tool.items() if key != "type"} or None)

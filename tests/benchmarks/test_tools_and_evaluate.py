@@ -25,6 +25,13 @@ def test_build_tool(benchmark):
     assert set(tool.args) == {"destination", "nights", "travelers", "refundable"}
 
 
+def test_call_scalar_tool(benchmark):
+    def convert(amount: float, rate: float, digits: int) -> float:
+        return round(amount * rate, digits)
+
+    assert benchmark(dspy.Tool(convert), amount=15.0, rate=1.25, digits=2) == 18.75
+
+
 def test_tool_as_function_schema(benchmark):
     tool = dspy.Tool(book_trip)
     assert benchmark(tool.as_function_tool) is not None
@@ -90,3 +97,20 @@ def test_evaluate_100_examples(benchmark):
             return evaluate(program)
 
     assert benchmark(run).score == 100.0
+
+
+def test_evaluate_local_batch(benchmark):
+    # Keep each prediction cheap so the cost of tracking progress is visible.
+    class Parity(dspy.Module):
+        def forward(self, number):
+            return dspy.Prediction(even=number % 2 == 0)
+
+    evaluate = dspy.Evaluate(
+        devset=[dspy.Example(number=i).with_inputs("number") for i in range(1000)],
+        metric=lambda example, prediction: prediction.even,
+        num_threads=1,
+        display_progress=False,
+    )
+    result = benchmark(evaluate, Parity())
+    assert result.score == 50.0
+    assert len(result.results) == 1000

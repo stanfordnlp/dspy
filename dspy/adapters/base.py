@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Any, get_origin
+from typing import Any, get_args, get_origin
 
 # Initialize lm15 before its submodules when clients and adapters load concurrently.
 from dspy.lm15 import Message, Request, Response, TextPart  # isort: skip
@@ -29,6 +29,8 @@ from dspy.utils.exceptions import AdapterParseError
 logger = logging.getLogger(__name__)
 
 _DEFAULT_NATIVE_RESPONSE_TYPES = [Citations, Reasoning]
+_TEMPLATE_TYPES = (str, int, float, bool, Reasoning, History, Tool, list[Tool], ToolCalls)
+_OPTIONAL_SCALARS = (str | None, int | None, float | None, bool | None)
 
 
 def _template_key(adapter, signature):
@@ -39,11 +41,17 @@ def _template_key(adapter, signature):
         return None
     fields = []
     for name, field in signature.model_fields.items():
-        if field.annotation not in (str, int, float, bool, Reasoning) or field.metadata or not field.is_required():
+        if field.metadata or not field.is_required():
             return None
+        annotation = field.annotation
+        if annotation not in _TEMPLATE_TYPES:
+            if annotation not in _OPTIONAL_SCALARS:
+                return None
+            # Union equality ignores order, but the order is visible in the prompt.
+            annotation = get_args(annotation)
         if any(type(value) not in (str, bool) for value in field.json_schema_extra.values()):
             return None
-        fields.append((name, field.annotation, tuple(field.json_schema_extra.items())))
+        fields.append((name, annotation, tuple(field.json_schema_extra.items())))
     return signature.__doc__, tuple(fields)
 
 
@@ -51,6 +59,14 @@ def _template_key(adapter, signature):
 def _prompt_instructions(adapter_type, signature, key):
     adapter = adapter_type()
     return adapter.format_system_message(signature), adapter.user_message_output_requirements(signature)
+
+
+@lru_cache(maxsize=128)
+def _without_fields(signature, names, key):
+    fields = signature.fields
+    for name in names:
+        del fields[name]
+    return Signature(fields, signature.instructions)
 
 
 def _plan_signature(signature, name, fallback_name, key):
@@ -182,8 +198,12 @@ class Adapter:
                 if lm_kwargs.get("parallel_tool_calls") is not None:
                     lm_kwargs.setdefault("tool_choice", "auto")
 
-                signature = signature.delete(tool_call_output_field_name)
-                signature = signature.delete(tool_call_input_field_name)
+                key = _template_key(self, signature)
+                if key is not None and settings.send_stream is None and not _get_active_callbacks(self):
+                    signature = _without_fields(signature, (tool_call_output_field_name, tool_call_input_field_name), key)
+                else:
+                    signature = signature.delete(tool_call_output_field_name)
+                    signature = signature.delete(tool_call_input_field_name)
             elif tool_call_output_field_name:
                 for key in ("tools", "tool_choice", "parallel_tool_calls"):
                     lm_kwargs.pop(key, None)
@@ -198,7 +218,9 @@ class Adapter:
                 signature = field.annotation.adapt_to_native_lm_feature(signature, name, lm, lm_kwargs)
 
         # Only surviving default reasoning fields need the explicit plan fallback.
-        for name in signature.output_fields:
+        for name, field in signature.output_fields.items():
+            if field.annotation is not Reasoning:
+                continue
             fallback_name = Reasoning._fallback_field_name(original_signature, name)
             if fallback_name != name:
                 # Callbacks and stream listeners can retain or edit the derived signature.
@@ -404,12 +426,17 @@ class Adapter:
                 if field.annotation is History and name in inputs_copy:
                     inputs_copy[name] = inputs_copy[name]._remap_fields(fallback_names)
 
-        # If the signature and inputs have conversation history, we need to format the conversation history and
-        # remove the history field from the signature.
+        key = _template_key(self, signature)
         history_field_name = self._get_history_field_name(signature)
         if history_field_name:
-            # In order to format the conversation history, we need to remove the history field from the signature.
-            signature_without_history = signature.delete(history_field_name)
+            # A custom history renderer can retain or mutate the signature it receives.
+            if type(inputs_copy.get(history_field_name)) is not History:
+                key = None
+            signature_without_history = (
+                _without_fields(signature, (history_field_name,), key)
+                if key is not None
+                else signature.delete(history_field_name)
+            )
             conversation_history = self.format_conversation_history(
                 signature_without_history,
                 history_field_name,
@@ -417,7 +444,6 @@ class Adapter:
             )
 
         messages = []
-        key = _template_key(self, signature)
         if key is None:
             system_message = self.format_system_message(signature)
             request_args = {"main_request": True}
@@ -546,20 +572,17 @@ class Adapter:
         Returns:
             A list of multiturn lm15 messages.
         """
+        if not demos:
+            return []
+        fields = signature.fields
         complete_demos = []
         incomplete_demos = []
 
         for demo in demos:
             # Check if all fields are present and not None
-            is_complete = all(k in demo and demo[k] is not None for k in signature.fields)
-
-            # Check if demo has at least one input and one output field
-            has_input = any(k in demo for k in signature.input_fields)
-            has_output = any(k in demo for k in signature.output_fields)
-
-            if is_complete:
+            if all(k in demo and demo[k] is not None for k in fields):
                 complete_demos.append(demo)
-            elif has_input and has_output:
+            elif any(k in demo for k in signature.input_fields) and any(k in demo for k in signature.output_fields):
                 # We only keep incomplete demos that have at least one input and one output field
                 incomplete_demos.append(demo)
 

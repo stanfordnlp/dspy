@@ -152,6 +152,27 @@ def test_custom_lm_load_state_requires_trusted_opt_in():
     assert loaded_instance.lm.deployment == "prod"
 
 
+@pytest.mark.parametrize(
+    ("invalid_state", "error"),
+    [
+        ({"lm": {LM_CLASS_STATE_KEY: "custom.LM"}}, ValueError),
+        ({"extended_signature": {}}, NotImplementedError),
+    ],
+)
+def test_rejected_load_preserves_predictor_state(invalid_state, error):
+    predictor = Predict("input -> output")
+    original = predictor.dump_state()
+    state = predictor.dump_state()
+    state["signature"]["instructions"] = "New instructions"
+    state["demos"] = [{"input": "new"}]
+    state.update(invalid_state)
+
+    with pytest.raises(error):
+        predictor.load_state(state)
+
+    assert predictor.dump_state() == original
+
+
 def test_nested_custom_lm_class_path_loads_for_trusted_state():
     predict_instance = Predict("input -> output")
     predict_instance.lm = OuterLMContainer.InnerLM(model="nested-model")
@@ -1007,6 +1028,17 @@ def test_dump_state_pydantic_non_primitive_types():
     demo_data = reloaded_state["demos"][0]
     assert demo_data["website_info"]["url"] == "https://www.example.com/"
     assert demo_data["website_info"]["created_at"] == "2021-01-01T12:00:00"
+
+
+def test_nested_example_json_exports():
+    url = pydantic.RootModel[HttpUrl]("https://example.com")
+    example = dspy.Example(x=dspy.Example(urls=(url,)))
+    predictor = Predict("x -> y")
+    predictor.demos = [example, dict(example)]
+    expected = {"x": {"urls": ["https://example.com/"]}}
+    assert json.loads(json.dumps(predictor.dump_state()["demos"])) == [expected, expected]
+    rows = dspy.Evaluate._prepare_results_output([(example, dspy.Prediction(y=url), 1)], "m")
+    assert json.loads(json.dumps(rows)) == [expected | {"y": "https://example.com/", "m": 1}]
 
 
 def test_trace_size_limit():

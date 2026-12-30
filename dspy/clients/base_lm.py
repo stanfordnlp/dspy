@@ -13,7 +13,9 @@ MAX_HISTORY_SIZE = 10_000
 GLOBAL_HISTORY = []
 LM_CLASS_STATE_KEY = "_dspy_lm_class"
 _BUILTIN_LM_CLASS_PATH = "dspy.clients.lm.LM"
-_MIGRATION_GUIDE = "https://dspy.ai/community/normalized-lm-api-migration/"
+# Serialized custom engines: {"class": "pkg.module:Qual.Name", "state": {...}}.
+_ENGINE_CLASS_KEY = "class"
+_ENGINE_STATE_KEY = "state"
 
 
 def record_history(client, entry):
@@ -57,6 +59,79 @@ def _import_lm_class(class_path: str) -> type:
         return obj
 
     raise ImportError(f"Could not import serialized LM class `{class_path}`.") from last_error
+
+
+def _engine_class_path(engine) -> str:
+    cls = type(engine)
+    return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _dump_engine(engine, name: str) -> dict[str, Any]:
+    dump = getattr(engine, "dump_state", None)
+    load = getattr(type(engine), "load_state", None)
+    if not callable(dump) or not callable(load):
+        raise TypeError(
+            f"{name}={type(engine).__name__} cannot be saved: a custom engine is saved when it implements "
+            "dump_state() -> dict (JSON-serializable, no secrets) and the classmethod load_state(state) "
+            "-> engine. Otherwise save the program without this LM and set it again after loading."
+        )
+    path = _engine_class_path(engine)
+    # The path must lead back to this class when loading (pickle's rule): a
+    # class defined inside a function or built dynamically would save fine
+    # and never load.
+    try:
+        found = _import_engine_class(path)
+    except (ImportError, TypeError, ValueError):
+        found = None
+    if found is not type(engine):
+        raise TypeError(
+            f"{name}={type(engine).__name__} cannot be saved: its class is not importable as `{path}`. "
+            "Define the engine class at module level so a loader can import it."
+        )
+    state = dump()
+    if not isinstance(state, dict):
+        raise TypeError(f"{name}.dump_state() must return a dict, got {type(state).__name__}")
+    import json
+
+    try:
+        json.dumps(state)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"{name}.dump_state() must return JSON-serializable data: {exc}") from exc
+    return {_ENGINE_CLASS_KEY: path, _ENGINE_STATE_KEY: state}
+
+
+def _import_engine_class(class_path: str) -> type:
+    module_name, _, qualname = class_path.partition(":")
+    if not module_name or not qualname:
+        raise ValueError(f"Serialized engine class path must be 'module:QualName', got {class_path!r}")
+    obj = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError as exc:
+            raise ImportError(f"Serialized engine class `{class_path}` cannot be imported: {exc}") from exc
+    if not isinstance(obj, type):
+        raise TypeError(f"Serialized engine `{class_path}` is not a class")
+    return obj
+
+
+def _load_engine(record, name: str, *, allow_custom_lm_class: bool):
+    if not isinstance(record, dict) or _ENGINE_CLASS_KEY not in record:
+        raise ValueError(f"Serialized {name} must be a selection string or a {{'class', 'state'}} record")
+    class_path = record[_ENGINE_CLASS_KEY]
+    if not allow_custom_lm_class:
+        raise ValueError(
+            f"Refusing to import custom serialized engine class `{class_path}`. "
+            "Pass allow_unsafe_lm_state=True when loading trusted files to enable custom engines."
+        )
+    cls = _import_engine_class(class_path)
+    load = getattr(cls, "load_state", None)
+    if not callable(load):
+        raise TypeError(f"Serialized engine `{class_path}` has no load_state(state) classmethod")
+    engine = load(record.get(_ENGINE_STATE_KEY, {}))
+    if not callable(getattr(engine, "complete", None)):
+        raise TypeError(f"`{class_path}.load_state` must return an engine with complete(Request)")
+    return engine
 
 
 class BaseLM:
@@ -248,7 +323,6 @@ class BaseLM:
             "num_retries": getattr(self, "num_retries", 3),
             **filtered_kwargs,
         }
-        from dspy.clients.lm import _dump_engine
 
         if isinstance(self.engine, str):
             if self.engine != "auto":
@@ -288,9 +362,7 @@ class BaseLM:
         if cls is BaseLM:
             if class_path is None:
                 # Legacy saved programs did not record the concrete LM class.
-                from dspy.clients.lm import LM
-
-                return LM(**state)
+                class_path = _BUILTIN_LM_CLASS_PATH
 
             if class_path != _BUILTIN_LM_CLASS_PATH and not allow_custom_lm_class:
                 raise ValueError(
@@ -306,12 +378,12 @@ class BaseLM:
                     return lm_cls.load_state(state, allow_custom_lm_class=allow_custom_lm_class)
                 return lm_cls.load_state(state)
 
-        from dspy.clients.lm import _load_engine
-
-        # LM.load_state already decodes its records before delegating here.
+        # Decode only after dispatch: a restored engine can itself be a dict.
         for name in ("engine", "async_engine"):
-            if isinstance(state.get(name), dict):
-                state[name] = _load_engine(state[name], name, allow_custom_lm_class=allow_custom_lm_class)
+            record = state.get(name)
+            if record is None or (name == "engine" and isinstance(record, str)):
+                continue
+            state[name] = _load_engine(record, name, allow_custom_lm_class=allow_custom_lm_class)
         return cls(**state)
 
     def copy(self, **kwargs):
