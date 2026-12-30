@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 import dspy
 from dspy import Example
 from dspy.predict import Predict
@@ -89,12 +91,11 @@ def test_error_handling_missing_lm():
     bootstrap = BootstrapFinetune(metric=simple_metric)
 
     # This should raise ValueError about missing LM and hint to use set_lm
-    try:
+    with pytest.raises(ValueError) as excinfo:
         bootstrap.compile(student, trainset=trainset)
-        assert False, "Should have raised ValueError for missing LM"
-    except ValueError as e:
-        assert "does not have an LM assigned" in str(e)
-        assert "set_lm" in str(e)
+    message = str(excinfo.value)
+    assert "does not have an LM assigned" in message
+    assert "set_lm" in message
 
 
 def test_prepare_finetune_data_filters_to_requested_predictor():
