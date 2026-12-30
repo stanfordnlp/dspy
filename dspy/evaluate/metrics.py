@@ -108,7 +108,16 @@ def normalize_text(s):
     s = unicodedata.normalize("NFD", s)
 
     def remove_articles(text):
-        return re.sub(r"\b(a|an|the)\b", " ", text)
+        def replace_article(match):
+            # A combining mark can create a regex word boundary inside one word after NFD.
+            start, end = match.span()
+            if start and unicodedata.category(text[start - 1]).startswith("M"):
+                return match.group()
+            if end < len(text) and unicodedata.category(text[end]).startswith("M"):
+                return match.group()
+            return " "
+
+        return re.sub(r"\b(a|an|the)\b", replace_article, text)
 
     def white_space_fix(text):
         return " ".join(text.split())
