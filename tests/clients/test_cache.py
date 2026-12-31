@@ -689,3 +689,24 @@ def test_import_dspy_does_not_build_the_default_cache():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False", "`import dspy` built the default cache"
+
+
+def test_cache_key_distinguishes_bound_methods_and_partials(cache):
+    class Encoder:
+        def __init__(self, phrase_aware: bool):
+            self.phrase_aware = phrase_aware
+
+        def encode(self, text: str) -> str:
+            return text
+
+    enc_word = Encoder(phrase_aware=False)
+    enc_phrase = Encoder(phrase_aware=True)
+    key_word = cache.cache_key({"fn": enc_word.encode, "text": "hello"})
+    key_phrase = cache.cache_key({"fn": enc_phrase.encode, "text": "hello"})
+    assert key_word != key_phrase
+
+    from functools import partial
+
+    p1 = partial(lambda x, mode="a": x, mode="a")
+    p2 = partial(lambda x, mode="a": x, mode="b")
+    assert cache.cache_key({"fn": p1}) != cache.cache_key({"fn": p2})

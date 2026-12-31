@@ -1,4 +1,5 @@
 import copy
+import functools
 import inspect
 import logging
 import os
@@ -16,16 +17,52 @@ from dspy.utils.json_utils import dumps
 logger = logging.getLogger(__name__)
 
 
+def _json_safe(value):
+    transformed = _transform_value(value)
+    if isinstance(transformed, dict):
+        return {k: _json_safe(v) for k, v in transformed.items()}
+    if isinstance(transformed, (list, tuple)):
+        return [_json_safe(v) for v in transformed]
+    if hasattr(transformed, "detach") and hasattr(transformed, "cpu"):
+        t = transformed.detach().cpu()
+        try:
+            arr = t.numpy()
+        except TypeError:
+            arr = t.float().numpy()
+        return f"<tensor:{transformed.dtype}:{tuple(transformed.shape)}:{sha256(arr.tobytes()).hexdigest()}>"
+    if hasattr(transformed, "tobytes") and hasattr(transformed, "shape") and hasattr(transformed, "dtype"):
+        return f"<array:{transformed.dtype}:{transformed.shape}:{sha256(transformed.tobytes()).hexdigest()}>"
+    try:
+        dumps(transformed)
+        return transformed
+    except TypeError:
+        try:
+            return f"<pickle_sha256:{sha256(cloudpickle.dumps(transformed)).hexdigest()}>"
+        except Exception:
+            return repr(transformed)
+
+
 def _transform_value(value):
     if isinstance(value, type) and issubclass(value, pydantic.BaseModel):
         return value.model_json_schema()
     elif isinstance(value, pydantic.BaseModel):
         return value.model_dump(mode="json")
+    elif isinstance(value, functools.partial):
+        return {
+            "__partial_func__": _transform_value(value.func),
+            "args": [_transform_value(a) for a in value.args],
+            "keywords": _transform_value(value.keywords),
+        }
     elif callable(value):
+        self_obj = getattr(value, "__self__", None)
+        self_state = None
+        if self_obj is not None:
+            self_state = _json_safe(vars(self_obj)) if hasattr(self_obj, "__dict__") else repr(self_obj)
         try:
-            return f"<callable_source:{inspect.getsource(value)}>"
+            src = f"<callable_source:{inspect.getsource(value)}>"
         except (TypeError, OSError):
-            return f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
+            src = f"<callable:{value.__name__ if hasattr(value, '__name__') else 'lambda'}>"
+        return {"callable": src, "self": self_state} if self_obj is not None else src
     elif isinstance(value, dict):
         return {k: _transform_value(v) for k, v in value.items()}
     else:
