@@ -12,6 +12,7 @@ from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
     _complete_fields,
+    annotation_allows_none,
     format_tool_calls,
     parse_value,
     serialize_for_json,
@@ -122,6 +123,26 @@ class JSONAdapter(ChatAdapter):
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
         fields = json_repair.loads(completion)
+
+        if isinstance(fields, list):
+            # Several top-level objects (e.g. a scratchpad JSON before the answer): prefer one that has every
+            # required output field, then the most output keys, then the later one since the answer usually
+            # comes last. Optional keys alone must not outrank a complete answer.
+            required_keys = {
+                k
+                for k, v in signature.output_fields.items()
+                if v.is_required() and not annotation_allows_none(v.annotation)
+            }
+
+            def rank(candidate: dict[str, Any]) -> tuple[bool, int]:
+                present = {k: v for k, v in candidate.items() if k in signature.output_fields}
+                complete = required_keys.issubset(present)
+                return complete, len(present)
+
+            candidates = [item for item in reversed(fields) if isinstance(item, dict)]
+            best = max(candidates, key=rank, default=None)
+            if best is not None and any(k in signature.output_fields for k in best):
+                fields = best
 
         if not isinstance(fields, dict):
             pattern = r"\{(?:[^{}]|(?R))*\}"
