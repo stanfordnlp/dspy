@@ -74,9 +74,13 @@ class BootstrapFinetune(FinetuneTeleprompter):
         for t in teachers:
             trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
 
+        pred_id_to_name = {id(t_pred): name for t in teachers for name, t_pred in t.named_predictors()}
+        all_teacher_pred_ids = {id(t_pred) for t in teachers for t_pred in t.predictors()}
+        student_named_preds = list(student.named_predictors())
+
         logger.info("Preparing the train data...")
         key_to_data = {}
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, (pred_name, pred) in enumerate(student_named_preds):
             data_pred_ind = None if self.multitask else pred_ind
             if pred.lm is None:
                 raise ValueError(
@@ -88,7 +92,12 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
             if training_key not in key_to_data:
                 train_data, data_format = self._prepare_finetune_data(
-                    trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind
+                    trace_data=trace_data,
+                    lm=pred.lm,
+                    pred_ind=data_pred_ind,
+                    target_pred_name=None if self.multitask else pred_name,
+                    pred_id_to_name=pred_id_to_name,
+                    all_teacher_pred_ids=all_teacher_pred_ids,
                 )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
@@ -164,7 +173,15 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None):
+    def _prepare_finetune_data(
+        self,
+        trace_data: list[dict[str, Any]],
+        lm: LM,
+        pred_ind: int | None = None,
+        target_pred_name: str | None = None,
+        pred_id_to_name: dict[int, str] | None = None,
+        all_teacher_pred_ids: set[int] | None = None,
+    ):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
@@ -175,8 +192,18 @@ class BootstrapFinetune(FinetuneTeleprompter):
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
         for item in trace_data:
-            for trace_pred_ind, _ in enumerate(item["trace"]):
-                if pred_ind is None or trace_pred_ind == pred_ind:
+            for trace_pred_ind, (trace_pred, _, _) in enumerate(item["trace"]):
+                if target_pred_name is not None and pred_id_to_name is not None:
+                    trace_pred_name = pred_id_to_name.get(id(trace_pred))
+                    if trace_pred_name is not None:
+                        matched = trace_pred_name == target_pred_name
+                    elif all_teacher_pred_ids is not None and id(trace_pred) in all_teacher_pred_ids:
+                        matched = False
+                    else:
+                        matched = pred_ind is None or trace_pred_ind == pred_ind
+                else:
+                    matched = pred_ind is None or trace_pred_ind == pred_ind
+                if matched:
                     call_data = build_call_data_from_trace(
                         trace=item["trace"],
                         pred_ind=trace_pred_ind,
