@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -9,7 +10,6 @@ from queue import Queue
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
-from pydantic_core import from_json
 
 from dspy.adapters.chat_adapter import ChatAdapter, field_header_pattern
 from dspy.adapters.json_adapter import JSONAdapter
@@ -25,11 +25,27 @@ if TYPE_CHECKING:
 
 ADAPTER_SUPPORT_STREAMING = [ChatAdapter, XMLAdapter, JSONAdapter]
 _STREAMING_ADAPTERS = {adapter.__name__: adapter for adapter in ADAPTER_SUPPORT_STREAMING}
+# LMs sometimes put raw newlines in JSON strings, and JSONAdapter accepts them.
+_JSON_DECODER = json.JSONDecoder(strict=False)
 
 
 @lru_cache
 def _stream_boundary(adapter_name: str, field_name: str):
     return _STREAMING_ADAPTERS[adapter_name]._stream_boundary(field_name)
+
+
+def _json_value_end(text: str, final: bool = False) -> int | None:
+    """Return where the JSON value at the start of `text` ends, or None if that isn't known yet.
+
+    The value must be followed by a separator, because `4` may still become `42`. With `final=True` the end of the text
+    also counts.
+    """
+    try:
+        _, end = _JSON_DECODER.raw_decode(text)
+    except (ValueError, RecursionError):
+        return None
+    rest = text[end:].lstrip()
+    return end if rest.startswith((",", "}")) or (final and not rest) else None
 
 
 class StreamListener:
@@ -68,7 +84,7 @@ class StreamListener:
         self.stream_start = False
         self.stream_end = False
         self.cache_hit = False
-        self.json_adapter_state = {"field_accumulated_messages": ""}
+        self.json_adapter_state = {"field_accumulated_messages": "", "emitted_length": 0}
         self.value_started = False
         self.held_whitespace = ""
         self.xml_parser = None
@@ -184,7 +200,11 @@ class StreamListener:
         if len(self.field_start_queue) == 0 and not self.stream_start and start_indicator in chunk_message:
             # Buffer from the first possible character of the target field header.
             self.field_start_queue.append(chunk_message)
-            return
+            _, found, value = chunk_message.partition(start_identifier)
+            if not (isinstance(adapter, JSONAdapter) and found and _json_value_end(value.lstrip()) is not None):
+                return
+            # The chunk already has the whole value, and there may be no other chunk to release it from the queue.
+            chunk_message = ""
 
         if len(self.field_start_queue) > 0 and not self.stream_start:
             # We keep appending the tokens to the queue until we have a full identifier or the concanated
@@ -200,13 +220,6 @@ class StreamListener:
                 value_start_index = concat_message.find(start_identifier) + len(start_identifier)
                 chunk_message = concat_message[value_start_index:].lstrip()
 
-                if isinstance(adapter, JSONAdapter):
-                    # For JSONAdapter, we rely on partial json parsing to detect the end of the field we are listening
-                    # to, so we need to maintain a few extra states to help us with that.
-                    # We add an extra "{" to the beginning of the field_accumulated_messages, so we can detect the
-                    # appearance of the next key.
-                    self.json_adapter_state["field_accumulated_messages"] += "{" + start_identifier
-
             elif self._buffered_message_end_with_start_identifier(concat_message.strip(), start_identifier):
                 # If the buffered message ends with part of the start_identifier, we keep looking for the
                 # start_identifier from the token stream.
@@ -217,6 +230,10 @@ class StreamListener:
                 return
 
         if self.stream_start and chunk_message:
+            if isinstance(adapter, JSONAdapter):
+                # JSONAdapter finds the end of the value by parsing it, instead of relying on the end_identifier.
+                return self._json_adapter_handle_stream_chunk(chunk_message)
+
             # The stream is started, we keep returning the token until we see the start of the next field.
             self.field_end_queue.put(chunk_message)
 
@@ -235,13 +252,8 @@ class StreamListener:
             # TODO: Put adapter streaming handling into individual classes, e.g., `JSONAdapterStreamListener`,
             # `ChatAdapterStreamListener`, `XMLAdapterStreamListener` instead of having many adhoc code in the
             # `StreamListener` class.
-            if isinstance(adapter, JSONAdapter):
-                # JSONAdapter uses partial json parsing to detect the end of the field we are listening to, instead of
-                # relying on the end_identifier.
-                return self._json_adapter_handle_stream_chunk(token, chunk_message)
-            else:
-                # Other adapters rely on the end_identifier to detect the end of the field we are listening to.
-                return self._default_handle_stream_chunk(token, end_identifier)
+            # Other adapters rely on the end_identifier to detect the end of the field we are listening to.
+            return self._default_handle_stream_chunk(token, end_identifier)
 
     def _xml_adapter_handle_stream_chunk(self, text: str, final: bool = False) -> StreamResponse | None:
         signature = self._wire_signature or (self.predict.signature if self.predict else None)
@@ -295,58 +307,33 @@ class StreamListener:
             text = self.xml_parser.buffer
             self.xml_parser = None
 
-    def _json_adapter_handle_stream_chunk(self, token: str, chunk_message: str) -> StreamResponse | None:
-        self.json_adapter_state["field_accumulated_messages"] += chunk_message
-        if self.json_adapter_state["field_accumulated_messages"].rstrip().endswith("}"):
-            # When the accumulated tokens end with a curly bracket, that means the streaming for the `dspy.Predict` we
-            # are listening to is probably finished, we need to run a check and decide whether to end the stream.
-            try:
-                # If the parse doesn't raise an error, that means the accumulated tokens is a valid json object. Because
-                # we add an extra "{" to the beginning of the field_accumulated_messages, so we know the streaming is
-                # finished.
-                from_json(self.json_adapter_state["field_accumulated_messages"].encode("utf-8"))
+    def _json_adapter_handle_stream_chunk(self, chunk_message: str) -> StreamResponse | None:
+        state = self.json_adapter_state
+        text = state["field_accumulated_messages"] = (state["field_accumulated_messages"] + chunk_message).lstrip()
+
+        # Only a chunk with a separator can complete the value, so skip parsing for the others.
+        if "," in chunk_message or "}" in chunk_message:
+            end = _json_value_end(text)
+            if end is not None:
                 self.stream_end = True
-                last_token = self.flush()
-                right_curly_bracket_index = last_token.rfind("}")
-                token = (
-                    token + last_token[:right_curly_bracket_index] if token else last_token[:right_curly_bracket_index]
-                )
-                return StreamResponse(
-                    self.predict_name, self.signature_field_name, token, is_last_chunk=self.stream_end
-                )
-            except ValueError:
-                pass
+                return self._json_adapter_emit(end)
 
-        try:
-            parsed = from_json(
-                self.json_adapter_state["field_accumulated_messages"].encode("utf-8"),
-                allow_partial="trailing-strings",
-            )
-            if len(parsed) > 1:
-                # If partial json parsing finds a second key, that means the streaming for the field we are listening to
-                # is finished.
-                self.stream_end = True
-                last_token = self.flush()
+        # The value may be complete with its separator still to come. Hold the closing chunk back so that it can be
+        # marked as the last one, and never emit whitespace that may be outside of the value.
+        stripped = text.rstrip()
+        closing = {'"': '"', "{": "}", "[": "]"}.get(text[:1])
+        if closing and stripped.endswith(closing):
+            return None
+        return self._json_adapter_emit(len(text) if closing == '"' else len(stripped))
 
-                keys = list(parsed.keys())
-                next_field_name = None
-                for key in keys:
-                    if key != self._wire_field_name:
-                        next_field_name = key
-                        break
-
-                last_token_index = last_token.find(next_field_name)
-                token = token + last_token[:last_token_index] if token else last_token[:last_token_index]
-        except ValueError:
-            pass
-
+    def _json_adapter_emit(self, end: int | None) -> StreamResponse | None:
+        """Emit the raw JSON text of the value up to `end` that hasn't been emitted yet."""
+        state = self.json_adapter_state
+        token = state["field_accumulated_messages"][state["emitted_length"] : end]
+        state["emitted_length"] += len(token)
         if token or self.stream_end:
-            return StreamResponse(
-                self.predict_name,
-                self.signature_field_name,
-                token,
-                is_last_chunk=self.stream_end,
-            )
+            return StreamResponse(self.predict_name, self.signature_field_name, token, is_last_chunk=self.stream_end)
+        return None
 
     def _default_handle_stream_chunk(self, token: str, end_identifier: str) -> StreamResponse | None:
         concat_message = "".join(self.field_end_queue.queue).strip()
@@ -390,9 +377,7 @@ class StreamListener:
         last_tokens = "".join(self.field_end_queue.queue)
         self.field_end_queue = Queue()
         adapter = _get_adapter()
-        if isinstance(adapter, JSONAdapter):
-            return last_tokens
-        elif isinstance(adapter, ChatAdapter):
+        if isinstance(adapter, ChatAdapter):
             # Cut where ChatAdapter.parse would see the next header, so the two agree on header spacing.
             pattern = (
                 _stream_boundary(XMLAdapter.__name__, self._boundary_field_name).end_identifier
@@ -427,6 +412,10 @@ class StreamListener:
             return None
 
         self.stream_end = True
+        if isinstance(_get_adapter(), JSONAdapter):
+            return self._json_adapter_emit(
+                _json_value_end(self.json_adapter_state["field_accumulated_messages"], final=True)
+            )
         if self.field_end_queue.qsize() > 0:
             token = self.flush()
             if token:
