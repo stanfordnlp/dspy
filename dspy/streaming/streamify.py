@@ -3,8 +3,9 @@ import contextvars
 import logging
 import threading
 from asyncio import iscoroutinefunction
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator
 from queue import Queue
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Generator
+from typing import TYPE_CHECKING, Literal, TypeGuard, TypeVar, overload
 
 from dspy.dsp.utils.settings import settings
 from dspy.primitives.prediction import Prediction
@@ -14,21 +15,22 @@ from dspy.utils.asyncify import asyncify
 from dspy.utils.json_utils import dumps
 from dspy.utils.lazy_import import require
 
-anyio = require("anyio")
+if TYPE_CHECKING:
+    import anyio
+    from anyio.streams.memory import MemoryObjectSendStream
+
+    from dspy.clients.engines.streaming import EngineChunk
+    from dspy.primitives.module import Module
+else:
+    anyio = require("anyio")
 
 logger = logging.getLogger(__name__)
 
 
-def _is_lm_stream_chunk(value: Any) -> bool:
+def _is_lm_stream_chunk(value: object) -> TypeGuard["EngineChunk"]:
     from dspy.clients.engines.streaming import EngineChunk
 
     return isinstance(value, EngineChunk)
-
-
-if TYPE_CHECKING:
-    from anyio.streams.memory import MemoryObjectSendStream
-
-    from dspy.primitives.module import Module
 
 
 def _single_failure(exc: BaseException) -> BaseException | None:
@@ -48,6 +50,57 @@ def _single_failure(exc: BaseException) -> BaseException | None:
     return leaves[0] if len(leaves) == 1 else None
 
 
+# Module accepts dynamic arguments, and custom models can pass through arbitrary stream chunks.
+_AsyncStreamer = Callable[..., AsyncGenerator[object, None]]
+_SyncStreamer = Callable[..., Generator[object, None, None]]
+_T = TypeVar("_T")
+
+
+@overload
+def streamify(
+    program: "Module",
+    status_message_provider: StatusMessageProvider | None = ...,
+    stream_listeners: list[StreamListener] | None = ...,
+    include_final_prediction_in_output_stream: bool = ...,
+    is_async_program: bool = ...,
+    async_streaming: Literal[True] = ...,
+) -> _AsyncStreamer: ...
+
+
+@overload
+def streamify(
+    program: "Module",
+    status_message_provider: StatusMessageProvider | None = ...,
+    stream_listeners: list[StreamListener] | None = ...,
+    include_final_prediction_in_output_stream: bool = ...,
+    is_async_program: bool = ...,
+    *,
+    async_streaming: Literal[False],
+) -> _SyncStreamer: ...
+
+
+@overload
+def streamify(
+    program: "Module",
+    status_message_provider: StatusMessageProvider | None,
+    stream_listeners: list[StreamListener] | None,
+    include_final_prediction_in_output_stream: bool,
+    is_async_program: bool,
+    async_streaming: Literal[False],
+) -> _SyncStreamer: ...
+
+
+@overload
+def streamify(
+    program: "Module",
+    status_message_provider: StatusMessageProvider | None = ...,
+    stream_listeners: list[StreamListener] | None = ...,
+    include_final_prediction_in_output_stream: bool = ...,
+    is_async_program: bool = ...,
+    async_streaming: bool = ...,
+) -> _AsyncStreamer | _SyncStreamer: ...
+
+
 def streamify(
     program: "Module",
     status_message_provider: StatusMessageProvider | None = None,
@@ -55,7 +108,7 @@ def streamify(
     include_final_prediction_in_output_stream: bool = True,
     is_async_program: bool = False,
     async_streaming: bool = True,
-) -> Callable[[Any, Any], Awaitable[Any]]:
+) -> _AsyncStreamer | _SyncStreamer:
     """
     Wrap a DSPy program so that it streams its outputs incrementally, rather than returning them
     all at once. It also provides status messages to the user to indicate the progress of the program, and users
@@ -79,8 +132,8 @@ def streamify(
             converted to a sync generator.
 
     Returns:
-        A function that takes the same arguments as the original program, but returns an async
-            generator that yields the program's outputs incrementally.
+        A function that takes the same arguments as the original program and returns an async generator
+        by default, or a sync generator when `async_streaming=False`.
 
     Examples:
 
@@ -181,23 +234,27 @@ def streamify(
         predict_id_to_listener = {}
 
     if is_async_program:
-        program = program.acall
-    elif not iscoroutinefunction(program):
-        program = asyncify(program)
+        async_program = program.acall
+    elif iscoroutinefunction(program):
+        async_program = program
+    else:
+        async_program = asyncify(program)
 
     status_streaming_callback = StatusStreamingCallback(status_message_provider)
 
-    async def generator(args, kwargs, stream: "MemoryObjectSendStream"):
+    async def generator(
+        args: tuple[object, ...], kwargs: dict[str, object], stream: "MemoryObjectSendStream[object]"
+    ) -> None:
         callbacks = list(settings.callbacks or [])
         if not any(isinstance(c, StatusStreamingCallback) for c in callbacks):
             callbacks.append(status_streaming_callback)
 
         with settings.context(send_stream=stream, callbacks=callbacks, stream_listeners=stream_listeners):
-            prediction = await program(*args, **kwargs)
+            prediction = await async_program(*args, **kwargs)
 
         await stream.send(prediction)
 
-    async def async_streamer(*args, **kwargs):
+    async def async_streamer(*args: object, **kwargs: object) -> AsyncGenerator[object, None]:
         try:
             async for value in _stream_program(args, kwargs):
                 yield value
@@ -210,7 +267,7 @@ def streamify(
                 raise
             raise leaf from None
 
-    async def _stream_program(args, kwargs):
+    async def _stream_program(args: tuple[object, ...], kwargs: dict[str, object]) -> AsyncGenerator[object, None]:
         send_stream, receive_stream = anyio.create_memory_object_stream(16)
         async with anyio.create_task_group() as tg, send_stream, receive_stream:
             tg.start_soon(generator, args, kwargs, send_stream)
@@ -263,15 +320,15 @@ def streamify(
         return async_streamer
     else:
 
-        def sync_streamer(*args, **kwargs):
+        def sync_streamer(*args: object, **kwargs: object) -> Generator[object, None, None]:
             output = async_streamer(*args, **kwargs)
             return apply_sync_streaming(output)
 
         return sync_streamer
 
 
-def apply_sync_streaming(async_generator: AsyncGenerator) -> Generator:
-    """Convert the async streaming generator to a sync generator."""
+def apply_sync_streaming(async_generator: AsyncIterable[_T]) -> Generator[_T, None, None]:
+    """Convert an async iterable to a sync generator."""
     queue = Queue()  # Queue to hold items from the async generator
     stop_sentinel = object()  # Sentinel to signal the generator is complete
     exception_sentinel = object()
@@ -279,10 +336,10 @@ def apply_sync_streaming(async_generator: AsyncGenerator) -> Generator:
     # To propagate prediction request ID context to the child thread
     context = contextvars.copy_context()
 
-    def producer():
+    def producer() -> None:
         """Runs in a background thread to fetch items asynchronously."""
 
-        async def runner():
+        async def runner() -> None:
             try:
                 async for item in async_generator:
                     queue.put(item)
@@ -308,13 +365,13 @@ def apply_sync_streaming(async_generator: AsyncGenerator) -> Generator:
         yield item
 
 
-async def streaming_response(streamer: AsyncGenerator) -> AsyncGenerator:
+async def streaming_response(streamer: AsyncIterable[object]) -> AsyncGenerator[str, None]:
     """
     Convert a DSPy program output stream to an OpenAI-compatible output stream that can be
     used by a service as an API response to a streaming request.
 
     Args:
-        streamer: An async generator that yields values from a DSPy program output stream.
+        streamer: An async iterable that yields values from a DSPy program output stream.
     Returns:
         An async generator that yields OpenAI-compatible streaming response chunks.
     """
