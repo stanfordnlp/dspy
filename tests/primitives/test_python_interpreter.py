@@ -137,6 +137,12 @@ def test_exception_args(pooled_interpreter):
             "class Bad:\n    def __repr__(self):\n        raise RuntimeError\nraise ValueError(Bad())",
             r"ValueError: \['<[\w.]*Bad object at 0x[0-9a-f]+>'\]",
         ),
+        ("raise ValueError(float('nan'))", r"ValueError: \['nan'\]"),
+        ("raise ValueError(float('inf'))", r"ValueError: \['inf'\]"),
+        (
+            "class BadArgs(Exception):\n    @property\n    def args(self):\n        raise RuntimeError('args unavailable')\nraise BadArgs('message')",
+            r"BadArgs: \['<exception args unavailable: RuntimeError>'\]",
+        ),
     ],
 )
 def test_exception_with_unserializable_args_is_recoverable(pooled_interpreter, code, expected):
@@ -176,6 +182,33 @@ def test_submit_with_list(pooled_interpreter):
     assert isinstance(result, FinalOutput)
     # SUBMIT now always returns a dict with "output" key for single-output default
     assert result.output == {"output": ["The result is", token]}
+
+
+def test_submit_with_non_finite_float_does_not_crash_the_sandbox(pooled_interpreter):
+    """Test SUBMIT() with NaN/Inf returns FinalOutput without breaking the sandbox."""
+
+    interpreter = pooled_interpreter
+    result = interpreter("SUBMIT(float('nan'))")
+
+    assert isinstance(result, FinalOutput)
+    assert result.output is not None
+    # The NaN value should be serialized as "nan" string
+    assert result.output == "nan" or result.output == {"output": "nan"}
+    assert interpreter.execute("2 + 2") == 4
+
+    # Also test positive infinity
+    result = interpreter("SUBMIT(float('inf'))")
+    assert isinstance(result, FinalOutput)
+    assert result.output is not None
+    assert result.output == "inf" or result.output == {"output": "inf"}
+    assert interpreter.execute("2 + 2") == 4
+
+    # Also test negative infinity
+    result = interpreter("SUBMIT(float('-inf'))")
+    assert isinstance(result, FinalOutput)
+    assert result.output is not None
+    assert result.output == "-inf" or result.output == {"output": "-inf"}
+    assert interpreter.execute("2 + 2") == 4
 
 
 def test_enable_env_vars_flag():
