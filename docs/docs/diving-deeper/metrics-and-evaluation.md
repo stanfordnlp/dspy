@@ -106,6 +106,46 @@ Submits `(program, example)` pairs to a `ParallelExecutor`. Each worker re-appli
 **`dspy.evaluate.EvaluationResult`**
 A `dspy.Prediction` subclass with two fields: `.score` (aggregate) and `.results` (list of triples). `repr` shows the score and the result count rather than dumping the full list, so logging an `EvaluationResult` doesn’t print a megabyte of output.
 
+### Keep future labels out of evaluation inputs
+
+`with_inputs()` selects fields, but it can't tell **when** their values became available.
+Suppose a support agent routes tickets about a recurring problem to the last team that resolved it.
+A random split can put future tickets in your training set. Even with a chronological split, an earlier ticket may still be open when the next one arrives.
+
+This example needs no LM. Tickets arrive in the morning and resolutions are recorded at the end of the day.
+
+```python
+import dspy
+
+# (day opened, day resolved, team), in resolution order
+tickets = [(1, 2, "billing"), (3, 6, "returns"), (6, 8, "returns"), (7, 9, "returns")]
+
+devset = []
+for day, _, team in tickets[2:]:
+    history = [owner for _, resolved, owner in tickets if resolved < day]
+    devset.append(dspy.Example(history=history, team=team).with_inputs("history"))
+
+assert devset[0].inputs().toDict() == {"history": ["billing"]}
+assert devset[1].inputs().toDict() == {"history": ["billing", "returns"]}
+
+
+class LastTeam(dspy.Module):
+    def forward(self, history):
+        return dspy.Prediction(team=history[-1])
+
+
+def correct_team(example, pred, trace=None):
+    return pred.team == example.team
+
+
+evaluate = dspy.Evaluate(devset=devset, metric=correct_team)
+assert evaluate(LastTeam()).score == 50.0
+```
+
+The ticket opened on day 3 only reveals its team on the evening of day 6.
+Filtering by opening day instead would leak `"returns"` into the morning's history and give the same program a misleading 100% score.
+Build each example's history at its own cutoff, before calling `dspy.Evaluate`, so the result doesn't depend on the order in which examples run.
+
 ## Cross-links
 
 - [Settings and `context()`](settings-and-context.md) — how `Evaluate`‘s workers inherit a `dspy.context(...)` override around the call.
