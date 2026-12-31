@@ -53,7 +53,11 @@ def extract_answer(s):
         answer += c
         idx += 1
 
-    answer = re.sub(r"\\text\{[^}]*\}", "", answer)
+    without_text = re.sub(r"\\text\{[^}]*\}", "", answer)
+    # Keep the text itself when the answer is only text, e.g. \boxed{\text{Friday}} or \boxed{(\text{E})}.
+    if not re.search(r"[0-9A-Za-z]", without_text):
+        without_text = re.sub(r"\\text\{([^}]*)\}", r"\1", answer)
+    answer = without_text
     answer = re.sub(r"\\!", "", answer)
     return answer.strip()
 
