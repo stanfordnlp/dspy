@@ -7,7 +7,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
-import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -108,7 +108,8 @@ def write_redirects(site: Path, redirects: dict[str, str]) -> None:
         destination = site / route.lstrip("/") / "index.html"
         destination.parent.mkdir(parents=True, exist_ok=True)
         target_route = route_for_source(target.replace(".ipynb", ".md"))
-        relative = os.path.relpath(target_route.lstrip("/") or ".", route.lstrip("/") or ".")
+        # A URL path: os.path.relpath would use backslashes on Windows.
+        relative = posixpath.relpath(target_route.lstrip("/") or ".", route.lstrip("/") or ".")
         if relative == ".":
             relative = "../" if route != "/" else "./"
         elif not relative.endswith("/"):
