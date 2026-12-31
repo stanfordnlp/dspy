@@ -66,6 +66,8 @@ Add entries under the subsections below, creating a subsection if needed:
 - `DataLoader.from_huggingface` now propagates `AttributeError` raised while reading a split instead of retrying the split names as rows and raising a misleading `TypeError`.
 - OpenAI fine-tuning status checks and cancellation now propagate SDK errors instead of reporting transport failures as missing jobs or files. Polling no longer sleeps after observing a terminal status.
 - Tool results in a `dspy.History` are now sorted into the order of their calls, by ID. Before, results in another order were dropped together with their calls (with native tool calling) or looked like the answers to other calls (without it).
+- `dspy.Predict` with `n > 1` no longer sends a temperature if you set none. Before, it sent 0.7, which newer models reject. If you set 0.15 or lower, it is now raised to 1.0 instead of 0.7, so that the answers differ. This now includes an explicit `0.0` if the LM's default is higher.
+- `dspy.MultiChainComparison` no longer sets `temperature=0.7` by default. Pass `temperature=0.7` to keep it. `rationale` is now a `dspy.Reasoning`, as in `dspy.ChainOfThought`: the model's native reasoning, or a short plan. It can be `None`.
 - `Predict` and `Evaluate` now export nested examples and Pydantic models with fields such as `HttpUrl` to JSON instead of raising `TypeError`.
 - `dspy.LM` now matches OpenAI Chat compatibility overrides against the resolved model, not the provider prefix. For example, `gateway/reasoner` uses the reasoning settings for `reasoner`, just as capability checks do.
 - `dspy.LM` can now reload saved custom engines that subclass `dict` without mistaking the restored engine for a second serialized record.

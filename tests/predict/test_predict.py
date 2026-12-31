@@ -613,6 +613,27 @@ def test_config_management():
     assert "new_key" in config and config["new_key"] == "value"
 
 
+@pytest.mark.parametrize(
+    "default, asked, sent",
+    [
+        (None, None, None),
+        (0.0, None, 1.0),
+        (None, 0.0, 1.0),
+        (None, 0.1, 1.0),
+        (1.0, 0.0, 1.0),
+        (0.3, None, 0.3),
+        (0.0, 0.7, 0.7),
+    ],
+)
+def test_several_answers_raise_only_a_low_temperature(default, asked, sent):
+    lm = DummyLM([{"answer": "a"}, {"answer": "b"}])
+    lm.kwargs["temperature"] = default
+    config = {} if asked is None else {"temperature": asked}
+    with dspy.context(lm=lm):
+        Predict("question -> answer", n=2)(question="q", config=config)
+    assert lm.history[-1]["request"].config.temperature == sent
+
+
 def test_multi_output():
     program = Predict("question -> answer", n=2)
     dspy.configure(lm=DummyLM([{"answer": "my first answer"}, {"answer": "my second answer"}]))

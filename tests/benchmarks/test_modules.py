@@ -91,7 +91,7 @@ def test_best_of_3(benchmark):
 def test_multi_chain_comparison_3(benchmark):
     program = dspy.MultiChainComparison("question -> answer", M=3)
     completions = [dspy.Prediction(reasoning=f"Attempt {i}.", answer="Paris") for i in range(3)]
-    lm = cycling_lm([{"rationale": "All agree.", "answer": "Paris"}])
+    lm = cycling_lm([{"plan": "All agree.", "answer": "Paris"}])
 
     def call():
         with dspy.context(lm=lm, adapter=dspy.ChatAdapter()):
