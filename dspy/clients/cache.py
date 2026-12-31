@@ -23,6 +23,11 @@ def _json_safe(value):
         return {k: _json_safe(v) for k, v in transformed.items()}
     if isinstance(transformed, (list, tuple)):
         return [_json_safe(v) for v in transformed]
+    if hasattr(transformed, "detach") and hasattr(transformed, "cpu"):
+        arr = transformed.detach().cpu().numpy()
+        return f"<tensor:{arr.dtype}:{arr.shape}:{sha256(arr.tobytes()).hexdigest()}>"
+    if hasattr(transformed, "tobytes") and hasattr(transformed, "shape") and hasattr(transformed, "dtype"):
+        return f"<array:{transformed.dtype}:{transformed.shape}:{sha256(transformed.tobytes()).hexdigest()}>"
     try:
         dumps(transformed)
         return transformed
