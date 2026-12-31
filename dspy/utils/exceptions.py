@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import traceback
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dspy.signatures.signature import Signature
+
+if TYPE_CHECKING:
+    from dspy.predict.predict import Predict
 
 
 class DSPyError(Exception):
@@ -324,6 +327,7 @@ class AdapterParseError(DSPyError):
         self.signature = signature
         self.lm_response = lm_response
         self.parsed_result = parsed_result
+        self._predict_call: tuple[Predict, dict[str, Any]] | None = None
 
         message = f"{message}\n\n" if message else ""
         message = (
