@@ -149,6 +149,7 @@ class BootstrapFewShot(Teleprompter):
         bootstrapped = {}
         self.name2traces = {name: [] for name in self.name2predictor}
 
+        example_idx = -1
         for example_idx, example in enumerate(tqdm.tqdm(self.trainset)):
             if len(bootstrapped) >= max_bootstraps:
                 break
