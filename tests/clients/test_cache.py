@@ -226,6 +226,12 @@ def test_legacy_3_5_0_disk_cache_reuse_at_small_float_boundaries(tmp_path, reque
         reader.disk_cache.close()
 
 
+def test_cache_key_preserves_non_finite_number_encoding(cache):
+    assert cache.cache_key({"sampling": {"weights": [float("nan"), float("inf"), float("-inf")]}}) == cache.cache_key(
+        {"sampling": {"weights": [None, None, None]}}
+    )
+
+
 def test_put_and_get(cache):
     """Test putting and getting from cache."""
     # Test putting and getting from memory cache
