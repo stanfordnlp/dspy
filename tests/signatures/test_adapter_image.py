@@ -163,7 +163,7 @@ def test_image_input_formats(
     assert count_messages_with_image_url_pattern(lm.history[-1]["messages"]) == 1
 
 
-def test_predictor_save_load(sample_url, sample_pil_image):
+def test_predictor_save_load(sample_url, sample_pil_image, tmp_path):
     """Test saving and loading predictors with image fields"""
     signature = "image: dspy.Image -> caption: str"
     examples = [
@@ -175,17 +175,17 @@ def test_predictor_save_load(sample_url, sample_pil_image):
     optimizer = dspy.teleprompt.LabeledFewShot(k=1)
     compiled_predictor = optimizer.compile(student=predictor, trainset=examples, sample=False)
 
-    with tempfile.NamedTemporaryFile(mode="w+", delete=True, suffix=".json") as temp_file:
-        compiled_predictor.save(temp_file.name)
-        loaded_predictor = dspy.Predict(signature)
-        loaded_predictor.load(temp_file.name)
+    path = tmp_path / "program.json"
+    compiled_predictor.save(path)
+    loaded_predictor = dspy.Predict(signature)
+    loaded_predictor.load(path)
 
     loaded_predictor(image=dspy.Image("https://example.com/dog.jpg"))
     assert count_messages_with_image_url_pattern(lm.history[-1]["messages"]) == 2
     assert "<DSPY_IMAGE_START>" not in str(lm.history[-1]["messages"])
 
 
-def test_save_load_complex_default_types():
+def test_save_load_complex_default_types(tmp_path):
     """Test saving and loading predictors with complex default types (lists of images)"""
     examples = [
         dspy.Example(
@@ -205,10 +205,10 @@ def test_save_load_complex_default_types():
     optimizer = dspy.teleprompt.LabeledFewShot(k=1)
     compiled_predictor = optimizer.compile(student=predictor, trainset=examples, sample=False)
 
-    with tempfile.NamedTemporaryFile(mode="w+", delete=True, suffix=".json") as temp_file:
-        compiled_predictor.save(temp_file.name)
-        loaded_predictor = dspy.Predict(ComplexTypeSignature)
-        loaded_predictor.load(temp_file.name)
+    path = tmp_path / "program.json"
+    compiled_predictor.save(path)
+    loaded_predictor = dspy.Predict(ComplexTypeSignature)
+    loaded_predictor.load(path)
 
     result = loaded_predictor(**examples[0].inputs())
     assert result.caption == "A list of images"
@@ -249,7 +249,7 @@ class ImageListSignature(dspy.Signature):
         },
     ],
 )
-def test_save_load_complex_types(test_case):
+def test_save_load_complex_types(test_case, tmp_path):
     """Test saving and loading predictors with complex types"""
     signature_cls = test_case["signature_class"]
 
@@ -271,10 +271,10 @@ def test_save_load_complex_types(test_case):
     compiled_predictor = optimizer.compile(student=predictor, trainset=examples, sample=False)
 
     # Test save and load
-    with tempfile.NamedTemporaryFile(mode="w+", delete=True, suffix=".json") as temp_file:
-        compiled_predictor.save(temp_file.name)
-        loaded_predictor = dspy.Predict(signature_cls)
-        loaded_predictor.load(temp_file.name)
+    path = tmp_path / "program.json"
+    compiled_predictor.save(path)
+    loaded_predictor = dspy.Predict(signature_cls)
+    loaded_predictor.load(path)
 
     # Run prediction
     result = loaded_predictor(**processed_input)
@@ -288,7 +288,7 @@ def test_save_load_complex_types(test_case):
     assert "<DSPY_IMAGE_START>" not in str(lm.history[-1]["messages"])
 
 
-def test_save_load_pydantic_model():
+def test_save_load_pydantic_model(tmp_path):
     """Test saving and loading predictors with pydantic models"""
 
     class ImageModel(pydantic.BaseModel):
@@ -315,10 +315,10 @@ def test_save_load_pydantic_model():
     compiled_predictor = optimizer.compile(student=predictor, trainset=examples, sample=False)
 
     # Test save and load
-    with tempfile.NamedTemporaryFile(mode="w+", delete=True, suffix=".json") as temp_file:
-        compiled_predictor.save(temp_file.name)
-        loaded_predictor = dspy.Predict(PydanticSignature)
-        loaded_predictor.load(temp_file.name)
+    path = tmp_path / "program.json"
+    compiled_predictor.save(path)
+    loaded_predictor = dspy.Predict(PydanticSignature)
+    loaded_predictor.load(path)
 
     # Run prediction
     result = loaded_predictor(model_input=model_input)
