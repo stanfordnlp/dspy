@@ -105,6 +105,22 @@ def test_duplicate_input_output_field_names_raise():
         Signature("value -> value")
 
 
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "q -> answer:int, answer:str",
+        "q:str, q:int -> answer",
+        "x, *, required:int -> y",
+        "x, /, y -> z",
+        "*args -> y",
+        "**kwargs -> y",
+    ],
+)
+def test_string_signature_rejects_duplicate_and_special_param_fields(signature):
+    with pytest.raises(ValueError):
+        Signature(signature)
+
+
 def test_with_signature():
     signature1 = Signature("input1, input2 -> output")
     signature2 = signature1.with_instructions("This is a test")
