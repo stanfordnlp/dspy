@@ -139,14 +139,11 @@ def test_bettertogether_initialization_custom():
 
 def test_bettertogether_initialization_invalid_optimizer():
     """Test that BetterTogether rejects non-Teleprompter optimizers."""
-    try:
-        optimizer = BetterTogether(
+    with pytest.raises(TypeError, match="must be a Teleprompter"):
+        BetterTogether(
             metric=simple_metric,
             p="not_a_teleprompter"  # Invalid type
         )
-        assert False, "Should have raised TypeError for invalid optimizer"
-    except TypeError as e:
-        assert "must be a Teleprompter" in str(e)
 
 
 def test_strategy_validation():
@@ -215,11 +212,8 @@ def test_trainset_validation():
     lm = DummyLM([{"output": "test"}])
     student.set_lm(lm)
 
-    try:
+    with pytest.raises(ValueError, match="(?i)cannot be empty"):
         optimizer.compile(student, trainset=[], valset=valset)
-        assert False, "Should have raised ValueError for empty trainset"
-    except ValueError as e:
-        assert "cannot be empty" in str(e).lower()
 
 
 def test_valset_ratio_validation():
@@ -231,18 +225,14 @@ def test_valset_ratio_validation():
     student.set_lm(lm)
 
     # Test valset_ratio >= 1
-    try:
+    with pytest.raises(ValueError) as excinfo:
         optimizer.compile(student, trainset=trainset, valset_ratio=1.0)
-        assert False, "Should have raised ValueError for valset_ratio >= 1"
-    except ValueError as e:
-        assert "must be in range [0, 1)" in str(e)
+    assert "must be in range [0, 1)" in str(excinfo.value)
 
     # Test valset_ratio < 0
-    try:
+    with pytest.raises(ValueError) as excinfo:
         optimizer.compile(student, trainset=trainset, valset_ratio=-0.1)
-        assert False, "Should have raised ValueError for valset_ratio < 0"
-    except ValueError as e:
-        assert "must be in range [0, 1)" in str(e)
+    assert "must be in range [0, 1)" in str(excinfo.value)
 
 
 def test_compile_requires_student_lms():
@@ -320,30 +310,26 @@ def test_optimizer_compile_args_validation():
     optimizer = BetterTogether(metric=simple_metric)
 
     # Test invalid optimizer key
-    try:
+    with pytest.raises(ValueError, match="(?i)invalid optimizer key"):
         optimizer._prepare_optimizer_compile_args(
             {"invalid_key": {"num_trials": 10}},
             teacher=None
         )
-        assert False, "Should have raised ValueError for invalid optimizer key"
-    except ValueError as e:
-        assert "invalid optimizer key" in str(e).lower()
 
 
 def test_student_in_optimizer_compile_args():
     """Test that 'student' in optimizer_compile_args is rejected."""
     optimizer = BetterTogether(metric=simple_metric)
 
-    try:
+    with pytest.raises(ValueError) as excinfo:
         optimizer._validate_compile_args(
             optimizer.optimizers["p"],
             "p",
             {"student": SimpleModule("input -> output")}
         )
-        assert False, "Should have raised ValueError for 'student' in compile_args"
-    except ValueError as e:
-        assert "student" in str(e).lower()
-        assert "not allowed" in str(e).lower()
+    message = str(excinfo.value).lower()
+    assert "student" in message
+    assert "not allowed" in message
 
 
 def test_compile_args_passed_to_optimizer(student_with_lm, mock_bt_dependencies):
