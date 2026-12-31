@@ -210,7 +210,9 @@ class Tool(Type):
                 and isinstance(schema.get("description", ""), str)
             ):
                 continue
-            if type_str is not None and type_str != "Any":
+            # Without a top-level type (an enum or anyOf), check JSON data, as an LM sends. Pydantic parses native values below.
+            constrained = type_str is not None or (schema.keys() - {"default", "description"} and _is_json(v))
+            if constrained and type_str != "Any":
                 from jsonschema import ValidationError, validate
 
                 try:
@@ -429,6 +431,7 @@ class ToolCalls(Type):
                 Exception: Any exception raised by the tool function.
             """
             func = None
+            selected_tool = None
 
             if functions is None:
                 # Automatic lookup in caller's globals and locals
@@ -446,6 +449,7 @@ class ToolCalls(Type):
                 for tool in functions:
                     if tool.name == self.name:
                         func = tool.func
+                        selected_tool = tool
                         break
 
             if func is None:
@@ -453,6 +457,8 @@ class ToolCalls(Type):
 
             try:
                 args = self.args or {}
+                if selected_tool is not None:
+                    args = selected_tool._validate_and_parse_args(**args)
                 return func(**args)
             except Exception as e:
                 raise RuntimeError(f"Error executing tool '{self.name}': {e}") from e
