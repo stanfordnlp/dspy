@@ -1,4 +1,5 @@
 from pydantic import BaseModel
+from typing_extensions import Self
 
 
 class Example:
@@ -85,6 +86,7 @@ class Example:
         [`Metrics`](../../learn/evaluation/metrics.md): Write metric functions
             that compare an `Example` with a prediction.
     """
+
     # TODO: Add a `dspy.datasets.DataLoader` API link once the datasets API
     # pages exist.
 
@@ -167,7 +169,7 @@ class Example:
     def __hash__(self):
         return hash(frozenset(self._store.items()))
 
-    def keys(self, include_dspy=False):
+    def keys(self, include_dspy: bool = False) -> list[str]:
         """Return field names, like `dict.keys()`.
 
         Args:
@@ -226,7 +228,7 @@ class Example:
         """
         return self._store.get(key, default)
 
-    def with_inputs(self, *keys):
+    def with_inputs(self, *keys: str) -> Self:
         """Mark which fields are inputs and return a new `Example`.
 
         Fields not listed here are treated as labels (expected outputs).
@@ -252,7 +254,7 @@ class Example:
         copied._input_keys = set(keys)
         return copied
 
-    def inputs(self):
+    def inputs(self) -> Self:
         """Return a new `Example` containing only the input fields.
 
         Requires `with_inputs` to have been called first.
@@ -276,7 +278,7 @@ class Example:
         new_instance._input_keys = self._input_keys  # Preserve input_keys in new instance
         return new_instance
 
-    def labels(self):
+    def labels(self) -> Self:
         """Return a new `Example` containing only the label (non-input) fields.
 
         Requires `with_inputs` to have been called first, since labels are
@@ -296,7 +298,7 @@ class Example:
     def __iter__(self):
         return iter(dict(self._store))
 
-    def copy(self, **kwargs):
+    def copy(self, **kwargs: object) -> Self:
         """Return a shallow copy, optionally overriding fields.
 
         Args:
@@ -310,7 +312,7 @@ class Example:
         """
         return type(self)(base=self, **kwargs)
 
-    def without(self, *keys):
+    def without(self, *keys: str) -> Self:
         """Return a copy with the specified fields removed.
 
         Args:
