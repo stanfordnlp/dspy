@@ -804,6 +804,26 @@ def test_a_projects_own_compiled_module_needs_a_wheel(site):
     assert libraries.missing(["flexsite_fast._core", "flexsite_fast._gone"]) == ["flexsite_fast._gone"]
 
 
+def test_a_snapshot_changes_with_a_package_or_a_file_of_the_record(site):
+    installed, project = site
+    install(installed, "flexsite_dep")
+    write(project, {"flexsite_app.py": "import flexsite_dep\n", "flexsite_other.py": "X = 1\n"})
+    importlib.invalidate_caches()
+    record = json.loads(libraries.describe(["flexsite_app"]))
+    before = libraries.snapshot(record)
+    write(project, {"flexsite_other.py": "X = 22\n"})
+    assert libraries.snapshot(record) == before  # not of the record
+
+    write(project, {"flexsite_app.py": "import flexsite_dep  # edited\n"})
+    edited = libraries.snapshot(record)
+    shutil.rmtree(installed / "flexsite_dep-1.0.dist-info")
+    install(installed, "flexsite_dep", version="2.0")
+    importlib.invalidate_caches()
+    upgraded = libraries.snapshot(record)
+    (project / "flexsite_app.py").unlink()
+    assert len({str(found) for found in (before, edited, upgraded, libraries.snapshot(record))}) == 4
+
+
 def test_the_reference_passes_over_a_name_that_fails_to_import(site):
     _, project = site
     write(project, {"flexsite_lazy.py": """

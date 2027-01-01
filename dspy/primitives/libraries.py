@@ -466,6 +466,17 @@ def _leads_to(modules: tuple[str, ...], module: str) -> bool:
     return bool(more_files or more_packages) and more_files.keys() <= files.keys() and more_packages <= packages
 
 
+def with_types(libraries: Libraries, types: Iterable[type]) -> Libraries:
+    """``libraries`` with the module of each of ``types`` that is from one of their packages, where they do not lead to
+    it themselves: importing a package does not import every module in it."""
+    tops = {module.split(".")[0] for module in libraries.modules}
+    modules = [t.__module__ for t in types if t.__module__.split(".")[0] in tops]
+    if not modules:
+        return libraries
+    reached = reach(libraries.modules)[0].keys()
+    return libraries | Libraries([module for module in modules if reach([module])[0].keys() - reached])
+
+
 def requirements(tops: Iterable[str]) -> dict[str, str]:
     """The installed distributions that provide the top-level modules ``tops`` and those their metadata requires, at
     any depth, by normalized name, with the version each has here. dspy's own are left out: an interpreter has the
@@ -553,6 +564,24 @@ def verify(record: dict[str, Any]) -> str:
             path = _locate(roots, key)
             hashes[key] = _digest(path) if path is not None else None
     return json.dumps({"python": _python(), "versions": versions, "hashes": hashes})
+
+
+def snapshot(record: dict[str, Any]) -> list[Any]:
+    """What changes when something that ``record`` (from ``describe``) lists changes in this environment: each package's
+    version, and each source file's size and time of change. Much cheaper than ``verify``, which tells what changed."""
+    found: list[Any] = []
+    for requirement in record.get("requires") or ():
+        try:
+            found.append(metadata.version(requirement.partition("==")[0]))
+        except metadata.PackageNotFoundError:
+            found.append(None)
+    for top, files in (record.get("sources") or {}).items():
+        _, roots = _resolve(top, {})  # which packages are installed takes long to list, and does not matter here
+        for key in files:
+            path = _locate(roots, key)
+            stat = path.stat() if path is not None else None
+            found.append((stat.st_size, stat.st_mtime_ns) if stat is not None else None)
+    return found
 
 
 def differences(

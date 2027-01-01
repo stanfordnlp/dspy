@@ -145,6 +145,59 @@ def metric(gold, pred, trace=None, pred_name=None, pred_trace=None, program_trac
     return dspy.Prediction(score=score, feedback=f"{'Correct' if correct else 'Wrong'}. LM calls: {models}.")
 ```
 
+## Your Own Libraries
+
+The generated code can import your own code, such as your project's modules or your company's SDK. Pass it as `libraries`:
+
+```python
+import shopkit                      # a package of your project
+from shopkit.cart import Cart
+
+class Checkout(dspy.Signature):
+    """Total an order."""
+    order: str = dspy.InputField()
+    cart: Cart = dspy.InputField()
+    total_cents: int = dspy.OutputField()
+
+checkout = dspy.Flex(Checkout, libraries=[shopkit])
+```
+
+Each entry can be:
+
+- a module, such as `shopkit`
+- a class or function, such as `Cart`, to show the optimizer only part of a large package
+- a name, such as `"shopkit.pricing"` or `"shopkit.cart:Cart"`, for a library that only the interpreter has
+- the path of a `.whl` file, for a compiled package that Pyodide doesn't have
+
+How they are used:
+
+- **The interpreter** can import your modules and everything they import. The sandbox gets code only, not data files. See [`dspy.Libraries`](../tools/Libraries.md).
+- **The optimizer** reads an API reference of each library: its public functions and classes, with signatures and docstrings. Put advice on using a library in its module docstring.
+- **Values** keep their class on the way in. If you pass a `Cart`, the code can call `cart.add(...)`. Results come back as the types your signature declares.
+
+### When a library changes
+
+Code written for one version of a library may break with another. So `dspy.GEPA` records what the code was validated against: the Python version, the package versions, and a hash of each of your own files and wheels.
+
+```python
+optimized = dspy.GEPA(...).compile(checkout, trainset=trainset, valset=valset)
+optimized.environment
+# {"python": "3.13",
+#  "requires": ["regex==2024.11.6"],
+#  "sources": {"shopkit": {"shopkit/cart.py": "ece11f4c56706929", "shopkit/vat.py": "cd0a1b3c5df5ba96", ...}}}
+```
+
+The record is saved with the program. If something changed, the first call warns once:
+
+```text
+dspy.Flex Checkout: its code was validated against another environment (shopkit/vat.py changed). Run your
+evaluation again, then call pin(), or optimize it again.
+```
+
+- `check_environment()` returns the changes as a list. In CI, assert that it is empty.
+- `pin()` accepts the current versions. Call it if your evaluation still passes.
+- If your evaluation fails, optimize again. GEPA starts from the current code.
+
 ## Saving and Loading
 
 A `Flex` serializes its `module_src`, so saving and loading a program restores the optimized code:
@@ -170,6 +223,8 @@ restored.load("solver.json")
 !!! warning "Credentials in saved files"
     Only `api_key` is left out of the saved state. Other credentials set on an LM, such as `aws_secret_access_key` or an `extra_headers` token, are written to the file, and `save(path, save_program=True)` pickles the API key too. Keep credentials in the environment if you share saved programs.
 
+The saved file also lists your `libraries` by name. Pass the same ones when you rebuild the `Flex`, or `load` raises an error. If the program has a [record of their versions](#when-a-library-changes), it is saved too.
+
 ## Constructor Parameters
 
 | Parameter | Type | Default | Description |
@@ -177,6 +232,7 @@ restored.load("solver.json")
 | `signature` | `str \| Signature` | required | Declares the module's inputs and outputs (e.g. `"invoice -> total_cents: int"`). |
 | `tools` | `list[Callable \| dspy.Tool]` | `None` | Tools the generated code may call. With tools, the baseline is a `dspy.RLM`; without, a `dspy.Predict`. |
 | `lms` | `dict[str, BaseLM \| tuple[BaseLM, str]]` | `None` | Extra LMs the generated code may call by name, each with an optional description of when to use it. With `lms`, the baseline is a `dspy.RLM`. |
+| `libraries` | `dspy.Libraries \| list[module \| class \| function \| str]` | `()` | What the generated code may import besides dspy and the standard library. See [Your Own Libraries](#your-own-libraries). |
 | `interpreter_factory` | `Callable[[], CodeInterpreter]` | `PythonInterpreter` | Zero-arg factory returning a fresh `CodeInterpreter` for each interpreter session; defaults to `dspy.PythonInterpreter` (needs Deno), and `dspy.configure(interpreter_factory=...)` replaces that default. A bare interpreter instance is not accepted. Supported Python, libraries, and security boundaries are interpreter-dependent. |
 | `max_predictor_calls` | `int \| None` | `100` | Maximum number of LM calls the generated code can make in one `forward`, a guard against runaway loops. `None` removes the limit. |
 
@@ -197,6 +253,10 @@ restored.load("solver.json")
             - forward
             - module_src
             - signature
+            - libraries
+            - environment
+            - pin
+            - check_environment
             - deepcopy
             - dump_state
             - get_lm
