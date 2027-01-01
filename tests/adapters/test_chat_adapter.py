@@ -1589,6 +1589,68 @@ def test_optional_tool_calls_output_field_matches_native_and_fallback_behavior(a
         assert text_adapter.parse(WeatherSignature, raw_null) == {"answer": "Sunny", "tool_calls": None}
 
 
+def test_json_adapter_optional_tool_calls_fallback_omits_json_object_on_anthropic_lm15(monkeypatch):
+    from dspy.clients import capabilities as hints
+    from dspy.clients.engines import LM15Engine
+    from dspy.lm15 import Message, Response, Usage
+
+    def weather(city: str) -> str:
+        """Look up current weather."""
+        return city
+
+    class WeatherSignature(dspy.Signature):
+        question: str = dspy.InputField()
+        tools: list[dspy.Tool] = dspy.InputField()
+        answer: str | None = dspy.OutputField()
+        tool_calls: dspy.ToolCalls | None = dspy.OutputField()
+
+    monkeypatch.setattr(
+        hints,
+        "model_info",
+        lambda *args, **kwargs: {
+            "supports_function_calling": True,
+            "supports_reasoning": True,
+            "supports_response_schema": True,
+        },
+    )
+
+    replies = iter([
+        '{"answer": "Sunny", "tool_calls": null}',
+        '{"answer": null, "tool_calls": {"tool_calls": [{"name": "weather", "args": {"city": "Paris"}}]}}',
+    ])
+    captured_requests = []
+
+    def fake_complete(self, request):
+        # Plan through the real AnthropicLM writer so any unsupported response_format
+        # (such as {"type": "json_object"}) raises before returning a stub response.
+        self.plan(request)
+        captured_requests.append(request)
+        return Response(None, request.model, Message.assistant(next(replies)), "stop", Usage())
+
+    monkeypatch.setattr(LM15Engine, "complete", fake_complete)
+
+    lm = dspy.LM("anthropic/claude-sonnet-4-5", engine="lm15", api_key="fake", cache=False, num_retries=0)
+    try:
+        assert "response_format" in lm.supported_params
+        assert lm.supports_response_schema
+
+        adapter = dspy.JSONAdapter(use_native_function_calling=False)
+        inputs = {"question": "Weather in Paris?", "tools": [dspy.Tool(weather)]}
+
+        null_out = adapter(lm, {}, WeatherSignature, [], dict(inputs))
+        assert null_out == [{"answer": "Sunny", "tool_calls": None}]
+
+        call_out = adapter(lm, {}, WeatherSignature, [], dict(inputs))
+        assert call_out[0]["answer"] is None
+        assert [tc.name for tc in call_out[0]["tool_calls"].tool_calls] == ["weather"]
+        assert [tc.args for tc in call_out[0]["tool_calls"].tool_calls] == [{"city": "Paris"}]
+
+        assert len(captured_requests) == 2
+        assert all(req.config.response_format is None for req in captured_requests)
+    finally:
+        lm.close()
+
+
 def test_tool_history_keeps_the_recorded_order_if_an_id_is_missing():
     calls = [dspy.ToolCalls.ToolCall(id=id, name="weather", args={}) for id in "abc"]
     results = dspy.ToolCallResults.from_tool_calls_and_values(calls, ["2 C", "15 C", "19 C"])
