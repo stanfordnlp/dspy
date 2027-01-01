@@ -689,6 +689,7 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         tool_result_name="omit",
         strict_tools="omit",
         cache_control="openai",
+        model_overrides=(("deepseek/", {"json_schema": "reject"}),),
         tool_result_media="reject",  # MAP-10: schema says image; no receipt (401 during the pass) — reject until one exists
     ),
     # xAI, pinned live 2026-09-01 against grok-4.6: max_tokens accepted,
@@ -749,6 +750,7 @@ OPENAI_CHAT_PRESETS: dict[str, OpenAIChatCompat] = {
         assistant_reasoning_content="include_empty",
         tool_result_name="omit",
         strict_tools="omit",
+        json_schema="reject",
         cache_control="none",
         user_field="user_id",
         tool_result_media="reject",  # MAP-10: HTTP 200 and the model sees [Unsupported Image] — silent degrade
