@@ -1,6 +1,7 @@
 import queue
 import threading
 import time
+import weakref
 from concurrent.futures import Future
 from typing import Any, Callable
 
@@ -26,7 +27,11 @@ class Unbatchify:
         self.max_wait_time = max_wait_time
         self.input_queue = queue.Queue()
         self.stop_event = threading.Event()
-        self.worker_thread = threading.Thread(target=self._worker)
+        # A running thread is a GC root, so the worker only gets a weak reference. A bound-method target would keep
+        # this object alive until close(), and with it batch_fn's owner, which often owns this object in turn.
+        self.worker_thread = threading.Thread(
+            target=Unbatchify._worker, args=(weakref.ref(self), self.input_queue, self.stop_event)
+        )
         self.worker_thread.daemon = True  # Ensures thread exits when main program exits
         self.worker_thread.start()
 
@@ -48,43 +53,64 @@ class Unbatchify:
             raise e
         return result
 
-    def _worker(self):
+    @staticmethod
+    def _worker(unbatchify_ref, input_queue, stop_event):
         """
         Worker thread that batches inputs and processes them using batch_fn.
-        """
-        while not self.stop_event.is_set():
-            batch = []
-            futures = []
-            start_time = time.time()
-            while len(batch) < self.max_batch_size and (time.time() - start_time) < self.max_wait_time:
-                remaining_time = self.max_wait_time - (time.time() - start_time)
-                try:
-                    input_item, future = self.input_queue.get(timeout=max(remaining_time, 0))
-                    batch.append(input_item)
-                    futures.append(future)
-                except queue.Empty:
-                    break
 
-            if batch:
-                try:
-                    outputs = self.batch_fn(batch)
-                    for output, future in zip(outputs, futures, strict=False):
-                        future.set_result(output)
-                except Exception as e:
-                    for future in futures:
-                        future.set_exception(e)
-            else:
-                time.sleep(0.01)
+        Runs until close() is called or the Unbatchify is garbage collected.
+        """
+        while not stop_event.is_set() and Unbatchify._process_next_batch(unbatchify_ref, input_queue):
+            pass
 
         # Clean up remaining items when stopping
         while True:
             try:
-                _, future = self.input_queue.get_nowait()
+                _, future = input_queue.get_nowait()
                 future.set_exception(RuntimeError("Unbatchify is closed"))
             except queue.Empty:
                 break
 
-        print("Worker thread has been terminated.")
+    @staticmethod
+    def _process_next_batch(unbatchify_ref, input_queue):
+        """
+        Collects and processes one batch. Returns False once the Unbatchify has been garbage collected.
+
+        Strong references to the Unbatchify, batch_fn and the futures live only in this call, and none is held while
+        waiting for input, so an idle worker never keeps them alive.
+        """
+        unbatchify = unbatchify_ref()
+        if unbatchify is None:
+            return False
+        max_batch_size, max_wait_time = unbatchify.max_batch_size, unbatchify.max_wait_time
+        del unbatchify
+
+        batch = []
+        futures = []
+        start_time = time.time()
+        while len(batch) < max_batch_size and (time.time() - start_time) < max_wait_time:
+            remaining_time = max_wait_time - (time.time() - start_time)
+            try:
+                input_item, future = input_queue.get(timeout=max(remaining_time, 0))
+                batch.append(input_item)
+                futures.append(future)
+            except queue.Empty:
+                break
+
+        if not batch:
+            time.sleep(0.01)
+            return True
+
+        # Callers hold the Unbatchify while they wait on their futures, so it is still alive here.
+        unbatchify = unbatchify_ref()
+        try:
+            outputs = unbatchify.batch_fn(batch)
+            for output, future in zip(outputs, futures, strict=False):
+                future.set_result(output)
+        except Exception as e:
+            for future in futures:
+                future.set_exception(e)
+        return True
 
     def close(self):
         """
@@ -103,11 +129,5 @@ class Unbatchify:
     def __exit__(self, exc_type, exc_value, traceback):
         """
         Ensures resources are cleaned up when exiting context.
-        """
-        self.close()
-
-    def __del__(self):
-        """
-        Ensures the worker thread is terminated when the object is garbage collected.
         """
         self.close()
