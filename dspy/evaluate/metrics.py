@@ -21,6 +21,7 @@ def EM(prediction, answers_list):  # noqa: N802
 
     Returns:
         bool: Whether any reference exactly equals the prediction after normalization.
+            False when `answers_list` is empty.
 
     Examples:
         ```python
@@ -33,7 +34,7 @@ def EM(prediction, answers_list):  # noqa: N802
     if not isinstance(answers_list, list):
         raise ValueError(f"`answers_list` must be a list, got {type(answers_list)}")
 
-    return max(em_score(prediction, ans) for ans in answers_list)
+    return max((em_score(prediction, ans) for ans in answers_list), default=False)
 
 
 def F1(prediction, answers_list):  # noqa: N802
@@ -47,7 +48,7 @@ def F1(prediction, answers_list):  # noqa: N802
         answers_list (list[str]): List of reference answers.
 
     Returns:
-        float: Highest F1 score in [0.0, 1.0].
+        float: Highest F1 score in [0.0, 1.0]. 0.0 when `answers_list` is empty.
 
     Examples:
         ```python
@@ -57,7 +58,7 @@ def F1(prediction, answers_list):  # noqa: N802
     if not isinstance(answers_list, list):
         raise ValueError(f"`answers_list` must be a list, got {type(answers_list)}")
 
-    return max(f1_score(prediction, ans) for ans in answers_list)
+    return max((f1_score(prediction, ans) for ans in answers_list), default=0.0)
 
 
 def HotPotF1(prediction, answers_list):  # noqa: N802
@@ -71,7 +72,7 @@ def HotPotF1(prediction, answers_list):  # noqa: N802
         answers_list (list[str]): List of reference answers.
 
     Returns:
-        float: Highest HotPotQA-style F1 in [0.0, 1.0].
+        float: Highest HotPotQA-style F1 in [0.0, 1.0]. 0.0 when `answers_list` is empty.
 
     Examples:
         ```python
@@ -81,7 +82,7 @@ def HotPotF1(prediction, answers_list):  # noqa: N802
     if not isinstance(answers_list, list):
         raise ValueError(f"`answers_list` must be a list, got {type(answers_list)}")
 
-    return max(hotpot_f1_score(prediction, ans) for ans in answers_list)
+    return max((hotpot_f1_score(prediction, ans) for ans in answers_list), default=0.0)
 
 
 def normalize_text(s):
