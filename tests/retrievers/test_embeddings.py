@@ -167,3 +167,35 @@ def test_embeddings_with_scores_save_load():
         assert loaded_result.passages == original_result.passages
         assert loaded_result.indices == original_result.indices
         assert loaded_result.scores == pytest.approx(original_result.scores)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unnormalized_faiss_retrieval_follows_dot_product(monkeypatch, tmp_path, legacy):
+    faiss = pytest.importorskip("faiss")
+    corpus = [str(i) for i in range(1, 21)]
+
+    def embed(texts):
+        return np.array([[float(text)] for text in texts], dtype=np.float32)
+
+    def flat_index(quantizer, dim, nlist, m, nbits, metric=faiss.METRIC_L2):
+        # Keep exact candidate selection so this test isolates the metric from PQ recall.
+        assert quantizer.metric_type == metric
+        return faiss.IndexIVFFlat(quantizer, dim, 1, metric)
+
+    monkeypatch.setattr(faiss, "IndexIVFPQ", flat_index)
+    retriever = Embeddings(corpus, embed, normalize=False, k=1, brute_force_threshold=1)
+    try:
+        if legacy:
+            old_index = faiss.IndexFlatL2(1)
+            old_index.add(retriever.corpus_embeddings)
+            retriever.index = old_index
+        else:
+            assert retriever("1").passages == ["20"]
+        retriever.save(str(tmp_path))
+        restored = Embeddings.from_saved(str(tmp_path), embed)
+        try:
+            assert restored("1").passages == ["20"]
+        finally:
+            restored.search_fn.close()
+    finally:
+        retriever.search_fn.close()
