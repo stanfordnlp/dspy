@@ -83,6 +83,28 @@ async def test_async_native_cache_and_history(monkeypatch):
         await lm.aclose()
 
 
+@pytest.mark.asyncio
+async def test_native_sync_and_async_calls_share_cache_entries(monkeypatch):
+    import dspy.clients.execution as execution
+
+    transport = native_transport(monkeypatch, [wire("first"), wire("second")])
+    lm = dspy.LM("openai/gpt-4o-mini", model_type="chat")
+    try:
+        assert lm("sync first") == ["first"]
+        assert await lm.acall("sync first") == ["first"]
+        assert await lm.acall("async first") == ["second"]
+        assert lm("async first") == ["second"]
+        # Async entries written under the former async-only key are still served.
+        record = dspy.cache.get(execution.prepare(lm, "sync first", {}).key(lm), execution.IGNORED_CACHE_KEYS)
+        legacy = {**execution.prepare(lm, "legacy", {}).key(lm), "_fn_identifier": "dspy.clients.lm15.complete.async"}
+        dspy.cache.put(legacy, record, execution.IGNORED_CACHE_KEYS)
+        assert await lm.acall("legacy") == ["first"]
+        assert lm("legacy") == ["first"]
+        assert len(transport.requests) == 2
+    finally:
+        await lm.aclose()
+
+
 def test_native_n_fans_out_but_bookkeeping_is_one_call(monkeypatch):
     transport = native_transport(monkeypatch, [wire("first"), wire("second")])
 

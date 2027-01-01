@@ -74,6 +74,10 @@ Add entries under the subsections below, creating a subsection if needed:
 - On first use, DSPy now requests the upstream LiteLLM model metadata map gzip-compressed (about 0.4 MB instead of 6.6 MB) and waits at most 2 seconds in total for it, DNS included. Previously the 5-second timeout applied to each socket operation, so a dropped connection cost 5 seconds and a slow link could take much longer. If the download doesn't finish in time, the bundled snapshot is used for the rest of the process, as it already was when the download failed. `LITELLM_LOCAL_MODEL_COST_MAP=True` still skips the download. ([#11204](https://github.com/stanfordnlp/dspy/pull/11204))
 - `dspy.track_usage()` now counts LM calls made in the worker threads of `dspy.Evaluate`, `dspy.Parallel` and `Module.batch`. While an item runs, `dspy.settings.usage_tracker` holds only that item's usage, no longer what was used before it.
 
+### Saved State & Caches
+
+- Async calls (`acall`, `aforward`) on built-in LM engines now read and write the same cache entries as sync calls, so a request cached by `Evaluate`, `Parallel`, or `lm(...)` is reused by `acall` and the reverse. Existing caches stay valid: sync entries are unchanged, and async entries written by DSPy 3.4 and 3.5 are still found by async calls, which copy each one to the shared key on first read. Async results written from now on are not found by async calls in older DSPy versions. LMs with a custom `engine`/`async_engine` pair keep separate sync and async entries.
+
 ### Deprecations
 
 - `dspy.BootstrapFewShotWithOptuna` now emits `DeprecationWarning` and is scheduled for removal in DSPy 4.0. Use `dspy.BootstrapFewShotWithRandomSearch` for demo search or `dspy.MIPROv2` for Optuna-backed instruction and demo-set tuning. ([#11095](https://github.com/stanfordnlp/dspy/pull/11095))
