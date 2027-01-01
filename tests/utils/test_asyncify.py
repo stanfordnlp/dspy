@@ -50,3 +50,20 @@ async def test_asyncify():
     await verify_asyncify(4, 10)
     await verify_asyncify(8, 15)
     await verify_asyncify(8, 30)
+
+
+@pytest.mark.anyio
+async def test_asyncify_warns_once_when_calls_queue(monkeypatch, caplog):
+    import dspy.utils.asyncify as asyncify_module
+
+    monkeypatch.setattr(asyncify_module, "_warned_full", False)
+    slow = dspy.asyncify(lambda: sleep(0.1))
+
+    with dspy.context(async_max_workers=2):
+        await asyncio.gather(*[slow() for _ in range(2)])
+        assert not caplog.records
+
+        await asyncio.gather(*[slow() for _ in range(6)])
+        await asyncio.gather(*[slow() for _ in range(6)])
+
+    assert [r.name for r in caplog.records] == ["dspy.utils.asyncify"]

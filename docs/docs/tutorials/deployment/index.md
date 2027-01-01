@@ -38,16 +38,15 @@ app = FastAPI(
 class Question(BaseModel):
     text: str
 
-# Configure your language model and 'asyncify' your DSPy program.
+# Configure your language model and create your DSPy program.
 lm = dspy.LM("openai/gpt-4o-mini")
-dspy.configure(lm=lm, async_max_workers=4) # default is 8
+dspy.configure(lm=lm)
 dspy_program = dspy.ChainOfThought("question -> answer")
-dspy_program = dspy.asyncify(dspy_program)
 
 @app.post("/predict")
 async def predict(question: Question):
     try:
-        result = await dspy_program(question=question.text)
+        result = await dspy_program.acall(question=question.text)
         return {
             "status": "success",
             "data": result.toDict()
@@ -56,27 +55,30 @@ async def predict(question: Question):
         raise HTTPException(status_code=500, detail=str(e))
 ```
 
-In the code above, we call `dspy.asyncify` to convert the dspy program to run in async mode for high-throughput FastAPI
-deployments. Currently, this runs the dspy program in a separate thread and awaits its result.
+In the code above, we call `dspy_program.acall`, the async entry point of every DSPy module. Built-in modules such as
+`dspy.Predict` and `dspy.ChainOfThought` run natively on the event loop, so concurrent requests are not
+limited by a thread pool. For your own `dspy.Module`, define `async def aforward(...)` to use `acall` the same way.
 
-By default, the limit of spawned threads is 8. Think of this like a worker pool.
-If you have 8 in-flight programs and call it once more, the 9th call will wait until one of the 8 returns.
-You can configure the async capacity using the new `async_max_workers` setting.
+If your program only has a sync `forward`, wrap it with `dspy.asyncify(dspy_program)` and await the result instead.
+This runs the program in a worker thread. At most `async_max_workers` (default 8) programs run at once; the next call
+waits until one of them returns, and DSPy logs a one-time warning when that happens. Set the limit with
+`dspy.configure(async_max_workers=...)`, keeping in mind that it also caps concurrent LM requests from these calls.
 
 ??? "Streaming, in DSPy 2.6.0+"
 
     Streaming is also supported in DSPy 2.6.0+, which can be installed via `pip install -U dspy`.
 
     We can use `dspy.streamify` to convert the dspy program to a streaming mode. This is useful when you want to stream
-    the intermediate outputs (i.e. O1-style reasoning) to the client before the final prediction is ready. This uses
-    asyncify under the hood and inherits the execution semantics.
+    the intermediate outputs (i.e. O1-style reasoning) to the client before the final prediction is ready. With
+    `is_async_program=True`, the program runs through `acall`; without it, the program runs through `asyncify` and
+    shares its `async_max_workers` limit.
 
     ```python
     from fastapi.responses import StreamingResponse
     from dspy.streaming import streaming_response
 
-    dspy_program = dspy.asyncify(dspy.ChainOfThought("question -> answer"))
-    streaming_dspy_program = dspy.streamify(dspy_program)
+    dspy_program = dspy.ChainOfThought("question -> answer")
+    streaming_dspy_program = dspy.streamify(dspy_program, is_async_program=True)
 
     @app.post("/predict/stream")
     async def stream(question: Question):
