@@ -47,7 +47,9 @@ config_owner_async_task = None
 # Global lock for settings configuration
 global_lock = threading.Lock()
 
-thread_local_overrides = contextvars.ContextVar("context_overrides", default=dotdict())
+thread_local_overrides: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
+    "context_overrides", default=dotdict()
+)
 
 
 class Settings:
@@ -321,3 +323,14 @@ class Settings:
 
 
 settings = Settings()
+
+
+def _extend_trace(entries) -> None:
+    """Publish predictor calls to the current trace, keeping the most recent entries."""
+    trace = settings.trace
+    limit = settings.max_trace_size
+    if trace is None or limit <= 0:
+        return
+    trace.extend(entries)
+    if len(trace) > limit:
+        del trace[:-limit]

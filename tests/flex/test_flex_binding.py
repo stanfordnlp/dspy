@@ -45,6 +45,15 @@ class Echo(dspy.Signature):
     a: str = dspy.OutputField()
 
 
+def test_flex_is_a_stable_public_module() -> None:
+    """Flex keeps its public imports without the experimental notice."""
+    from dspy.predict.flex import Flex as PublicFlex
+
+    assert dspy.Flex is PublicFlex is Flex
+    assert "Experimental:" not in Flex.__doc__
+    assert Flex.__doc__.startswith("A module whose implementation is optimizable code")
+
+
 @deno_required
 def test_forward_attaches_nothing_to_the_module() -> None:
     # A forward's predictors live in that forward's bridge invocation, never on the shared Flex:
@@ -217,6 +226,27 @@ def test_set_lm_is_stored_and_survives_rebind_and_save(tmp_path) -> None:
 
     flex.set_lm(lm)
     assert flex.reset_copy().get_lm() is None  # reset clears the LM, like Predict.reset
+
+
+@pytest.mark.parametrize(
+    ("state", "error"),
+    [
+        ({"module_src": "broken!"}, SyntaxError),
+        ({"module_src": ECHO_MODULE, "lm": {"_dspy_lm_class": "demo.Custom"}}, ValueError),
+    ],
+)
+def test_failed_load_keeps_previous_program_runnable(state, error) -> None:
+    flex = Flex(Echo, interpreter_factory=dspy.LocalInterpreter)
+    lm = DummyLM([{"a": "ok"}])
+    flex.set_lm(lm)
+    source = flex.module_src
+
+    with pytest.raises(error):
+        flex.load_state(state)
+
+    assert flex.module_src == source
+    assert flex.get_lm() is lm
+    assert flex(q="hello").a == "ok"
 
 
 @deno_required

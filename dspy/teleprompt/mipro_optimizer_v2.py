@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import dspy
 from dspy.evaluate.evaluate import Evaluate
-from dspy.propose import GroundedProposer
 from dspy.teleprompt.teleprompt import Teleprompter
 from dspy.teleprompt.utils import (
     create_minibatch,
@@ -18,25 +17,14 @@ from dspy.teleprompt.utils import (
     save_candidate_program,
     set_signature,
 )
+from dspy.utils.lazy_import import require
 
 if TYPE_CHECKING:
     import optuna
+else:
+    optuna = require("optuna", feature="MIPROv2")
 
 logger = logging.getLogger(__name__)
-
-
-def _import_optuna():
-    try:
-        import optuna
-    except ModuleNotFoundError as exc:
-        if exc.name == "optuna":
-            raise ImportError(
-                "MIPROv2 requires optional dependency 'optuna'. "
-                "Install it with `pip install dspy[optuna]`."
-            ) from exc
-        raise
-    return optuna
-
 
 # Constants
 BOOTSTRAPPED_FEWSHOT_EXAMPLES_IN_CONTEXT = 3
@@ -50,10 +38,7 @@ AUTO_RUN_SETTINGS = {
 }
 
 # ANSI escape codes for colors
-YELLOW = "\033[93m"
 GREEN = "\033[92m"
-BLUE = "\033[94m"
-BOLD = "\033[1m"
 ENDC = "\033[0m"  # Resets the color to default
 
 
@@ -167,7 +152,7 @@ class MIPROv2(Teleprompter):
             )
 
         # Set random seeds
-        seed = seed or self.seed
+        seed = seed if seed is not None else self.seed
         self._set_random_seeds(seed)
 
 
@@ -350,54 +335,6 @@ class MIPROv2(Teleprompter):
             f"\nvalset size: {len(valset)}\n"
         )
 
-    def _estimate_lm_calls(
-        self,
-        program: Any,
-        num_trials: int,
-        minibatch: bool,
-        minibatch_size: int,
-        minibatch_full_eval_steps: int,
-        valset: list,
-        program_aware_proposer: bool,
-        num_instruct_candidates: int,
-    ) -> tuple[str, str]:
-        num_predictors = len(program.predictors())
-
-        # Estimate prompt model calls
-        estimated_prompt_model_calls = (
-            10  # Data summarizer calls
-            + num_instruct_candidates * num_predictors  # Candidate generation
-            + (num_predictors + 1 if program_aware_proposer else 0)  # Program-aware proposer
-        )
-        prompt_model_line = (
-            f"{YELLOW}- Prompt Generation: {BLUE}{BOLD}10{ENDC}{YELLOW} data summarizer calls + "
-            f"{BLUE}{BOLD}{num_instruct_candidates}{ENDC}{YELLOW} * "
-            f"{BLUE}{BOLD}{num_predictors}{ENDC}{YELLOW} lm calls in program "
-            f"+ ({BLUE}{BOLD}{num_predictors + 1}{ENDC}{YELLOW}) lm calls in program-aware proposer "
-            f"= {BLUE}{BOLD}{estimated_prompt_model_calls}{ENDC}{YELLOW} prompt model calls{ENDC}"
-        )
-
-        # Estimate task model calls
-        if not minibatch:
-            estimated_task_model_calls = len(valset) * num_trials
-            task_model_line = (
-                f"{YELLOW}- Program Evaluation: {BLUE}{BOLD}{len(valset)}{ENDC}{YELLOW} examples in val set * "
-                f"{BLUE}{BOLD}{num_trials}{ENDC}{YELLOW} batches = "
-                f"{BLUE}{BOLD}{estimated_task_model_calls}{ENDC}{YELLOW} LM program calls{ENDC}"
-            )
-        else:
-            full_eval_steps = num_trials // minibatch_full_eval_steps + 1
-            estimated_task_model_calls = minibatch_size * num_trials + len(valset) * full_eval_steps
-            task_model_line = (
-                f"{YELLOW}- Program Evaluation: {BLUE}{BOLD}{minibatch_size}{ENDC}{YELLOW} examples in minibatch * "
-                f"{BLUE}{BOLD}{num_trials}{ENDC}{YELLOW} batches + "
-                f"{BLUE}{BOLD}{len(valset)}{ENDC}{YELLOW} examples in val set * "
-                f"{BLUE}{BOLD}{full_eval_steps}{ENDC}{YELLOW} full evals = "
-                f"{BLUE}{BOLD}{estimated_task_model_calls}{ENDC}{YELLOW} LM Program calls{ENDC}"
-            )
-
-        return prompt_model_line, task_model_line
-
     def _bootstrap_fewshot_examples(
         self,
         program: Any,
@@ -463,6 +400,9 @@ class MIPROv2(Teleprompter):
         fewshot_aware_proposer: bool,
         num_instruct_candidates: int,
     ) -> dict[int, list[str]]:
+        # The proposer itself imports teleprompt.utils.
+        from dspy.propose import GroundedProposer
+
         logger.info("\n==> STEP 2: PROPOSE INSTRUCTION CANDIDATES <==")
         logger.info(
             "We will use the few-shot examples from the previous step, a generated dataset summary, a summary of the program code, and a randomly selected prompting tip to propose instructions."
@@ -517,8 +457,6 @@ class MIPROv2(Teleprompter):
         minibatch_full_eval_steps: int,
         seed: int,
     ) -> Any | None:
-        optuna = _import_optuna()
-
         # Run optimization
         optuna.logging.set_verbosity(optuna.logging.WARNING)
         logger.info("==> STEP 3: FINDING OPTIMAL PROMPT PARAMETERS <==")
@@ -539,31 +477,35 @@ class MIPROv2(Teleprompter):
         logger.info(f"Default program score: {default_score}\n")
 
         trial_logs = {}
-        trial_logs[1] = {}
-        trial_logs[1]["full_eval_program_path"] = save_candidate_program(program, self.log_dir, -1)
-        trial_logs[1]["full_eval_score"] = default_score
-        trial_logs[1]["total_eval_calls_so_far"] = len(valset)
-        trial_logs[1]["full_eval_program"] = program.deepcopy()
+        default_path = save_candidate_program(program, self.log_dir, -1)
+        if self.track_stats:
+            trial_logs[1] = {
+                "full_eval_program_path": default_path,
+                "full_eval_score": default_score,
+                "total_eval_calls_so_far": len(valset),
+                "full_eval_program": program.deepcopy(),
+            }
 
         # Initialize optimization variables
         best_score = default_score
         best_program = program.deepcopy()
         total_eval_calls = len(valset)
-        score_data = [{"score": best_score, "program": program.deepcopy(), "full_eval": True}]
-        param_score_dict = defaultdict(list)
-        fully_evaled_param_combos = {}
+        score_data = [
+            {"score": best_score, "program": program.deepcopy() if self.track_stats else None, "full_eval": True}
+        ]
+        if minibatch:
+            param_score_dict = defaultdict(list)
+            fully_evaled_param_combos = set()
 
         # Define the objective function
         def objective(trial):
-            nonlocal program, best_program, best_score, trial_logs, total_eval_calls, score_data
+            nonlocal best_program, best_score, total_eval_calls
 
             trial_num = trial.number + 1
             if minibatch:
                 logger.info(f"== Trial {trial_num} / {adjusted_num_trials} - Minibatch ==")
             else:
                 logger.info(f"===== Trial {trial_num} / {num_trials} =====")
-
-            trial_logs[trial_num] = {}
 
             # Create a new candidate program
             candidate_program = program.deepcopy()
@@ -574,8 +516,6 @@ class MIPROv2(Teleprompter):
                 instruction_candidates,
                 demo_candidates,
                 trial,
-                trial_logs,
-                trial_num,
             )
 
             # Log assembled program
@@ -596,46 +536,43 @@ class MIPROv2(Teleprompter):
 
             # Log evaluation results
             score_data.append(
-                {"score": score, "program": candidate_program, "full_eval": batch_size >= len(valset)}
-            )  # score, prog, full_eval
-            if minibatch:
-                self._log_minibatch_eval(
-                    score,
-                    best_score,
-                    batch_size,
-                    chosen_params,
-                    score_data,
-                    trial,
-                    adjusted_num_trials,
-                    trial_logs,
-                    trial_num,
-                    candidate_program,
-                    total_eval_calls,
-                )
-            else:
-                self._log_normal_eval(
-                    score,
-                    best_score,
-                    chosen_params,
-                    score_data,
-                    trial,
-                    num_trials,
-                    trial_logs,
-                    trial_num,
-                    valset,
-                    batch_size,
-                    candidate_program,
-                    total_eval_calls,
-                )
-            categorical_key = ",".join(map(str, chosen_params))
-            param_score_dict[categorical_key].append(
-                (score, candidate_program, raw_chosen_params),
+                {
+                    "score": score,
+                    "program": candidate_program if self.track_stats else None,
+                    "full_eval": batch_size >= len(valset),
+                }
             )
+            path = save_candidate_program(candidate_program, self.log_dir, trial_num)
+            if self.track_stats:
+                prefix = "mb" if minibatch else "full_eval"
+                trial_logs[trial_num] = {
+                    **raw_chosen_params,
+                    f"{prefix}_program_path": path,
+                    f"{prefix}_score": score,
+                    "total_eval_calls_so_far": total_eval_calls,
+                    f"{prefix}_program": candidate_program.deepcopy(),
+                }
 
-            # If minibatch, perform full evaluation at intervals (and at the very end)
-            if minibatch and (
-                (trial_num % (minibatch_full_eval_steps + 1) == 0) or (trial_num == (adjusted_num_trials - 1))
-            ):
+            full_scores = ", ".join(str(s["score"]) for s in score_data if s["full_eval"])
+            if not minibatch:
+                logger.info(f"Score: {score} with parameters {chosen_params}.")
+                logger.info(f"Scores so far: [{full_scores}]")
+                logger.info(f"Best score so far: {best_score}")
+                logger.info(f"{'=' * len(f'===== Trial {trial_num} / {num_trials} =====')}\n\n")
+                return score
+
+            logger.info(f"Score: {score} on minibatch of size {batch_size} with parameters {chosen_params}.")
+            minibatch_scores = ", ".join(str(s["score"]) for s in score_data if not s["full_eval"])
+            logger.info(f"Minibatch scores so far: [{minibatch_scores}]")
+            logger.info(f"Full eval scores so far: [{full_scores}]")
+            logger.info(f"Best full score so far: {best_score}")
+            logger.info(f"{'=' * len(f'== Trial {trial_num} / {adjusted_num_trials} - Minibatch Evaluation ==')}\n\n")
+
+            categorical_key = ",".join(map(str, chosen_params))
+            param_score_dict[categorical_key].append((score, candidate_program, raw_chosen_params))
+
+            # Perform full evaluation at intervals (and at the very end)
+            if trial_num % (minibatch_full_eval_steps + 1) == 0 or trial_num == adjusted_num_trials - 1:
                 best_score, best_program, total_eval_calls = self._perform_full_evaluation(
                     trial_num,
                     adjusted_num_trials,
@@ -665,7 +602,7 @@ class MIPROv2(Teleprompter):
         # Add default run as a baseline in optuna (TODO: figure out how to weight this by # of samples evaluated on)
         trial = optuna.trial.create_trial(
             params=default_params,
-            distributions=self._get_param_distributions(program, instruction_candidates, demo_candidates),
+            distributions=self._get_param_distributions(instruction_candidates, demo_candidates),
             value=default_score,
         )
         study.add_trial(trial)
@@ -691,73 +628,13 @@ class MIPROv2(Teleprompter):
 
         return best_program
 
-    def _log_minibatch_eval(
-        self,
-        score,
-        best_score,
-        batch_size,
-        chosen_params,
-        score_data,
-        trial,
-        adjusted_num_trials,
-        trial_logs,
-        trial_num,
-        candidate_program,
-        total_eval_calls,
-    ):
-        trial_logs[trial_num]["mb_program_path"] = save_candidate_program(candidate_program, self.log_dir, trial_num)
-        trial_logs[trial_num]["mb_score"] = score
-        trial_logs[trial_num]["total_eval_calls_so_far"] = total_eval_calls
-        trial_logs[trial_num]["mb_program"] = candidate_program.deepcopy()
-
-        logger.info(f"Score: {score} on minibatch of size {batch_size} with parameters {chosen_params}.")
-        minibatch_scores = ", ".join([f"{s['score']}" for s in score_data if not s["full_eval"]])
-        logger.info(f"Minibatch scores so far: {'[' + minibatch_scores + ']'}")
-        full_eval_scores = ", ".join([f"{s['score']}" for s in score_data if s["full_eval"]])
-        trajectory = "[" + full_eval_scores + "]"
-        logger.info(f"Full eval scores so far: {trajectory}")
-        logger.info(f"Best full score so far: {best_score}")
-        logger.info(
-            f"{'=' * len(f'== Trial {trial.number + 1} / {adjusted_num_trials} - Minibatch Evaluation ==')}\n\n"
-        )
-
-    def _log_normal_eval(
-        self,
-        score,
-        best_score,
-        chosen_params,
-        score_data,
-        trial,
-        num_trials,
-        trial_logs,
-        trial_num,
-        valset,
-        batch_size,
-        candidate_program,
-        total_eval_calls,
-    ):
-        trial_logs[trial_num]["full_eval_program_path"] = save_candidate_program(
-            candidate_program, self.log_dir, trial_num
-        )
-        trial_logs[trial_num]["full_eval_score"] = score
-        trial_logs[trial_num]["total_eval_calls_so_far"] = total_eval_calls
-        trial_logs[trial_num]["full_eval_program"] = candidate_program.deepcopy()
-
-        logger.info(f"Score: {score} with parameters {chosen_params}.")
-        full_eval_scores = ", ".join([f"{s['score']}" for s in score_data if s["full_eval"]])
-        logger.info(f"Scores so far: {'[' + full_eval_scores + ']'}")
-        logger.info(f"Best score so far: {best_score}")
-        logger.info(f"{'=' * len(f'===== Trial {trial.number + 1} / {num_trials} =====')}\n\n")
-
     def _select_and_insert_instructions_and_demos(
         self,
         candidate_program: Any,
         instruction_candidates: dict[int, list[str]],
         demo_candidates: list | None,
         trial: "optuna.trial.Trial",
-        trial_logs: dict,
-        trial_num: int,
-    ) -> list[str]:
+    ) -> tuple[list[str], dict[str, int]]:
         chosen_params = []
         raw_chosen_params = {}
 
@@ -769,21 +646,18 @@ class MIPROv2(Teleprompter):
             selected_instruction = instruction_candidates[i][instruction_idx]
             updated_signature = get_signature(predictor).with_instructions(selected_instruction)
             set_signature(predictor, updated_signature)
-            trial_logs[trial_num][f"{i}_predictor_instruction"] = instruction_idx
             chosen_params.append(f"Predictor {i}: Instruction {instruction_idx}")
             raw_chosen_params[f"{i}_predictor_instruction"] = instruction_idx
             # Select demos if available
             if demo_candidates:
                 demos_idx = trial.suggest_categorical(f"{i}_predictor_demos", range(len(demo_candidates[i])))
                 predictor.demos = demo_candidates[i][demos_idx]
-                trial_logs[trial_num][f"{i}_predictor_demos"] = demos_idx
                 chosen_params.append(f"Predictor {i}: Few-Shot Set {demos_idx}")
                 raw_chosen_params[f"{i}_predictor_demos"] = demos_idx
 
         return chosen_params, raw_chosen_params
 
-    def _get_param_distributions(self, program, instruction_candidates, demo_candidates):
-        optuna = _import_optuna()
+    def _get_param_distributions(self, instruction_candidates, demo_candidates):
         CategoricalDistribution = optuna.distributions.CategoricalDistribution
 
         param_distributions = {}
@@ -802,7 +676,7 @@ class MIPROv2(Teleprompter):
         trial_num: int,
         adjusted_num_trials: int,
         param_score_dict: dict,
-        fully_evaled_param_combos: dict,
+        fully_evaled_param_combos: set[str],
         evaluate: Evaluate,
         valset: list,
         trial_logs: dict,
@@ -814,8 +688,6 @@ class MIPROv2(Teleprompter):
         instruction_candidates: list,
         demo_candidates: list,
     ):
-        optuna = _import_optuna()
-
         logger.info(f"===== Trial {trial_num + 1} / {adjusted_num_trials} - Full Evaluation =====")
 
         # Identify best program to evaluate fully
@@ -824,32 +696,34 @@ class MIPROv2(Teleprompter):
         )
         logger.info(f"Doing full eval on next top averaging program (Avg Score: {mean_score}) from minibatch trials...")
         full_eval_score = eval_candidate_program(len(valset), valset, highest_mean_program, evaluate, self.rng).score
-        score_data.append({"score": full_eval_score, "program": highest_mean_program, "full_eval": True})
+        score_data.append(
+            {"score": full_eval_score, "program": highest_mean_program if self.track_stats else None, "full_eval": True}
+        )
 
         # Log full eval as a trial so that optuna can learn from the new results
         trial = optuna.trial.create_trial(
             params=params,
-            distributions=self._get_param_distributions(best_program, instruction_candidates, demo_candidates),
+            distributions=self._get_param_distributions(instruction_candidates, demo_candidates),
             value=full_eval_score,
         )
         study.add_trial(trial)
 
         # Log full evaluation results
-        fully_evaled_param_combos[combo_key] = {
-            "program": highest_mean_program,
-            "score": full_eval_score,
-        }
+        fully_evaled_param_combos.add(combo_key)
         total_eval_calls += len(valset)
-        trial_logs[trial_num + 1] = {}
-        trial_logs[trial_num + 1]["total_eval_calls_so_far"] = total_eval_calls
-        trial_logs[trial_num + 1]["full_eval_program_path"] = save_candidate_program(
+        path = save_candidate_program(
             program=highest_mean_program,
             log_dir=self.log_dir,
             trial_num=trial_num + 1,
             note="full_eval",
         )
-        trial_logs[trial_num + 1]["full_eval_program"] = highest_mean_program
-        trial_logs[trial_num + 1]["full_eval_score"] = full_eval_score
+        if self.track_stats:
+            trial_logs[trial_num + 1] = {
+                "total_eval_calls_so_far": total_eval_calls,
+                "full_eval_program_path": path,
+                "full_eval_program": highest_mean_program,
+                "full_eval_score": full_eval_score,
+            }
 
         # Update best score and program if necessary
         if full_eval_score > best_score:

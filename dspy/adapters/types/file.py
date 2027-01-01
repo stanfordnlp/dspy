@@ -5,7 +5,9 @@ from typing import Any
 
 import pydantic
 
-from dspy.adapters.types.base_type import Type
+from dspy._vendor.lm15.types import document
+from dspy.adapters.types.base_type import Type, split_data_uri
+from dspy.lm15 import DocumentPart
 
 
 class File(Type):
@@ -54,8 +56,7 @@ class File(Type):
                 raise TypeError(
                     f"File received {', '.join(overlap)} from both the positional source and keyword arguments"
                 )
-            normalized.update(data)
-            data = normalized
+            data = {**normalized, **data}
         super().__init__(**data)
 
     @pydantic.model_validator(mode="before")
@@ -68,24 +69,23 @@ class File(Type):
                 "filename": values.filename,
             }
 
-        if isinstance(values, dict):
-            if "file_data" in values or "file_id" in values or "filename" in values:
-                return values
-            raise ValueError("Value of `dspy.File` must contain at least one of: file_data, file_id, or filename")
-
         return encode_file_to_dict(values)
 
-    def format(self) -> list[dict[str, Any]]:
-        try:
-            file_dict = {}
-            if self.file_data:
-                file_dict["file_data"] = self.file_data
-            if self.file_id:
-                file_dict["file_id"] = self.file_id
-            if self.filename:
-                file_dict["filename"] = self.filename
+    def format(self) -> list[DocumentPart]:
+        """Render as one lm15 document part.
 
-            return [{"type": "file", "file": file_dict}]
+        `filename` is kept for display only: the canonical document part
+        carries the media type from the data URI instead, and engines derive
+        any file name a provider requires from it.
+        """
+        try:
+            if self.file_id:
+                return [document(file_id=self.file_id)]
+            inline = split_data_uri(self.file_data)
+            if inline is None:
+                raise ValueError("file_data must be a base64 data URI")
+            media_type, data = inline
+            return [document(data=data, media_type=media_type)]
         except Exception as e:
             raise ValueError(f"Failed to format file for DSPy: {e}")
 
@@ -189,8 +189,7 @@ def encode_file_to_dict(file_input: Any) -> dict:
         if file_input.startswith("data:"):
             return {"file_data": file_input}
         raise ValueError(
-            f"String file inputs must be data URIs, received: {file_input}. "
-            "Load local files with File.from_path()."
+            f"String file inputs must be data URIs, received: {file_input}. Load local files with File.from_path()."
         )
 
     elif isinstance(file_input, bytes):

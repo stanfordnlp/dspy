@@ -40,6 +40,7 @@ class DatabricksRM(dspy.Retrieve):
 
         ```python
         from databricks.vector_search.client import VectorSearchClient
+        from dspy.retrievers.databricks_rm import DatabricksRM
 
         # Create a Databricks Vector Search Endpoint
         client = VectorSearchClient()
@@ -77,7 +78,7 @@ class DatabricksRM(dspy.Retrieve):
         Search Index using the DatabricksRM retriever module:
 
         ```python
-        retrieved_results = DatabricksRM(query="Example query text"))
+        retrieved_results = retriever(query="Example query text")
         ```
     """
 
@@ -370,6 +371,7 @@ class DatabricksRM(dspy.Retrieve):
         if databricks_client_secret and databricks_client_id:
             # Use client ID and secret for authentication if they are provided
             databricks_client = WorkspaceClient(
+                host=databricks_endpoint,
                 client_id=databricks_client_id,
                 client_secret=databricks_client_secret,
             )

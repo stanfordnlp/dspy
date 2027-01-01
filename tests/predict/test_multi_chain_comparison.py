@@ -1,3 +1,5 @@
+import pytest
+
 import dspy
 from dspy.utils.dummies import DummyLM
 
@@ -26,15 +28,62 @@ completions = [
 ]
 
 
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_construction_preserves_prefixes_without_deprecation_warnings():
+    comparison = dspy.MultiChainComparison("question -> answer")
+
+    assert comparison.predict.signature.dump_state() == {
+        "instructions": "Given the fields `question`, produce the fields `answer`.",
+        "fields": [
+            {"prefix": "Question:", "description": "${question}"},
+            {"prefix": "Student Attempt #1:", "description": "${reasoning attempt}"},
+            {"prefix": "Student Attempt #2:", "description": "${reasoning attempt}"},
+            {"prefix": "Student Attempt #3:", "description": "${reasoning attempt}"},
+            {
+                "prefix": "Accurate Reasoning: Thank you everyone. Let's now holistically",
+                "description": "A short plan for the corrected answer.",
+            },
+            {"prefix": "Answer:", "description": "${answer}"},
+        ],
+    }
+
+
 def test_basic_example():
     # Pass signature to MultiChainComparison module
     compare_answers = dspy.MultiChainComparison(BasicQA)
 
     # Call the MultiChainComparison on the completions
     question = "What is the color of the sky?"
-    lm = DummyLM([{"rationale": "my rationale", "answer": "blue"}])
+    lm = DummyLM([{"plan": "my rationale", "answer": "blue"}])
     dspy.configure(lm=lm)
     final_pred = compare_answers(completions, question=question)
 
     assert final_pred.rationale == "my rationale"
     assert final_pred.answer == "blue"
+
+
+def test_temperature_is_the_one_passed_or_the_lm_default():
+    lm = DummyLM([{"plan": "p", "answer": "blue"}] * 2)
+    lm.kwargs["temperature"] = 0.3
+    with dspy.context(lm=lm):
+        dspy.MultiChainComparison(BasicQA)(completions, question="Sky color?")
+        dspy.MultiChainComparison(BasicQA, temperature=0.9)(completions, question="Sky color?")
+    assert [call["request"].config.temperature for call in lm.history] == [0.3, 0.9]
+
+
+def test_comparing_native_completions_without_summaries():
+    class NativeLM(DummyLM):
+        @property
+        def supports_reasoning(self):
+            return True
+
+    lm = NativeLM([{"answer": "blue"}, {"answer": "green"}, {"answer": "blue"}])
+    with dspy.context(lm=lm):
+        candidates = dspy.ChainOfThought(BasicQA, n=2)(question="Sky color?").completions
+        assert candidates.reasoning == [None, None]
+        result = dspy.MultiChainComparison(BasicQA, M=2)(candidates, question="Sky color?")
+    assert result.answer == "blue"
+    prompt = lm.history[-1]["messages"][-1]["content"]
+    assert "blue" in prompt and "green" in prompt
+    assert "None" not in prompt
+    assert "rationale" not in prompt  # some models refuse to write out their reasoning

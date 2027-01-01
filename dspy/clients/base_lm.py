@@ -1,13 +1,11 @@
 import copy as copy_module
-import datetime
 import importlib
 import inspect
-import uuid
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
-from dspy.clients._deprecation import warn_legacy_lm, warn_openai_messages
-from dspy.clients.legacy_outputs import responses_outputs
+from dspy.clients.engines.base import AsyncEngine, Engine, validate_engines
 from dspy.dsp.utils import settings
+from dspy.lm15 import Request, Response
 from dspy.utils.callback import BaseCallback, with_callbacks
 from dspy.utils.inspect_history import pretty_print_history
 
@@ -15,6 +13,9 @@ MAX_HISTORY_SIZE = 10_000
 GLOBAL_HISTORY = []
 LM_CLASS_STATE_KEY = "_dspy_lm_class"
 _BUILTIN_LM_CLASS_PATH = "dspy.clients.lm.LM"
+# Serialized custom engines: {"class": "pkg.module:Qual.Name", "state": {...}}.
+_ENGINE_CLASS_KEY = "class"
+_ENGINE_STATE_KEY = "state"
 
 
 def record_history(client, entry):
@@ -60,40 +61,117 @@ def _import_lm_class(class_path: str) -> type:
     raise ImportError(f"Could not import serialized LM class `{class_path}`.") from last_error
 
 
+def _engine_class_path(engine) -> str:
+    cls = type(engine)
+    return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _dump_engine(engine, name: str) -> dict[str, Any]:
+    dump = getattr(engine, "dump_state", None)
+    load = getattr(type(engine), "load_state", None)
+    if not callable(dump) or not callable(load):
+        raise TypeError(
+            f"{name}={type(engine).__name__} cannot be saved: a custom engine is saved when it implements "
+            "dump_state() -> dict (JSON-serializable, no secrets) and the classmethod load_state(state) "
+            "-> engine. Otherwise save the program without this LM and set it again after loading."
+        )
+    path = _engine_class_path(engine)
+    # The path must lead back to this class when loading (pickle's rule): a
+    # class defined inside a function or built dynamically would save fine
+    # and never load.
+    try:
+        found = _import_engine_class(path)
+    except (ImportError, TypeError, ValueError):
+        found = None
+    if found is not type(engine):
+        raise TypeError(
+            f"{name}={type(engine).__name__} cannot be saved: its class is not importable as `{path}`. "
+            "Define the engine class at module level so a loader can import it."
+        )
+    state = dump()
+    if not isinstance(state, dict):
+        raise TypeError(f"{name}.dump_state() must return a dict, got {type(state).__name__}")
+    import json
+
+    try:
+        json.dumps(state)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"{name}.dump_state() must return JSON-serializable data: {exc}") from exc
+    return {_ENGINE_CLASS_KEY: path, _ENGINE_STATE_KEY: state}
+
+
+def _import_engine_class(class_path: str) -> type:
+    module_name, _, qualname = class_path.partition(":")
+    if not module_name or not qualname:
+        raise ValueError(f"Serialized engine class path must be 'module:QualName', got {class_path!r}")
+    obj = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        try:
+            obj = getattr(obj, part)
+        except AttributeError as exc:
+            raise ImportError(f"Serialized engine class `{class_path}` cannot be imported: {exc}") from exc
+    if not isinstance(obj, type):
+        raise TypeError(f"Serialized engine `{class_path}` is not a class")
+    return obj
+
+
+def _load_engine(record, name: str, *, allow_custom_lm_class: bool):
+    if not isinstance(record, dict) or _ENGINE_CLASS_KEY not in record:
+        raise ValueError(f"Serialized {name} must be a selection string or a {{'class', 'state'}} record")
+    class_path = record[_ENGINE_CLASS_KEY]
+    if not allow_custom_lm_class:
+        raise ValueError(
+            f"Refusing to import custom serialized engine class `{class_path}`. "
+            "Pass allow_unsafe_lm_state=True when loading trusted files to enable custom engines."
+        )
+    cls = _import_engine_class(class_path)
+    load = getattr(cls, "load_state", None)
+    if not callable(load):
+        raise TypeError(f"Serialized engine `{class_path}` has no load_state(state) classmethod")
+    engine = load(record.get(_ENGINE_STATE_KEY, {}))
+    if not callable(getattr(engine, "complete", None)):
+        raise TypeError(f"`{class_path}.load_state` must return an engine with complete(Request)")
+    return engine
+
+
 class BaseLM:
     """Base class for DSPy language models.
 
-    Legacy subclasses implement forward(prompt=None, messages=None, **kwargs)
-    and optionally aforward with the same arguments. Ordinary calls return
-    lists of strings or dictionaries. The built-in LM also accepts explicit
-    dspy.lm15.Request calls. The experimental setting does not change outputs.
+    Every LM executes through an *engine*: an object implementing
+    `complete(Request) -> Response`, optionally `stream(Request)` yielding lm15
+    stream events, plus an async counterpart with `async complete` and an async
+    `stream`. `dspy.LM` selects its built-in engines from the model string; any
+    other LM supplies engines directly. DSPy's LM layer owns response caching,
+    retries, candidate fan-out, usage accounting, callbacks and history around
+    that single-request contract, so engines never add a second layer of those.
 
-    Implementing custom LMs through forward()/aforward() is deprecated. The old
-    subclass interface remains supported throughout DSPy 3.4 and is scheduled
-    for removal in 3.5. Implement an engine with complete(Request) -> Response
-    and pass it to dspy.LM(engine=...) instead. LegacyEngine and AsyncLegacyEngine
-    are transition wrappers for 3.4 only and are also scheduled for removal in 3.5.
-    OpenAI-style messages= dictionaries are deprecated too: use lm15.Request
-    and Message objects instead. lm("hello") remains a list-returning convenience.
-    See the [migration guide](https://dspy.ai/community/normalized-lm-api-migration/#custom-engines-and-legacy-plugins).
+    Calls speak lm15 objects: `lm(request)` returns one `dspy.lm15.Response`.
+    Adapters call the LM separately for each candidate. `lm("text")` remains a
+    convenience that renders one user message and returns a list of outputs.
+    OpenAI-style `messages=` dictionaries and `forward()` implementations were
+    removed in DSPy 3.5; see the migration guide at
+    https://dspy.ai/community/normalized-lm-api-migration/.
 
     Persistent custom state belongs in dump_state/load_state. Runtime clients
     are shared by copy(), while DSPy history, callbacks and kwargs are isolated.
     """
 
     supports_decision_requests = False
+    _check_engines = staticmethod(validate_engines)
 
     def __init__(
         self,
-        model,
-        model_type="chat",
-        temperature=None,
-        max_tokens=None,
-        cache=True,
+        model: str,
+        model_type: Literal["auto", "chat", "text", "responses"] = "chat",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        cache: bool = True,
         callbacks: list[BaseCallback] | None = None,
         num_retries: int = 3,
-        **kwargs,
-    ):
+        engine: Engine | None = None,
+        async_engine: AsyncEngine | None = None,
+        **kwargs: Any,
+    ) -> None:
         """Initialize a base language model.
 
         Args:
@@ -103,116 +181,127 @@ class BaseLM:
             temperature: The default sampling temperature.
             max_tokens: The default maximum number of output tokens.
             cache: Whether requests should use DSPy's cache by default.
-            num_retries: The default number of provider request retries.
             callbacks: Optional instance-level callback handlers.
-            **kwargs: Additional default request parameters stored in
-                `self.kwargs`.
+            num_retries: The default number of engine attempts after a
+                transient failure.
+            engine: An object implementing `complete(Request) -> Response`.
+                Engines are borrowed; DSPy never closes them.
+            async_engine: The async counterpart used by `acall`. Either engine
+                may be omitted. Capability hints come from the sync engine
+                when present, otherwise the async engine.
+            **kwargs: Additional default generation options stored in
+                `self.kwargs`, in the OpenAI vocabulary (`top_p`, `stop`,
+                `reasoning_effort`, ...).
         """
+        from dspy.clients.lm import LM, _refuse_client_settings
+
+        # LM validates its effective selection before calling super (named
+        # selections arrive here as None). Other LMs own custom engines only.
+        if not isinstance(self, LM):
+            _refuse_client_settings(engine, kwargs, where="dspy.BaseLM")
+        validate_engines(engine, async_engine)
         self.model = model
         self.model_type = model_type
         self.cache = cache
         self.callbacks = list(callbacks or [])
         self.num_retries = num_retries
-        self.kwargs = self._get_initial_kwargs(temperature=temperature, max_tokens=max_tokens, **kwargs)
+        self.kwargs = dict(temperature=temperature, max_tokens=max_tokens, **kwargs)
         self.history = []
-        self._warned_zero_temp_rollout = False
+        self._engine_spec: Engine | Literal["auto", "lm15", "litellm"] | None = engine
+        self._async_engine_spec = async_engine
 
-    def _get_initial_kwargs(self, *, temperature, max_tokens, **kwargs) -> dict[str, Any]:
-        return dict(temperature=temperature, max_tokens=max_tokens, **kwargs)
+    @property
+    def engine(self) -> Engine | Literal["auto", "lm15", "litellm"] | None:
+        """The configured engine (an object, or a named selection on `dspy.LM`)."""
+        return self._engine_spec
+
+    @property
+    def async_engine(self) -> AsyncEngine | None:
+        """The configured async engine object, if any."""
+        return self._async_engine_spec
+
+    @property
+    def _capability_engine(self) -> Engine | AsyncEngine | str | None:
+        """Use sync declarations for a pair, or async declarations for async-only LMs."""
+        return self.engine if self.engine is not None else self.async_engine
 
     @property
     def supports_function_calling(self) -> bool:
         """Whether the model supports function calling (tool use)."""
-        return False
+        return bool(getattr(self._capability_engine, "supports_function_calling", False))
 
     @property
     def supports_reasoning(self) -> bool:
         """Whether the model supports native reasoning (extended thinking)."""
-        return False
+        return bool(getattr(self._capability_engine, "supports_reasoning", False))
 
     @property
     def supports_response_schema(self) -> bool:
         """Whether the model supports structured output via response schema."""
-        return False
+        return bool(getattr(self._capability_engine, "supports_response_schema", False))
 
     @property
     def supported_params(self) -> set[str]:
-        """Set of supported OpenAI-style parameter names for the model."""
-        return set()
+        """Set of supported OpenAI-style generation option names for the model."""
+        return set(getattr(self._capability_engine, "supported_params", ()) or ())
 
-    def _process_lm_response(self, response, prompt, messages, **kwargs):
-        merged_kwargs = {**self.kwargs, **kwargs}
+    @property
+    def supported_tool_result_media(self) -> set[str]:
+        """lm15 part types (e.g. ``"image"``) the model's API carries inside a tool result.
 
-        if self.model_type == "responses":
-            outputs = self._process_response(response)
-        else:
-            outputs = self._process_completion(response, merged_kwargs)
-
-        return self._record_response(response, prompt, messages, outputs, kwargs)
-
-    def _record_response(self, response, prompt, messages, outputs, kwargs, request=None):
-        if not getattr(response, "cache_hit", False) and settings.usage_tracker:
-            settings.usage_tracker.add_usage(self.model, dict(getattr(response, "usage", {}) or {}))
-
-        if settings.disable_history:
-            return outputs
-
-        # Cache hits retain historical cost metadata but add no billed usage.
-        kwargs = {k: v for k, v in kwargs.items() if not k.startswith("api_")}
-        entry = {
-            "prompt": prompt,
-            "messages": messages,
-            "kwargs": kwargs,
-            "response": response,
-            "outputs": outputs,
-            "usage": dict(getattr(response, "usage", {}) or {}),
-            "cost": getattr(response, "_hidden_params", {}).get("response_cost"),
-            "timestamp": datetime.datetime.now().isoformat(),
-            "uuid": str(uuid.uuid4()),
-            "model": self.model,
-            "response_model": response.model,
-            "model_type": self.model_type,
-        }
-
-        if request is not None:
-            entry["request"] = request
-        self.update_history(entry)
-
-        return outputs
+        Adapters move other media from tool results into a user message after them.
+        """
+        return set(getattr(self._capability_engine, "supported_tool_result_media", ()) or ())
 
     @with_callbacks
-    def __call__(self, prompt=None, *, messages=None, **kwargs):
-        """Return legacy outputs, or one lm15.Response for an explicit Request."""
+    def __call__(
+        self,
+        prompt: Request | str | None = None,
+        *,
+        cache: bool | None = None,
+        rollout_id: Any = None,
+        **options: Any,
+    ) -> Response | list[str | dict[str, Any] | None]:
+        """Run one model call.
+
+        Args:
+            prompt: A `dspy.lm15.Request`, or a string rendered as one user
+                message with this LM's generation defaults.
+            cache: Override this LM's response-cache setting for the call.
+            rollout_id: Distinguish otherwise identical cached requests.
+            **options: Generation options for a string prompt, in the OpenAI
+                vocabulary (`temperature`, `max_tokens`, `n`, ...), plus
+                client settings (`api_key`, `api_base`, ...) for this call.
+                A `Request` accepts only the client settings; its `config`
+                already holds the generation options.
+
+        Returns:
+            The `Response` for a `Request`; a list of outputs for a string.
+        """
         from dspy.clients.execution import execute, finalize, prepare
 
-        call = prepare(self, prompt, messages, kwargs)
-        if not call.managed:
-            warn_legacy_lm()
-        warn_openai_messages(self, messages)
+        call = prepare(self, prompt, options, cache=cache, rollout_id=rollout_id)
         return finalize(self, call, execute(self, call))
 
     @with_callbacks
-    async def acall(self, prompt=None, *, messages=None, **kwargs):
-        """Async equivalent of __call__, with the same execution ownership."""
+    async def acall(
+        self,
+        prompt: Request | str | None = None,
+        *,
+        cache: bool | None = None,
+        rollout_id: Any = None,
+        **options: Any,
+    ) -> Response | list[str | dict[str, Any] | None]:
+        """Async equivalent of `__call__`, with the same execution ownership."""
         import asyncio
 
         from dspy.clients.execution import aexecute, finalize, prepare
 
         # Canonical media snapshots may read local files. Context variables
         # propagate to the worker; callbacks/finalization stay on the caller.
-        call = await asyncio.to_thread(prepare, self, prompt, messages, kwargs, asynchronous=True)
-        if not call.managed:
-            warn_legacy_lm()
-        warn_openai_messages(self, messages)
+        call = await asyncio.to_thread(prepare, self, prompt, options, cache=cache, rollout_id=rollout_id,
+                                       asynchronous=True)
         return finalize(self, call, await aexecute(self, call))
-
-    def forward(self, prompt=None, messages=None, **kwargs):
-        """Return an OpenAI-shaped provider response for a legacy LM call."""
-        raise NotImplementedError("Subclasses must implement this method.")
-
-    async def aforward(self, prompt=None, messages=None, **kwargs):
-        """Asynchronously return an OpenAI-shaped provider response."""
-        raise NotImplementedError("Subclasses must implement this method.")
 
     def dump_state(self) -> dict[str, Any]:
         """Return a sanitized reconstruction state for this LM.
@@ -226,7 +315,7 @@ class BaseLM:
             excludes API keys.
         """
         filtered_kwargs = {key: value for key, value in self.kwargs.items() if key not in ("api_key", LM_CLASS_STATE_KEY)}
-        return {
+        state = {
             LM_CLASS_STATE_KEY: f"{type(self).__module__}.{type(self).__qualname__}",
             "model": self.model,
             "model_type": self.model_type,
@@ -234,6 +323,15 @@ class BaseLM:
             "num_retries": getattr(self, "num_retries", 3),
             **filtered_kwargs,
         }
+
+        if isinstance(self.engine, str):
+            if self.engine != "auto":
+                state["engine"] = self.engine
+        else:
+            state["engine"] = _dump_engine(self.engine, "engine") if self.engine is not None else None
+            if self.async_engine is not None:
+                state["async_engine"] = _dump_engine(self.async_engine, "async_engine")
+        return state
 
     @classmethod
     def load_state(cls, state: dict[str, Any], *, allow_custom_lm_class: bool = False) -> "BaseLM":
@@ -262,15 +360,9 @@ class BaseLM:
         class_path = state.pop(LM_CLASS_STATE_KEY, None)
 
         if cls is BaseLM:
-            if class_path == "dspy.clients.typesafe.TypeSafe":
-                from dspy.clients.typesafe import TypeSafe
-
-                return TypeSafe.load_state(state)
             if class_path is None:
                 # Legacy saved programs did not record the concrete LM class.
-                from dspy.clients.lm import LM
-
-                return LM(**state)
+                class_path = _BUILTIN_LM_CLASS_PATH
 
             if class_path != _BUILTIN_LM_CLASS_PATH and not allow_custom_lm_class:
                 raise ValueError(
@@ -281,24 +373,35 @@ class BaseLM:
             lm_cls = _import_lm_class(class_path)
             if not issubclass(lm_cls, BaseLM):
                 raise TypeError(f"Serialized LM class `{class_path}` must be a subclass of dspy.BaseLM.")
-            if "allow_custom_lm_class" in inspect.signature(lm_cls.load_state).parameters:
-                return lm_cls.load_state(state, allow_custom_lm_class=allow_custom_lm_class)
-            return lm_cls.load_state(state)
+            if lm_cls is not BaseLM:
+                if "allow_custom_lm_class" in inspect.signature(lm_cls.load_state).parameters:
+                    return lm_cls.load_state(state, allow_custom_lm_class=allow_custom_lm_class)
+                return lm_cls.load_state(state)
 
+        # Decode only after dispatch: a restored engine can itself be a dict.
+        for name in ("engine", "async_engine"):
+            record = state.get(name)
+            if record is None or (name == "engine" and isinstance(record, str)):
+                continue
+            state[name] = _load_engine(record, name, allow_custom_lm_class=allow_custom_lm_class)
         return cls(**state)
 
     def copy(self, **kwargs):
         """Return a copy of the language model with updated parameters.
 
-        The default implementation makes a shallow runtime copy. Provider
-        clients, sessions, and local model handles are preserved by reference.
-        DSPy-owned mutable state is isolated for `history`, the `callbacks`
-        list, and the `kwargs` dict. Other attributes are shared by reference.
-        Subclasses with additional mutable DSPy-owned state should override this
-        method.
+        The default implementation makes a shallow runtime copy. Engines,
+        provider clients, sessions, and local model handles are preserved by
+        reference. DSPy-owned mutable state is isolated for `history`, the
+        `callbacks` list, and the `kwargs` dict. Other attributes are shared by
+        reference. Subclasses with additional mutable DSPy-owned state should
+        override this method.
+
+        Supplying `engine` replaces the pair, dropping the old async engine
+        unless `async_engine` is also supplied. Supplying only `async_engine`
+        replaces or clears that side while preserving the sync engine.
 
         Args:
-            **kwargs: Attribute or request-parameter updates to apply to the
+            **kwargs: Attribute or generation-option updates to apply to the
                 copy. For example, `lm.copy(rollout_id=1, temperature=1.0)`
                 returns an LM whose requests use a different rollout ID at
                 non-zero temperature to bypass cache collisions.
@@ -307,7 +410,20 @@ class BaseLM:
             A copied LM instance.
         """
 
+        from dspy.clients.lm import LM, _refuse_client_settings
+
+        if "engine" in kwargs:
+            spec = kwargs.pop("engine")
+            async_spec = kwargs.pop("async_engine", None)
+        else:
+            spec = self.engine
+            async_spec = kwargs.pop("async_engine", self.async_engine)
+        self._check_engines(spec, async_spec)
+        where = "LM.copy" if isinstance(self, LM) else "BaseLM.copy"
+        _refuse_client_settings(spec, {**self.kwargs, **kwargs}, where=where)
         new_instance = copy_module.copy(self)
+        new_instance._engine_spec = spec
+        new_instance._async_engine_spec = async_spec
         new_instance.history = []
         new_instance.callbacks = list(getattr(self, "callbacks", []) or [])
         new_instance.kwargs = dict(getattr(self, "kwargs", {}) or {})
@@ -330,79 +446,6 @@ class BaseLM:
 
     def update_history(self, entry):
         record_history(self, entry)
-
-    def _process_completion(self, response, merged_kwargs):
-        """Process the response of OpenAI chat completion API and extract outputs.
-
-        Args:
-            response: The OpenAI chat completion response
-                https://platform.openai.com/docs/api-reference/chat/object
-            merged_kwargs: Merged kwargs from self.kwargs and method kwargs
-
-        Returns:
-            List of processed outputs
-        """
-        from dspy.clients.legacy_outputs import value
-
-        outputs = []
-        for c in value(response, "choices", []) or []:
-            message = value(c, "message")
-            output = {"text": value(message, "content") if message is not None else value(c, "text")}
-
-            if reasoning := value(message, "reasoning_content"):
-                output["reasoning_content"] = reasoning
-
-            if merged_kwargs.get("logprobs"):
-                output["logprobs"] = value(c, "logprobs")
-            if calls := value(message, "tool_calls"):
-                output["tool_calls"] = calls
-
-            # Extract citations from LiteLLM response if available
-            citations = self._extract_citations_from_response(c)
-            if citations:
-                output["citations"] = citations
-
-            outputs.append(output)
-
-        if all(len(output) == 1 for output in outputs):
-            # Return a list if every output only has "text" key
-            outputs = [output["text"] for output in outputs]
-        return outputs
-
-    def _extract_citations_from_response(self, choice):
-        """Extract citations from LiteLLM response if available.
-        Reference: https://docs.litellm.ai/docs/providers/anthropic#beta-citations-api
-
-        Args:
-            choice: The choice object from response.choices
-
-        Returns:
-            A list of citation dictionaries or None if no citations found
-        """
-        try:
-            # Check for citations in LiteLLM provider_specific_fields
-            from dspy.clients.legacy_outputs import value
-
-            fields = value(value(choice, "message"), "provider_specific_fields", {}) or {}
-            citations_data = fields.get("citations")
-            if isinstance(citations_data, list):
-                return [citation for group in citations_data for citation in (group if isinstance(group, list) else [group])]
-        except Exception:
-            return None
-
-    def _process_response(self, response):
-        """Process the response of OpenAI Response API and extract outputs.
-
-        Args:
-            response: OpenAI Response API response
-                https://platform.openai.com/docs/api-reference/responses/object
-
-        Returns:
-            List of processed outputs, which is always of size 1 because the Response API only supports one output.
-            Each output is a dictionary in the same shape the chat path produces: `text` is always present, and
-            `reasoning_content`, `tool_calls`, and `citations` appear when present.
-        """
-        return responses_outputs(response)
 
 
 def inspect_history(n: int = 1, file: "TextIO | None" = None) -> None:

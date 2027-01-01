@@ -61,7 +61,7 @@ Grouped by what you’re trying to do.
 Three call shapes; the path’s suffix (or lack of one) chooses the mode.
 
 **`Module.save("path.json")`**  
-State-only JSON. Writes `Module.dump_state(json_mode=True)` plus a `metadata` block of dependency versions. Pretty-printed via `orjson`. Diff-friendly.
+State-only JSON. Writes `Module.dump_state(json_mode=True)` plus a `metadata` block of dependency versions. Pretty-printed with 2-space indentation. Diff-friendly.
 
 **`Module.save("path.pkl")`**  
 State-only PKL. Cloudpickle of the same state dict. Use when the state contains objects that don’t round-trip through JSON. Logs a warning at save time noting that loading requires `allow_pickle=True`.

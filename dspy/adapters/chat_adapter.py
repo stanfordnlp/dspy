@@ -4,10 +4,10 @@ from typing import Any, NamedTuple
 
 from pydantic.fields import FieldInfo
 
-from dspy.adapters.base import Adapter
+from dspy.adapters.base import Adapter, prompt_to_openai_messages
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
-    apply_output_field_defaults,
+    _complete_fields,
     format_field_value,
     get_annotation_name,
     get_field_description_string,
@@ -20,7 +20,8 @@ from dspy.signatures.signature import Signature
 from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import AdapterParseError
 
-field_header_pattern = re.compile(r"\[\[ ## (\w+) ## \]\]")
+field_header_pattern = re.compile(r"\[\[ ## (\w+) ##\s*\]\]")
+line_ending_header_pattern = re.compile(field_header_pattern.pattern + r"\s*$")
 
 
 class FieldInfoWithName(NamedTuple):
@@ -28,8 +29,27 @@ class FieldInfoWithName(NamedTuple):
     info: FieldInfo
 
 
+def _type_info(field: FieldInfo) -> str:
+    if field.annotation == ToolCalls:
+        return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
+    if field.annotation is str:
+        return ""
+    return f" (must be formatted as a valid Python {get_annotation_name(field.annotation)})"
+
+
+def _has_output_fields(fields: dict[FieldInfoWithName, Any]) -> bool:
+    return any((field.info.json_schema_extra or {}).get("__dspy_field_type") == "output" for field in fields)
+
+
+class _StreamBoundary(NamedTuple):
+    start_identifier: str
+    end_identifier: re.Pattern[str] | None
+    end_pattern_prefixes: tuple[str, ...]
+    end_pattern_contains: str
+
+
 class ChatAdapter(Adapter):
-    """Default Adapter for most language models.
+    """Formats and parses fields using `[[ ## field_name ## ]]` markers.
 
     The ChatAdapter formats DSPy signatures into a format compatible with most language models.
     It uses delimiter patterns like `[[ ## field_name ## ]]` to clearly separate input and output fields in
@@ -66,6 +86,16 @@ class ChatAdapter(Adapter):
             native_response_types=native_response_types,
         )
         self.use_json_adapter_fallback = use_json_adapter_fallback
+
+    @staticmethod
+    def _stream_boundary(field_name: str) -> _StreamBoundary:
+        # Streaming detection requires exact spacing, unlike field_header_pattern used when flushing.
+        return _StreamBoundary(
+            f"[[ ## {field_name} ## ]]",
+            re.compile(r"\[\[ ## (\w+) ## \]\]"),
+            ("[", "[[", "[[ ", "[[ #", "[[ ##"),
+            "[[ ##",
+        )
 
     def _make_json_adapter_fallback(self):
         from dspy.adapters.json_adapter import JSONAdapter
@@ -185,16 +215,8 @@ class ChatAdapter(Adapter):
             for inline reminders within chat messages.
         """
 
-        def type_info(v):
-            if v.annotation == ToolCalls:
-                return ' (must be a JSON object like {"tool_calls": [{"name": "...", "args": {...}}]})'
-            if v.annotation is not str:
-                return f" (must be formatted as a valid Python {get_annotation_name(v.annotation)})"
-            else:
-                return ""
-
         message = "Respond with the corresponding output fields, starting with the field "
-        message += ", then ".join(f"`[[ ## {f} ## ]]`{type_info(v)}" for f, v in signature.output_fields.items())
+        message += ", then ".join(f"`[[ ## {f} ## ]]`{_type_info(v)}" for f, v in signature.output_fields.items())
         message += ", and then ending with the marker for `[[ ## completed ## ]]`."
         return message
 
@@ -214,34 +236,46 @@ class ChatAdapter(Adapter):
         return assistant_message_content
 
     def parse(self, signature: type[Signature], completion: str) -> dict[str, Any]:
-        sections = [(None, [])]
+        outputs = signature.output_fields
+        sections = {}
+        current = None
 
         for line in completion.splitlines():
             match = field_header_pattern.match(line.strip())
+            if not match and line.rstrip().endswith("]]"):
+                # A header that ends a line after content (`...}[[ ## completed ## ]]`) starts a line of its own, where
+                # it names an output field or the completion marker. A header in the middle of a line stays in the value.
+                found = line_ending_header_pattern.search(line)
+                if found and (found.group(1) in outputs or found.group(1) == "completed"):
+                    if current is not None:
+                        current.append(line[: found.start()])
+                    line = line[found.start() :]
+                    match = field_header_pattern.match(line.strip())
             if match:
-                # If the header pattern is found, split the rest of the line as content
+                # Keep only the first occurrence of each declared output.
                 header = match.group(1)
-                remaining_content = line[match.end() :].strip()
-                sections.append((header, [remaining_content] if remaining_content else []))
-            else:
-                sections[-1][1].append(line)
-
-        sections = [(k, "\n".join(v).strip()) for k, v in sections]
+                current = None
+                if header in outputs and header not in sections:
+                    current = sections[header] = []
+                    if remaining := line[match.end() :].strip():
+                        current.append(remaining)
+            elif current is not None:
+                current.append(line)
 
         fields = {}
-        for k, v in sections:
-            if (k not in fields) and (k in signature.output_fields):
-                try:
-                    fields[k] = parse_value(v, signature.output_fields[k].annotation)
-                except ValueError as e:
-                    raise AdapterParseError(
-                        adapter_name="ChatAdapter",
-                        signature=signature,
-                        lm_response=completion,
-                        message=f"Failed to parse field {k} with value {v} from the LM response. Error message: {e}",
-                    )
-        fields = apply_output_field_defaults(signature, fields)
-        if fields.keys() != signature.output_fields.keys():
+        for k, lines in sections.items():
+            v = "\n".join(lines).strip()
+            try:
+                fields[k] = parse_value(v, outputs[k].annotation)
+            except ValueError as e:
+                raise AdapterParseError(
+                    adapter_name="ChatAdapter",
+                    signature=signature,
+                    lm_response=completion,
+                    message=f"Failed to parse field {k} with value {v} from the LM response. Error message: {e}",
+                )
+        fields = _complete_fields(outputs, fields)
+        if fields.keys() != outputs.keys():
             raise AdapterParseError(
                 adapter_name="ChatAdapter",
                 signature=signature,
@@ -281,16 +315,12 @@ class ChatAdapter(Adapter):
         """
         Format the call data into finetuning data according to the OpenAI API specifications.
 
-        For the chat adapter, this means formatting the data as a list of messages, where each message is a dictionary
-        with a "role" and "content" key. The role can be "system", "user", or "assistant". Then, the messages are
-        wrapped in a dictionary with a "messages" key.
+        Fine-tuning files are a provider format: the rendered prompt is written as OpenAI chat messages (each a
+        dictionary with "role" and "content"), followed by the assistant answer, wrapped in a "messages" key.
         """
-        system_user_messages = self.format(  # returns a list of dicts with the keys "role" and "content"
-            signature=signature, demos=demos, inputs=inputs
-        )
+        prompt = self.format(signature=signature, demos=demos, inputs=inputs)
         assistant_message_content = self.format_assistant_message_content(  # returns a string, without the role
             signature=signature, outputs=outputs
         )
-        assistant_message = {"role": "assistant", "content": assistant_message_content}
-        messages = system_user_messages + [assistant_message]
+        messages = prompt_to_openai_messages(prompt) + [{"role": "assistant", "content": assistant_message_content}]
         return {"messages": messages}

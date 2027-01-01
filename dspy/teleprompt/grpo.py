@@ -6,10 +6,9 @@ from typing import Any, Callable, Literal
 
 from dspy.adapters.base import Adapter
 from dspy.adapters.chat_adapter import ChatAdapter
-from dspy.adapters.xml_adapter import XMLAdapter
+from dspy.adapters.utils import _get_adapter
 from dspy.clients.lm import LM
 from dspy.clients.utils_finetune import GRPOGroup, GRPOStatus, TrainDataFormat
-from dspy.dsp.utils.settings import settings
 from dspy.evaluate.evaluate import Evaluate
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
@@ -110,90 +109,60 @@ class GRPO(FinetuneTeleprompter):
                         assert hash(t[0].signature) in pred_signature_hash_to_ind
 
     def report_validation_metrics(self, student, trainset, valset, logger, step_idx=-1):
-        if step_idx == -1 or step_idx == self.num_train_steps - 1 or (step_idx + 1) % self.num_steps_for_val == 0:
-            pass
-        else:
+        before_training = step_idx == -1
+        if not before_training and step_idx != self.num_train_steps - 1 and (step_idx + 1) % self.num_steps_for_val:
             return
 
-        if valset is not None:
-            # Validation set provided by user
-            assert not self.use_train_as_val, "If valset is provided, use_train_as_val must be False."
-            assert isinstance(self.num_steps_for_val, int) and self.num_steps_for_val > 0, "num_steps_for_val must be a positive integer."
-            if self.report_train_scores:
-                if step_idx == -1:
-                    logger.info("Using user provided validation set and reporting train scores for every validation step in addition.")
-                valset_evaluator = Evaluate(
-                    devset=valset + trainset,
-                    num_threads=self.num_threads,
-                    display_progress=True,
-                    provide_traceback=False,  # TODO(check with team)
-                    max_errors=len(valset)*10,  # TODO(check with team)
-                    failure_score=self.failure_score
-                )
-                if step_idx == -1:
-                    logger.info("Evaluating the student program on the train+validation set before training loop...")
-                else:
-                    logger.info(f"Evaluating the student program on the validation set after training step {step_idx + 1}/{self.num_train_steps}")
-                valset_evaluation = valset_evaluator(student, metric=self.metric)
-                trainset_scores = [r[-1] for r in valset_evaluation.results[len(valset):]]
-                valset_scores = [r[-1] for r in valset_evaluation.results[:len(valset)]]
-                trainset_agg = sum(trainset_scores) / len(trainset_scores)
-                valset_agg = sum(valset_scores) / len(valset_scores)
-                if step_idx == -1:
-                    logger.info(f"Student program training set score before training loop: {trainset_agg}")
-                    logger.info(f"Student program validation set score before training loop: {valset_agg}")
-                else:
-                    logger.info(f"Student program training set score after training step {step_idx + 1}/{self.num_train_steps}: {trainset_agg}")
-                    logger.info(f"Student program validation set score after training step {step_idx + 1}/{self.num_train_steps}: {valset_agg}")
-            else:
-                if step_idx == -1:
-                    logger.info("Using user provided validation set and not reporting train scores.")
-                valset_evaluator = Evaluate(
-                    devset=valset,
-                    num_threads=self.num_threads,
-                    display_progress=True,
-                    provide_traceback=False,  # TODO(check with team)
-                    max_errors=len(valset)*10,  # TODO(check with team)
-                    failure_score=self.failure_score
-                )
-                if step_idx == -1:
-                    logger.info("Evaluating the student program on the validation set before training loop...")
-                else:
-                    logger.info(f"Evaluating the student program on the validation set after training step {step_idx + 1}/{self.num_train_steps}")
-                valset_evaluation = valset_evaluator(student, metric=self.metric)
-                if step_idx == -1:
-                    logger.info(f"Student program validation set score before training loop: {valset_evaluation.score}")
-                else:
-                    logger.info(f"Student program validation set score after training step {step_idx + 1}/{self.num_train_steps}: {valset_evaluation.score}")
+        if valset is None and not self.report_train_scores:
+            assert not self.use_train_as_val, "If report_train_scores is False, use_train_as_val must be False."
+            if before_training:
+                logger.info("Not using any validation set and not reporting train scores.")
+            return
+
+        if valset is None:
+            assert self.use_train_as_val, (
+                "If report_train_scores is True, use_train_as_val must be True when valset is not provided explicitly."
+            )
+            devset = trainset
+            slices = [("training", slice(None))]
+            setup = "Using trainset as validation set."
         else:
-            # No validation set provided by user
+            assert not self.use_train_as_val, "If valset is provided, use_train_as_val must be False."
             if self.report_train_scores:
-                assert self.use_train_as_val, "If report_train_scores is True, use_train_as_val must be True when valset is not provided explicitly."
-                assert isinstance(self.num_steps_for_val, int) and self.num_steps_for_val > 0, "num_steps_for_val must be a positive integer."
-                if step_idx == -1:
-                    logger.info("Using trainset as validation set.")
-                valset_evaluator = Evaluate(
-                    devset=trainset,
-                    num_threads=self.num_threads,
-                    display_progress=True,
-                    provide_traceback=False,  # TODO(check with team)
-                    max_errors=len(trainset)*10,  # TODO(check with team)
-                    failure_score=self.failure_score
-                )
-                if step_idx == -1:
-                    logger.info("Evaluating the student program on the validation set before training loop...")
-                else:
-                    logger.info(f"Evaluating the student program on the validation set after training step {step_idx + 1}/{self.num_train_steps}")
-                valset_evaluation = valset_evaluator(student, metric=self.metric)
-                if step_idx == -1:
-                    logger.info(f"Student program training set score before training loop: {valset_evaluation.score}")
-                else:
-                    logger.info(f"Student program training set score after training step {step_idx + 1}/{self.num_train_steps}: {valset_evaluation.score}")
+                devset = valset + trainset
+                slices = [("training", slice(len(valset), None)), ("validation", slice(len(valset)))]
+                setup = "Using user provided validation set and reporting train scores for every validation step in addition."
             else:
-                # No valset provided, and not using train as val
-                assert not self.use_train_as_val, "If report_train_scores is False, use_train_as_val must be False."
-                if step_idx == -1:
-                    logger.info("Not using any validation set and not reporting train scores.")
+                devset = valset
+                slices = [("validation", slice(None))]
+                setup = "Using user provided validation set and not reporting train scores."
+
+        assert isinstance(self.num_steps_for_val, int) and self.num_steps_for_val > 0, (
+            "num_steps_for_val must be a positive integer."
+        )
+        if before_training:
+            logger.info(setup)
+            when = "before training loop"
+            target = "train+validation" if len(slices) == 2 else "validation"
+            logger.info(f"Evaluating the student program on the {target} set {when}...")
+        else:
+            when = f"after training step {step_idx + 1}/{self.num_train_steps}"
+            logger.info(f"Evaluating the student program on the validation set {when}")
+
+        evaluator = Evaluate(
+            devset=devset,
+            num_threads=self.num_threads,
+            display_progress=True,
+            provide_traceback=False,
+            max_errors=len(valset if valset is not None else trainset) * 10,
+            failure_score=self.failure_score,
+        )
+        evaluation = evaluator(student, metric=self.metric)
+        for name, subset in slices:
+            results = evaluation.results[subset]
+            # Match EvaluationResult.score for each set, even when evaluated together.
+            percentage = round(100 * sum(score for _, _, score in results) / len(results), 2)
+            logger.info(f"Student program {name} set score {when}: {percentage}")
 
     def update_shuffled_trainset(self, original_trainset):
         self.shuffled_trainset_ids = list(range(len(original_trainset)))
@@ -464,19 +433,21 @@ class GRPO(FinetuneTeleprompter):
 
                             predictor = trace_instance[0]
                             pred_lm = predictor.lm
-                            adapter = self.adapter[pred_lm] or settings.adapter or XMLAdapter()
+                            adapter = self.adapter[pred_lm] if self.adapter[pred_lm] is not None else _get_adapter()
                             assert isinstance(adapter, ChatAdapter), f"Adapter {adapter} is not a ChatAdapter. GRPO training is not supported for this adapter."
                             # TODO(Lakshya): Currently we exclude demos from the training data
                             # TODO(GRPO Team): Use build_call_data_from_trace (from bootstrap_finetune) instead of
                             # dealing with the message formatting ourselves.
-                            inp_messages = adapter.format(
+                            from dspy.adapters.base import prompt_to_openai_messages
+
+                            inp_messages = prompt_to_openai_messages(adapter.format(
                                 signature=trace_instance[0].signature,
                                 inputs=trace_instance[1],
                                 demos=[] # TODO: Add support for demos
-                            )
+                            ))
 
                             if isinstance(trace_instance[2], FailedPrediction):
-                                score = trace_instance[2].format_reward or self.format_failure_score
+                                score = trace_instance[2].format_reward if trace_instance[2].format_reward is not None else self.format_failure_score
                                 example_training_data[group_idx].append({
                                     "messages": inp_messages,
                                     "completion": {
