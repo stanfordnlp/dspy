@@ -3,6 +3,7 @@ import contextvars
 import logging
 import threading
 from asyncio import iscoroutinefunction
+from contextlib import aclosing
 from queue import Queue
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Generator
 
@@ -199,8 +200,12 @@ def streamify(
 
     async def async_streamer(*args, **kwargs):
         try:
-            async for value in _stream_program(args, kwargs):
-                yield value
+            # Close the inner stream here, in the caller's task. Left to the
+            # event loop's async-generator finalizer, it would run in another
+            # task and cancel the caller's task group scope from there (#10380).
+            async with aclosing(_stream_program(args, kwargs)) as stream:
+                async for value in stream:
+                    yield value
         except BaseException as exc:
             # The task group reports failures as an exception group. One
             # failure is the program's own exception; callers wrote
@@ -215,49 +220,60 @@ def streamify(
         async with anyio.create_task_group() as tg, send_stream, receive_stream:
             tg.start_soon(generator, args, kwargs, send_stream)
 
-            async for value in receive_stream:
-                if isinstance(value, _StreamSignature):
-                    for listener in predict_id_to_listener.get(value.predict_id, []):
-                        # A new predictor call also ends the previous one when the provider omitted its stop chunk.
-                        if listener.allow_reuse:
+            try:
+                async for value in receive_stream:
+                    if isinstance(value, _StreamSignature):
+                        for listener in predict_id_to_listener.get(value.predict_id, []):
+                            # A new predictor call also ends the previous one when the provider omitted its stop chunk.
+                            if listener.allow_reuse:
+                                if final_chunk := listener.finalize():
+                                    yield final_chunk
+                                listener._reset()
+                            listener._set_signature(value.signature)
+                    elif _is_lm_stream_chunk(value):
+                        if len(predict_id_to_listener) == 0:
+                            # No listeners are configured, yield the chunk directly for backwards compatibility.
+                            yield value
+                        else:
+                            # We are receiving a chunk from the LM's response stream, delegate it to the listeners to
+                            # determine if we should yield a value to the user.
+                            for listener in predict_id_to_listener[value.predict_id]:
+                                # In some special cases such as Citation API, it is possible that multiple listeners
+                                # return values at the same time due to the chunk buffer of the listener.
+                                if output := listener.receive(value):
+                                    yield output
+                    elif isinstance(value, StatusMessage):
+                        yield value
+                    elif isinstance(value, Prediction):
+                        # Flush remaining buffered tokens before yielding the Prediction instance
+                        for listener in stream_listeners:
                             if final_chunk := listener.finalize():
                                 yield final_chunk
-                            listener._reset()
-                        listener._set_signature(value.signature)
-                elif _is_lm_stream_chunk(value):
-                    if len(predict_id_to_listener) == 0:
-                        # No listeners are configured, yield the chunk directly for backwards compatibility.
-                        yield value
-                    else:
-                        # We are receiving a chunk from the LM's response stream, delegate it to the listeners to
-                        # determine if we should yield a value to the user.
-                        for listener in predict_id_to_listener[value.predict_id]:
-                            # In some special cases such as Citation API, it is possible that multiple listeners
-                            # return values at the same time due to the chunk buffer of the listener.
-                            if output := listener.receive(value):
-                                yield output
-                elif isinstance(value, StatusMessage):
-                    yield value
-                elif isinstance(value, Prediction):
-                    # Flush remaining buffered tokens before yielding the Prediction instance
-                    for listener in stream_listeners:
-                        if final_chunk := listener.finalize():
-                            yield final_chunk
 
-                    if include_final_prediction_in_output_stream:
+                        if include_final_prediction_in_output_stream:
+                            yield value
+                        elif (
+                            len(stream_listeners) == 0
+                            or any(listener.cache_hit for listener in stream_listeners)
+                            or not any(listener.stream_start for listener in stream_listeners)
+                        ):
+                            yield value
+                        return
+                    else:
+                        # This wildcard case allows for customized streaming behavior.
+                        # It is useful when a users have a custom LM which returns stream chunks in a custom format.
+                        # We let those chunks pass through to the user to handle them as needed.
                         yield value
-                    elif (
-                        len(stream_listeners) == 0
-                        or any(listener.cache_hit for listener in stream_listeners)
-                        or not any(listener.stream_start for listener in stream_listeners)
-                    ):
-                        yield value
-                    return
-                else:
-                    # This wildcard case allows for customized streaming behavior.
-                    # It is useful when a users have a custom LM which returns stream chunks in a custom format.
-                    # We let those chunks pass through to the user to handle them as needed.
-                    yield value
+            except GeneratorExit:
+                # aclose() on a partially consumed stream delivers GeneratorExit
+                # at a suspended yield. Cancel the producer's scope and leave by
+                # returning: letting GeneratorExit unwind through the task group
+                # made anyio collect it as an "unhandled error in a TaskGroup"
+                # and re-raise it wrapped in a BaseExceptionGroup (#10380).
+                # Exiting the generator normally satisfies aclose() per PEP 525,
+                # and the cancelled scope tears the producer task down.
+                tg.cancel_scope.cancel()
+                return
 
     if async_streaming:
         return async_streamer
