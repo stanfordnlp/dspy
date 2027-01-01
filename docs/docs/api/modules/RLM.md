@@ -141,6 +141,7 @@ $20,000,000
 | `verbose` | `bool` | `False` | Log detailed execution info |
 | `tools` | `list[Union[Callable, dspy.Tool]]` | `None` | Additional tool functions callable from interpreter code |
 | `sub_lm` | `dspy.LM` | `None` | LM for sub-queries. Defaults to `dspy.settings.lm`. Use a cheaper model here. |
+| `libraries` | `dspy.Libraries \| list[module \| class \| function \| str]` | `()` | What REPL code may import besides dspy and the standard library. See [`dspy.Libraries`](../tools/Libraries.md). |
 | `interpreter_factory` | `Callable[[], CodeInterpreter]` | `PythonInterpreter` | Creates one interpreter per invocation. RLM shuts down each returned interpreter. `dspy.configure(interpreter_factory=...)` replaces the default. A factory passed to the constructor wins, unless it is `PythonInterpreter`. May expose an optional `execution_instructions` string for the action prompt. |
 
 ## Built-in Tools
@@ -212,6 +213,18 @@ rlm = dspy.RLM(
     tools=[fetch_metadata]
 )
 ```
+
+### Your Own Libraries
+
+REPL code can also import your own code, such as your project's modules or an SDK. Pass it as `libraries`:
+
+```python
+import shopkit  # a package of your project
+
+rlm = dspy.RLM("order -> total_cents: int", libraries=[shopkit])
+```
+
+The prompt tells the model how to import them. If the interpreter can't provide a library, the call raises an error. See [`dspy.Libraries`](../tools/Libraries.md).
 
 ### Configuring the Interpreter
 
