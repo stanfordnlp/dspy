@@ -20,18 +20,40 @@ sys.stdout, sys.stderr = buf_stdout, buf_stderr
 def last_exception_args():
     if not sys.last_exc:
         return None
-    args = sys.last_exc.args
-    # Raising here would crash the sandbox, so fall back until encoding succeeds.
     try:
-        return json.dumps(args, default=repr)
+        args = sys.last_exc.args
+    except Exception as error:
+        # A custom exception can expose an args property that raises.
+        args = (f"<exception args unavailable: {type(error).__name__}>",)
+    # JSON.parse rejects NaN and Infinity, so fall back until encoding succeeds.
+    try:
+        return json.dumps(_make_json_safe(args), default=repr, allow_nan=False)
     except Exception:
         pass
     try:
         # Non-string dict keys and circular references bypass default=repr.
-        return json.dumps([repr(arg) for arg in args])
+        return json.dumps([repr(arg) for arg in args], allow_nan=False)
     except Exception:
         # A user-defined __repr__ can raise; object.__repr__ cannot.
         return json.dumps([object.__repr__(arg) for arg in args])
+
+def _make_json_safe(value):
+    """Recursively convert non-finite floats to their string representations."""
+    if isinstance(value, float):
+        if value != value:  # NaN check
+            return "nan"
+        elif value == float('inf'):
+            return "inf"
+        elif value == float('-inf'):
+            return "-inf"
+        return value
+    elif isinstance(value, dict):
+        return {k: _make_json_safe(v) for k, v in value.items()}
+    elif isinstance(value, (list, tuple)):
+        return [_make_json_safe(v) for v in value]
+    elif isinstance(value, set):
+        return {_make_json_safe(v) for v in value}
+    return value
 
 class _DSPyFinalOutput(BaseException):
     # Control-flow exception to signal completion (like StopIteration)
