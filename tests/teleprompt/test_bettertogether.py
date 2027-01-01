@@ -10,7 +10,7 @@ import pytest
 import dspy
 from dspy import Example
 from dspy.predict import Predict
-from dspy.teleprompt import BetterTogether, BootstrapFewShotWithRandomSearch, BootstrapFinetune
+from dspy.teleprompt import BetterTogether, BootstrapFewShot, BootstrapFewShotWithRandomSearch, BootstrapFinetune
 from dspy.teleprompt.teleprompt import Teleprompter
 from dspy.utils.dummies import DummyLM
 
@@ -812,3 +812,126 @@ def test_empty_valset_handling(student_with_lm):
     # Both should behave the same way
     assert hasattr(result2, "marker"), "Result2 should have marker"
     assert result2.marker == "optimized", "Should return the latest program when valset is None"
+
+
+def test_prepare_student_and_teacher_preserves_single_and_list_shapes(student_with_lm):
+    """Single teacher stays a Module; list of teachers stays a list; empty/None becomes None."""
+    optimizer = BetterTogether(metric=simple_metric, p=SimpleOptimizer())
+
+    teacher_a = SimpleModule("input -> output")
+    teacher_a.set_lm(DummyLM([{"output": "test"}]))
+    teacher_b = SimpleModule("input -> output")
+    teacher_b.set_lm(DummyLM([{"output": "test"}]))
+
+    _, prepared_single = optimizer._prepare_student_and_teacher(student_with_lm, teacher_a)
+    assert isinstance(prepared_single, dspy.Module)
+    assert prepared_single is teacher_a
+
+    _, prepared_list = optimizer._prepare_student_and_teacher(student_with_lm, [teacher_a, teacher_b])
+    assert isinstance(prepared_list, list)
+    assert prepared_list == [teacher_a, teacher_b]
+
+    _, prepared_empty = optimizer._prepare_student_and_teacher(student_with_lm, [])
+    assert prepared_empty is None
+
+
+def test_compile_with_single_teacher_and_bootstrap_fewshot():
+    """Passing a single teacher Module must work with BootstrapFewShot (regression for #10580)."""
+
+    class LifecycleDummyLM(DummyLM):
+        def launch(self):
+            pass
+
+        def kill(self):
+            pass
+
+    local_trainset = [Example(question=f"q{i}", answer="a").with_inputs("question") for i in range(4)]
+
+    def qa_metric(example, pred, trace=None):
+        return example.answer == pred.answer
+
+    student = Predict("question -> answer")
+    student.set_lm(LifecycleDummyLM([{"answer": "wrong"}] * 20))
+    teacher = Predict("question -> answer")
+    teacher.set_lm(LifecycleDummyLM([{"answer": "a"}] * 20))
+
+    optimizer = BetterTogether(
+        metric=qa_metric,
+        p=BootstrapFewShot(metric=qa_metric, max_bootstrapped_demos=1, max_labeled_demos=0),
+    )
+    compiled = optimizer.compile(
+        student,
+        trainset=local_trainset,
+        teacher=teacher,
+        strategy="p",
+        valset_ratio=0,
+    )
+
+    assert compiled.flag_compilation_error_occurred is False
+    assert [c["strategy"] for c in compiled.candidate_programs] == ["", "p"]
+    assert len(compiled.demos) == 1
+
+
+def test_compile_with_single_teacher_and_default_random_search():
+    """Passing a single teacher Module must work with BootstrapFewShotWithRandomSearch."""
+
+    class LifecycleDummyLM(DummyLM):
+        def launch(self):
+            pass
+
+        def kill(self):
+            pass
+
+    local_trainset = [Example(question=f"q{i}", answer="a").with_inputs("question") for i in range(4)]
+
+    def qa_metric(example, pred, trace=None):
+        return example.answer == pred.answer
+
+    student_lm = LifecycleDummyLM([{"answer": "a"}] * 40)
+    student = Predict("question -> answer")
+    student.set_lm(student_lm)
+    teacher = Predict("question -> answer")
+    teacher.set_lm(LifecycleDummyLM([{"answer": "a"}] * 40))
+
+    optimizer = BetterTogether(
+        metric=qa_metric,
+        p=BootstrapFewShotWithRandomSearch(
+            metric=qa_metric,
+            max_bootstrapped_demos=1,
+            num_candidate_programs=1,
+            num_threads=1,
+        ),
+    )
+    with dspy.context(lm=student_lm):
+        compiled = optimizer.compile(
+            student,
+            trainset=local_trainset,
+            teacher=teacher,
+            strategy="p",
+            valset_ratio=0,
+        )
+
+    assert compiled.flag_compilation_error_occurred is False
+    assert [c["strategy"] for c in compiled.candidate_programs] == ["", "p"]
+
+
+def test_compile_with_teacher_list_preserves_list_for_optimizer(student_with_lm, mock_bt_dependencies):
+    """Passing a list of teachers continues to forward a list to optimizers that expect one."""
+    capturing = CapturingOptimizer()
+    optimizer = BetterTogether(metric=simple_metric, w=capturing)
+
+    teacher_a = SimpleModule("input -> output")
+    teacher_a.set_lm(DummyLM([{"output": "test"}]))
+    teacher_b = SimpleModule("input -> output")
+    teacher_b.set_lm(DummyLM([{"output": "test"}]))
+
+    compiled = optimizer.compile(
+        student_with_lm,
+        trainset=trainset,
+        valset=valset,
+        teacher=[teacher_a, teacher_b],
+        strategy="w",
+    )
+
+    assert compiled.flag_compilation_error_occurred is False
+    assert capturing.received_kwargs["teacher"] == [teacher_a, teacher_b]
