@@ -67,8 +67,12 @@ class Unbatchify:
 
             if batch:
                 try:
-                    outputs = self.batch_fn(batch)
-                    for output, future in zip(outputs, futures, strict=False):
+                    outputs = list(self.batch_fn(batch))
+                    if len(outputs) != len(futures):
+                        raise ValueError(
+                            f"batch_fn returned {len(outputs)} outputs for {len(futures)} inputs"
+                        )
+                    for output, future in zip(outputs, futures, strict=True):
                         future.set_result(output)
                 except Exception as e:
                     for future in futures:
