@@ -26,6 +26,7 @@ Note that this teleprompter takes in the following parameters:
 * breadth: The number of new prompts to generate at each iteration. Default=10.
 * depth: The number of times we should ask our prompt model to generate new prompts, with the history of the past prompts as input. Default=3.
 * init_temperature: The temperature used to generate new prompts. Higher roughly equals more creative. Default=1.4.
+* num_threads: Threads used to evaluate candidates. Defaults to None, which uses `num_threads` from `eval_kwargs` or settings.
 * track_stats: Tells the method whether or not to track statistics about the optimization process.
                 If True, the method will track the following statistics:
                     * results_best: The min,max,avg,stddev of top 10 scores for each predictor at each depth.
@@ -66,6 +67,7 @@ class COPRO(Teleprompter):
         depth=3,
         init_temperature=1.4,
         track_stats=False,
+        num_threads=None,
         **_kwargs,
     ):
         if breadth <= 1:
@@ -76,6 +78,7 @@ class COPRO(Teleprompter):
         self.init_temperature = init_temperature
         self.prompt_model = prompt_model
         self.track_stats = track_stats
+        self.num_threads = num_threads
 
     def _check_candidates_equal(self, candidate1, candidate2):
         for p1, p2 in zip(candidate1["program"].predictors(), candidate2["program"].predictors(), strict=False):
@@ -129,11 +132,13 @@ class COPRO(Teleprompter):
         student: program to optimize and left modified.
         trainset: iterable of `Example`s
         eval_kwargs: optional, dict, defaults to None (no extra kwargs)
-           Additional keywords to go into `Evaluate` for the metric.
+           Additional keywords to go into `Evaluate` for the metric. A `num_threads` here overrides the constructor's.
 
         Returns optimized version of `student`.
         """
         eval_kwargs = eval_kwargs or {}
+        if self.num_threads is not None:
+            eval_kwargs = {"num_threads": self.num_threads, **eval_kwargs}
         module = student.deepcopy()
         evaluate = Evaluate(devset=trainset, metric=self.metric, **eval_kwargs)
         total_calls = 0
