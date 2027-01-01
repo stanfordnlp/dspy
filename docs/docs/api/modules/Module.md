@@ -15,6 +15,7 @@
             - load
             - load_state
             - map_named_predictors
+            - named_libraries
             - named_parameters
             - named_predictors
             - named_sub_modules
