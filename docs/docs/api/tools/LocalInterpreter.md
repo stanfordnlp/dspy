@@ -30,6 +30,9 @@ context-managed `ThreadPoolExecutor`. Leaving a guest thread running makes the s
 could otherwise mutate state, write output, or invoke tools during a later execution. Shutdown and terminal failures
 also terminate ordinary descendant processes with the worker.
 
+`provide(libraries)` makes your own [`libraries`](Libraries.md) importable. The worker sees only installed packages, so
+the folders of your modules are added to its path when it starts.
+
 `LocalInterpreter.execution_instructions` is stable class metadata. `RLM` adds it to the action prompt without
 starting a worker.
 
@@ -40,6 +43,8 @@ starting a worker.
         members:
             - __call__
             - execute
+            - provide
+            - libraries
             - shutdown
             - start
         show_source: true

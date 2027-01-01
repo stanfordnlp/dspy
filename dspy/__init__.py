@@ -26,7 +26,7 @@ if _TYPE_CHECKING:
     from dspy.predict.flex import Flex
     from dspy.primitives import (
         BaseModule, CodeExecutionError, CodeInterpreter, CodeInterpreterError, Completions, Example, FinalOutput,
-        InterpreterPool, LocalInterpreter, Module, Prediction, PythonInterpreter, SandboxSerializable,
+        InterpreterPool, Libraries, LocalInterpreter, Module, Prediction, PythonInterpreter, SandboxSerializable,
         resolve_interpreter_factory,
     )
     from dspy.retrievers import *

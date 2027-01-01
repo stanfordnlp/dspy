@@ -1,6 +1,7 @@
 """InterpreterPool: an interpreter factory that starts interpreters ahead of need."""
 
 import copy
+import pickle
 import shutil
 import textwrap
 import threading
@@ -103,7 +104,7 @@ def test_pool_falls_back_to_a_new_interpreter_when_none_is_ready():
         started = pool()
         cold = pool()
         assert started._process is not None
-        assert cold is factory.made[-1] and cold._process is None  # made on the spot, not started
+        assert cold is factory.made[-1] and cold._process is not None  # made on the spot, and started
         assert cold.execute("2 * 3") == 6
         for interpreter in (started, cold):
             interpreter.shutdown()
@@ -212,3 +213,105 @@ def test_a_program_with_a_pool_can_be_copied_and_saved(tmp_path):
             assert (restored._factory, restored._size) == (dspy.LocalInterpreter, 1)
         finally:
             restored.close()
+
+
+def test_a_call_gets_an_unstarted_interpreter_when_the_pool_cannot_start_one():
+    class NeverStarts(dspy.LocalInterpreter):
+        def start(self):
+            raise RuntimeError("cannot start here")
+
+    with dspy.InterpreterPool(NeverStarts, size=1) as pool:
+        _wait_for(lambda: pool._starting == 0)  # the background start failed
+        interpreter = pool()  # as the factory makes it, for its caller to start and handle the failure
+        assert isinstance(interpreter, NeverStarts) and interpreter._process is None
+
+
+@pytest.mark.deno
+def test_an_rlm_runs_without_dspy_on_a_pool_that_cannot_prepare_the_dspy_bundle(monkeypatch):
+    from dspy.primitives import sandbox_bundle
+
+    def fail(*args, **kwargs):
+        raise sandbox_bundle.SandboxBundleError("the dspy bundle cannot be prepared")
+
+    monkeypatch.setattr(sandbox_bundle, "prepare_bundle", fail)
+    with dspy.InterpreterPool(size=1) as pool:
+        _wait_for(lambda: pool._starting == 0)
+        rlm = dspy.RLM("question -> answer", max_iters=1, interpreter_factory=pool)
+        rlm.generate_action = lambda **kwargs: dspy.Prediction(reasoning="Done", code="SUBMIT(answer='4')")
+        with dspy.context(lm=DummyLM([])):
+            assert rlm(question="2 + 2?").answer == "4"
+
+
+def test_a_pool_without_a_modules_libraries_refuses_it_on_every_call():
+    gate = threading.Event()
+
+    class SlowRefills(Recorder):
+        def __call__(self):
+            if self.made and threading.current_thread().name == "dspy-interpreter-pool":
+                gate.wait()  # the replacement is still starting
+            return super().__call__()
+
+    pool = dspy.InterpreterPool(SlowRefills(), size=1)
+    try:
+        _wait_for(lambda: pool._ready.qsize() == 1)
+        for interpreter in (pool(), pool()):  # one started ahead of need, then one started on the spot
+            try:
+                with pytest.raises(dspy.CodeInterpreterError, match="started without json"):
+                    interpreter.provide(["json"])
+            finally:
+                interpreter.shutdown()
+    finally:
+        gate.set()
+        pool.close()
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(dspy.LocalInterpreter, id="local"),
+        pytest.param(dspy.PythonInterpreter, marks=pytest.mark.deno, id="deno"),  # run by CI's Deno job
+    ],
+)
+def test_a_pool_starts_its_interpreters_with_its_libraries(factory, tmp_path, monkeypatch):
+    (tmp_path / "flexpooled.py").write_text("def double(value):\n    return value * 2\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with dspy.InterpreterPool(factory, size=1, libraries=["flexpooled"]) as pool:
+        _wait_for(lambda: pool._ready.qsize() == 1)
+        started = pool()  # started ahead of need, with the library
+        try:
+            started.provide(["flexpooled"])  # what a module with these libraries does: it has them already
+            assert started.execute("from flexpooled import double\ndouble(2)") == 4
+            with pytest.raises(dspy.CodeInterpreterError, match="started without json"):
+                started.provide(["json"])  # a module with other libraries is told so
+        finally:
+            started.shutdown()
+    restored = pickle.loads(pickle.dumps(pool))  # saved with a program: a new pool like it, libraries and all
+    try:
+        assert restored._libraries == dspy.Libraries(["flexpooled"])
+    finally:
+        restored.close()
+
+
+def test_a_pool_serves_a_part_of_its_libraries(tmp_path, monkeypatch):
+    package = tmp_path / "flexpooled_shop"
+    package.mkdir()
+    (package / "__init__.py").write_text("from flexpooled_shop.cart import Cart\n")
+    (package / "cart.py").write_text("class Cart:\n    pass\n")
+    (package / "report.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with dspy.InterpreterPool(dspy.LocalInterpreter, size=1, libraries=["flexpooled_shop"]) as pool:
+        _wait_for(lambda: pool._ready.qsize() == 1)
+        with pool() as started:
+            started.provide(["flexpooled_shop.cart:Cart", "flexpooled_shop.cart"])  # the package imports both
+            with pytest.raises(dspy.CodeInterpreterError, match="started without flexpooled_shop"):
+                started.provide(["flexpooled_shop.report"])  # which it does not import
+
+
+def test_a_pool_of_a_subclass_without_libraries_is_still_saved():
+    class Pool(dspy.InterpreterPool):  # written before a pool had libraries
+        def __init__(self, factory, size=1):
+            super().__init__(factory, size)
+
+    with Pool(Recorder()) as pool:
+        make, arguments = pool.__reduce__()
+        make(*arguments).close()

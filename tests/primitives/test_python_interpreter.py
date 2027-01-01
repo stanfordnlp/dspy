@@ -2231,6 +2231,7 @@ def test_the_dspy_bundle_has_this_environments_package_where_pyodide_can_run_it(
         (tmp_path / "site" / f"{dist.metadata['Name']}.py", f"{dist.metadata['Name']}.py")])
     monkeypatch.setattr(sandbox_bundle, "_metadata_files", lambda dist: [] if dist.metadata["Name"] == "bare" else [
         (tmp_path / "site" / f"{dist.metadata['Name']}.py", f"{dist.metadata['Name']}-2.dist-info/METADATA")])
+    monkeypatch.setattr(sandbox_bundle, "_warned", set())
     monkeypatch.setattr(logging.getLogger("dspy"), "propagate", True)
     caplog.set_level(logging.WARNING)
 
@@ -2243,12 +2244,25 @@ def test_the_dspy_bundle_has_this_environments_package_where_pyodide_can_run_it(
         assert sorted(name for _, name in files if name.endswith(".py")) == ["app.py", "helper.py"]
         assert caplog.text == ""  # no warning of dspy's own packages
 
+        # Libraries that reach them, and helper, which the bundle has from this environment.
+        reached = ["core", "fast", "helper", "model"]
+        monkeypatch.setattr(sandbox_bundle, "_library_plan", lambda lock, libraries, *_: (reached, [], []))
+        sandbox_bundle._contents(tmp_path, None, (), ("shop",))
+        assert "libraries reach: core 1 (2 here), model 1 (2 here)." in caplog.text
+        caplog.clear()
+        sandbox_bundle._contents(tmp_path, None, (), ("shop",))
+        assert caplog.text == ""  # once
+
         # Asked for by name, helper is Pyodide's. app needs it, but Pyodide has no app, so it stays this environment's.
         wheels, files = sandbox_bundle._contents(tmp_path, None, ("helper",))
         assert wheels == ["bare.whl", "core.whl", "fast.whl", "helper.whl", "model.whl", "sqlite3.whl", "stale.whl"]
         assert sorted(name for _, name in files if name.endswith(".py")) == ["app.py"]
         # So is what a package asked for needs.
         assert sandbox_bundle._contents(tmp_path, None, ("model",)) == (wheels, files)
+        # No warning that its version differs, though a library reaches it.
+        monkeypatch.setattr(sandbox_bundle, "_warned", set())
+        sandbox_bundle._contents(tmp_path, None, ("model",), ("shop",))
+        assert "core 1" not in caplog.text and "model 1" not in caplog.text
     finally:
         sandbox_bundle._plan.cache_clear()
 
