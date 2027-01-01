@@ -1,6 +1,7 @@
 import logging
 from collections import defaultdict
 from typing import Any, Callable
+from weakref import ref
 
 import dspy
 from dspy.adapters.base import Adapter
@@ -10,10 +11,31 @@ from dspy.clients.utils_finetune import infer_data_format
 from dspy.predict.predict import Predict
 from dspy.primitives.example import Example
 from dspy.primitives.module import Module
-from dspy.teleprompt.bootstrap_trace import bootstrap_trace_data
+from dspy.teleprompt.bootstrap_trace import FailedPrediction, TraceData, bootstrap_trace_data
 from dspy.teleprompt.teleprompt import Teleprompter
 
 logger = logging.getLogger(__name__)
+
+
+class _TracePredictorIndices:
+    """Map each traced predictor to its declaration index in one teacher."""
+
+    def __init__(self, teacher: Module):
+        self._indices = {
+            id(predictor): (ref(predictor), index) for index, (_, predictor) in enumerate(teacher.named_predictors())
+        }
+
+    def get(self, predictor: Predict) -> int | None:
+        entry = self._indices.get(id(predictor))
+        # A discarded rollout's predictor may have been collected and its ID reused.
+        return entry[1] if entry is not None and entry[0]() is predictor else None
+
+    def record_copy(self, original: Module, replica: Module) -> None:
+        for (path, source), (replica_path, predictor) in zip(
+            original.named_predictors(), replica.named_predictors(), strict=False
+        ):
+            if path == replica_path and (index := self.get(source)) is not None:
+                self._indices[id(predictor)] = (ref(predictor), index)
 
 
 class FinetuneTeleprompter(Teleprompter):
@@ -56,9 +78,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         self.exclude_demos = exclude_demos
         self.num_threads = num_threads
 
-    def compile(
-        self, student: Module, trainset: list[Example], teacher: Module | list[Module] | None = None
-    ) -> Module:
+    def compile(self, student: Module, trainset: list[Example], teacher: Module | list[Module] | None = None) -> Module:
         # TODO: Print statements can be converted to logger.info if we ensure
         # that the default DSPy logger logs info level messages in notebook
         # environments.
@@ -66,17 +86,25 @@ class BootstrapFinetune(FinetuneTeleprompter):
         all_predictors_have_lms(student)
 
         logger.info("Bootstrapping data...")
-        trace_data = []
+        trace_data: list[tuple[TraceData, _TracePredictorIndices | None]] = []
 
         teachers = teacher if isinstance(teacher, list) else [teacher]
         teachers = [prepare_teacher(student, t) for t in teachers]
         num_threads = self.num_threads or dspy.settings.num_threads
-        for t in teachers:
-            trace_data += bootstrap_trace_data(program=t, dataset=trainset, metric=self.metric, num_threads=num_threads)
+        for teacher_program in teachers:
+            indices = None if self.multitask else _TracePredictorIndices(teacher_program)
+            # Rollout modules such as BestOfN run copies of their predictors.
+            trace_settings = {"_on_trace_module_copy": indices.record_copy} if indices is not None else {}
+            with dspy.context(**trace_settings):
+                teacher_data = bootstrap_trace_data(
+                    program=teacher_program, dataset=trainset, metric=self.metric, num_threads=num_threads
+                )
+            trace_data.extend((item, indices) for item in teacher_data)
 
         logger.info("Preparing the train data...")
         key_to_data = {}
-        for pred_ind, pred in enumerate(student.predictors()):
+        student_predictors = student.named_predictors()
+        for pred_ind, (name, pred) in enumerate(student_predictors):
             data_pred_ind = None if self.multitask else pred_ind
             if pred.lm is None:
                 raise ValueError(
@@ -90,6 +118,11 @@ class BootstrapFinetune(FinetuneTeleprompter):
                 train_data, data_format = self._prepare_finetune_data(
                     trace_data=trace_data, lm=pred.lm, pred_ind=data_pred_ind
                 )
+                if not self.multitask and not train_data:
+                    raise ValueError(
+                        f"No fine-tuning data was collected for predictor {name!r}. "
+                        "Ensure the predictor appears in the trace of at least one accepted training example."
+                    )
                 logger.info(f"Using {len(train_data)} data points for fine-tuning the model: {pred.lm.model}")
                 finetune_kwargs = {
                     "lm": pred.lm,
@@ -116,7 +149,7 @@ class BootstrapFinetune(FinetuneTeleprompter):
         key_to_lm = self.finetune_lms(key_to_data)
 
         logger.info("Updating the student program with the fine-tuned LMs...")
-        for pred_ind, pred in enumerate(student.predictors()):
+        for pred_ind, (_, pred) in enumerate(student_predictors):
             data_pred_ind = None if self.multitask else pred_ind
             training_key = (pred.lm, data_pred_ind)
             finetuned_lm = key_to_lm[training_key]
@@ -164,26 +197,34 @@ class BootstrapFinetune(FinetuneTeleprompter):
 
         return key_to_lm
 
-    def _prepare_finetune_data(self, trace_data: list[dict[str, Any]], lm: LM, pred_ind: int | None = None):
+    def _prepare_finetune_data(
+        self,
+        trace_data: list[tuple[TraceData, _TracePredictorIndices | None]],
+        lm: LM,
+        pred_ind: int | None = None,
+    ):
         # TODO(nit) Log dataset details/size; make logs nicer
         if self.metric:
             logger.info(f"Collected data for {len(trace_data)} examples")
-            trace_data = [d for d in trace_data if d["score"]]
+            trace_data = [(item, indices) for item, indices in trace_data if item["score"]]
             logger.info(f"After filtering with the metric, {len(trace_data)} examples remain")
 
         data = []
         adapter = self.adapter[lm] if self.adapter[lm] is not None else _get_adapter()
         data_format = infer_data_format(adapter)
-        for item in trace_data:
-            for trace_pred_ind, _ in enumerate(item["trace"]):
-                if pred_ind is None or trace_pred_ind == pred_ind:
-                    call_data = build_call_data_from_trace(
-                        trace=item["trace"],
-                        pred_ind=trace_pred_ind,
-                        adapter=adapter,
-                        exclude_demos=self.exclude_demos,
-                    )
-                    data.append(call_data)
+        for item, indices in trace_data:
+            for trace_pred_ind, (predictor, _, outputs) in enumerate(item["trace"]):
+                if pred_ind is not None and (
+                    indices is None or indices.get(predictor) != pred_ind or isinstance(outputs, FailedPrediction)
+                ):
+                    continue
+                call_data = build_call_data_from_trace(
+                    trace=item["trace"],
+                    pred_ind=trace_pred_ind,
+                    adapter=adapter,
+                    exclude_demos=self.exclude_demos,
+                )
+                data.append(call_data)
 
         import random
 
@@ -201,8 +242,7 @@ def build_call_data_from_trace(
     adapter: Adapter,
     exclude_demos: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    # Find data that's relevant to the predictor
-    pred, inputs, outputs = trace[pred_ind]  # assuming that the order is kept
+    pred, inputs, outputs = trace[pred_ind]
 
     demos = [] if exclude_demos else pred.demos
     call_data = adapter.format_finetune_data(
