@@ -151,7 +151,9 @@ class Adapter:
         self.callbacks = callbacks or []
         self.use_native_function_calling = use_native_function_calling
         self.parallel_tool_calls = parallel_tool_calls
-        self.native_response_types = native_response_types or _DEFAULT_NATIVE_RESPONSE_TYPES
+        self.native_response_types = (
+            list(_DEFAULT_NATIVE_RESPONSE_TYPES) if native_response_types is None else list(native_response_types)
+        )
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)

@@ -5,6 +5,7 @@ from typing import Any, NamedTuple
 from pydantic.fields import FieldInfo
 
 from dspy.adapters.base import Adapter, prompt_to_openai_messages
+from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
     _complete_fields,
@@ -64,7 +65,7 @@ class ChatAdapter(Adapter):
         self,
         callbacks: list[BaseCallback] | None = None,
         use_native_function_calling: bool = False,
-        native_response_types: list[type[type]] | None = None,
+        native_response_types: list[type[Type]] | None = None,
         use_json_adapter_fallback: bool = True,
         parallel_tool_calls: bool | None = None,
     ):
@@ -103,6 +104,7 @@ class ChatAdapter(Adapter):
         return JSONAdapter(
             use_native_function_calling=self.use_native_function_calling,
             parallel_tool_calls=self.parallel_tool_calls,
+            native_response_types=self.native_response_types,
         )
 
     def __call__(

@@ -8,6 +8,7 @@ import regex
 from pydantic.fields import FieldInfo
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _has_output_fields, _StreamBoundary, _type_info
+from dspy.adapters.types.base_type import Type
 from dspy.adapters.types.reasoning import Reasoning
 from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
@@ -44,11 +45,13 @@ class JSONAdapter(ChatAdapter):
         callbacks: list[BaseCallback] | None = None,
         use_native_function_calling: bool = True,
         parallel_tool_calls: bool | None = None,
+        native_response_types: list[type[Type]] | None = None,
     ):
         # JSONAdapter uses native function calling by default.
         super().__init__(
             callbacks=callbacks,
             use_native_function_calling=use_native_function_calling,
+            native_response_types=native_response_types,
             parallel_tool_calls=parallel_tool_calls,
         )
 
