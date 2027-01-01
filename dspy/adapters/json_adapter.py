@@ -9,10 +9,10 @@ from pydantic.fields import FieldInfo
 
 from dspy.adapters.chat_adapter import ChatAdapter, FieldInfoWithName, _has_output_fields, _StreamBoundary, _type_info
 from dspy.adapters.types.reasoning import Reasoning
-from dspy.adapters.types.tool import ToolCalls
 from dspy.adapters.utils import (
     _complete_fields,
     format_tool_calls,
+    is_tool_calls_annotation,
     parse_value,
     serialize_for_json,
     translate_field_type,
@@ -38,6 +38,30 @@ def _has_open_ended_mapping(signature: SignatureMeta) -> bool:
     return False
 
 
+def _supports_json_object_response_format(lm: BaseLM, lm_kwargs: dict[str, Any]) -> bool:
+    """Whether `lm` accepts `{"type": "json_object"}` when `response_format` is supported.
+
+    Native Anthropic Messages and Typesafe routes advertise `response_format` for
+    `json_schema` only and reject `json_object` before sending the request.
+    """
+    if not isinstance(getattr(lm, "engine", None), str):
+        return True
+    from dspy._vendor.lm15.registry import lookup
+    from dspy.clients.backend_selection import select_backend
+    from dspy.lm15 import UnknownModelError, UnsupportedFeatureError, _binding_for
+
+    try:
+        selection = select_backend(lm, lm_kwargs)
+    except (UnknownModelError, UnsupportedFeatureError):
+        return True
+    route = selection.resolution
+    if route is None or (not selection.native and not route.declared):
+        return True
+    binding = _binding_for(getattr(lm, "_providers", ()), route.provider) if route.declared else None
+    definition = binding.definition if binding is not None else lookup(route.provider)
+    return definition is None or definition.dialect not in {"anthropic", "typesafe"}
+
+
 class JSONAdapter(ChatAdapter):
     def __init__(
         self,
@@ -60,14 +84,17 @@ class JSONAdapter(ChatAdapter):
         """Choose a format before execution; schema fallback never encloses an LM call."""
         if "response_format" not in lm.supported_params:
             return
-        has_tool_calls = any(field.annotation == ToolCalls for field in signature.output_fields.values())
+        has_tool_calls = any(is_tool_calls_annotation(field.annotation) for field in signature.output_fields.values())
         if _has_open_ended_mapping(signature) or has_tool_calls or not lm.supports_response_schema:
-            lm_kwargs["response_format"] = {"type": "json_object"}
+            if _supports_json_object_response_format(lm, lm_kwargs):
+                lm_kwargs["response_format"] = {"type": "json_object"}
             return
         try:
             format_ = _get_structured_outputs_response_format(signature, self.use_native_function_calling)
         except (ValueError, pydantic.PydanticInvalidForJsonSchema, pydantic.PydanticSchemaGenerationError):
             logger.warning("Failed to build structured output schema; using JSON mode before execution.")
+            if not _supports_json_object_response_format(lm, lm_kwargs):
+                return
             format_ = {"type": "json_object"}
         lm_kwargs["response_format"] = format_
 
@@ -206,7 +233,7 @@ def _get_structured_outputs_response_format(
     for name, field in signature.output_fields.items():
         # Reasoning is rendered and parsed as text, not a {content: ...} object.
         annotation = str if field.annotation is Reasoning else field.annotation
-        if use_native_function_calling and annotation == ToolCalls:
+        if use_native_function_calling and is_tool_calls_annotation(annotation):
             # Skip ToolCalls field if native function calling is enabled.
             continue
         default = field.default if hasattr(field, "default") else ...

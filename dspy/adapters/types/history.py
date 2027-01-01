@@ -123,8 +123,8 @@ class History(pydantic.BaseModel):
         from dspy._vendor.lm15.serde import continuation_from_dict
         from dspy._vendor.lm15.types import tool_result
         from dspy.adapters.base import _template_key, _tool_result_content, user_message
-        from dspy.adapters.types.tool import ToolCallResults, ToolCalls
-        from dspy.adapters.utils import serialize_for_json
+        from dspy.adapters.types.tool import ToolCallResults
+        from dspy.adapters.utils import is_tool_calls_annotation, serialize_for_json
         from dspy.lm15 import Message, TextPart, ToolCallPart
         from dspy.primitives.repl_types import format_repl_event, is_repl_event
 
@@ -161,7 +161,7 @@ class History(pydantic.BaseModel):
             if adapter.use_native_function_calling and tool_calls is not None:
                 content_signature = signature
                 for name, field in signature.output_fields.items():
-                    if field.annotation == ToolCalls or message.get(name) is None:
+                    if is_tool_calls_annotation(field.annotation) or message.get(name) is None:
                         content_signature = content_signature.delete(name)
 
                 content = (
