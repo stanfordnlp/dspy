@@ -82,6 +82,36 @@ def test_native_reasoning(_supports_reasoning, adapter, reply):
         assert result[0]["reasoning"] == dspy.Reasoning(content="Step-by-step thinking about the capital of France")
 
 
+@pytest.mark.parametrize("adapter_cls", [dspy.ChatAdapter, dspy.JSONAdapter, dspy.XMLAdapter])
+def test_empty_native_response_types_disables_native_reasoning(adapter_cls):
+    class MySignature(dspy.Signature):
+        question: str = dspy.InputField()
+        reasoning: dspy.Reasoning = dspy.OutputField()
+        answer: str = dspy.OutputField()
+
+    adapter = adapter_cls(native_response_types=[])
+    assert adapter.native_response_types == []
+
+    lm_kwargs = {}
+    modified_signature = adapter._call_preprocess(
+        capability_lm(reasoning=True), lm_kwargs, MySignature, {"question": "2 + 2?"}
+    )
+    assert "reasoning" in modified_signature.output_fields
+    assert "reasoning_effort" not in lm_kwargs
+
+
+def test_default_native_response_types_isolated_across_instances():
+    from dspy.adapters.types.citation import Citations
+
+    first = dspy.ChatAdapter()
+    second = dspy.ChatAdapter()
+    assert first.native_response_types is not second.native_response_types
+
+    first.native_response_types.clear()
+    assert second.native_response_types == [Citations, dspy.Reasoning]
+    assert dspy.JSONAdapter().native_response_types == [Citations, dspy.Reasoning]
+
+
 @pytest.mark.parametrize(
     "adapter, reply",
     [

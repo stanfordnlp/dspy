@@ -2479,6 +2479,26 @@ def test_chat_adapter_fallback_preserves_native_function_calling_flag():
     assert seen["use_native_function_calling"] is False
 
 
+def test_chat_adapter_fallback_preserves_native_response_types():
+    signature = dspy.make_signature("question->answer")
+    adapter = dspy.ChatAdapter(native_response_types=[])
+    seen = {}
+
+    def fake_json_adapter_call(self, lm, lm_kwargs, signature, demos, inputs):
+        seen["native_response_types"] = self.native_response_types
+        return [{"answer": "Paris"}]
+
+    with mock.patch("dspy.clients.engines.LM15Engine.complete") as mock_completion:
+        mock_completion.return_value = make_response("nonsense", model="openai/gpt-4o-mini")
+        lm = dspy.LM("openai/gpt-4o-mini", cache=False)
+
+        with mock.patch("dspy.adapters.json_adapter.JSONAdapter.__call__", new=fake_json_adapter_call):
+            result = adapter(lm, {}, signature, [], {"question": "What is the capital of France?"})
+
+    assert result == [{"answer": "Paris"}]
+    assert seen["native_response_types"] == []
+
+
 def test_chat_adapter_respects_use_json_adapter_fallback_flag():
     signature = dspy.make_signature("question->answer")
     adapter = dspy.ChatAdapter(use_json_adapter_fallback=False)
