@@ -166,7 +166,7 @@ class Refine(Module):
                     k: v if isinstance(v, str) else dumps(recursive_mask(v), indent=2)
                     for k, v in advise_kwargs.items()
                 }
-                with dspy.context(trace=None):
+                with dspy.context(trace=None, lm=lm):
                     advice = dspy.Predict(OfferFeedback)(**advise_kwargs).advice
                 # print(f"Advice for each module: {advice}")
 
