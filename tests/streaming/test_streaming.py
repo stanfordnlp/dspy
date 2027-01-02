@@ -2769,3 +2769,11 @@ async def test_streamify_preserves_nonstreaming_responses_calls(asynchronous, mo
     assert len(calls) == 1
     assert lm.history[0]["usage"]["total_tokens"] == 13
     assert lm.history[1]["usage"] == {}
+
+
+def test_streamify_unknown_listener_field_raises_value_error():
+    program = dspy.Predict("question -> answer")
+    listener = dspy.streaming.StreamListener(signature_field_name="nonexistent")
+
+    with pytest.raises(ValueError, match="Signature field nonexistent is not a field of any predictor"):
+        dspy.streamify(program, stream_listeners=[listener])

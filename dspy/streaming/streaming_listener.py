@@ -481,12 +481,13 @@ def find_predictor_for_stream_listeners(
         if listener.predict:
             predict_id_to_listener[id(listener.predict)].append(listener)
             continue
-        if listener.signature_field_name not in field_name_to_named_predictor:
+        named_predictor = field_name_to_named_predictor.get(listener.signature_field_name)
+        if named_predictor is None:
             raise ValueError(
                 f"Signature field {listener.signature_field_name} is not a field of any predictor in the program, "
                 "cannot automatically determine which predictor to use for streaming. Please verify your field name or "
                 "specify the predictor to listen to."
             )
-        listener.predict_name, listener.predict = field_name_to_named_predictor[listener.signature_field_name]
+        listener.predict_name, listener.predict = named_predictor
         predict_id_to_listener[id(listener.predict)].append(listener)
     return predict_id_to_listener
