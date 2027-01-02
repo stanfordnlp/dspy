@@ -97,6 +97,94 @@ def test_react_preserves_output_field_metadata_in_lm_request(native):
         assert "An integer confidence percentage from 0 to 100." in prompt
 
 
+def _make_optional_output_task():
+    calls = []
+
+    class Task(dspy.Signature):
+        question: str = dspy.InputField()
+        answer: str = dspy.OutputField()
+        note: str | None = dspy.OutputField(default="No note")
+        tags: list[str] = dspy.OutputField(default_factory=lambda: (calls.append(1), ["default-tag"])[1])
+        subtitle: str | None = dspy.OutputField()
+
+    return Task, calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_react_optional_output_fields_fall_back_to_defaults(native, use_async):
+    task_sig, calls = _make_optional_output_task()
+    agent = dspy.ReAct(task_sig, tools=[])
+    assert len(calls) == 0
+
+    outputs = {"answer": "Paris"}
+    if native:
+        lm = recording_lm([make_response(tool_calls=[(f"s_{i}", "submit", outputs)]) for i in range(2)])
+    else:
+        turn = {
+            "next_thought": "Done.",
+            "tool_calls": dspy.ToolCalls.from_dict_list([{"name": "submit", "args": outputs}]),
+        }
+        lm = dspy.utils.DummyLM([turn, turn])
+
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_native_function_calling=native)):
+        first = await agent.acall(question="Capital of France?") if use_async else agent(question="Capital of France?")
+        assert (first.answer, first.note, first.tags, first.subtitle) == ("Paris", "No note", ["default-tag"], None)
+        assert len(calls) == 1
+        first.tags.append("mutated")
+
+        copied = agent.deepcopy()
+        second = (
+            await copied.acall(question="Capital of France?") if use_async else copied(question="Capital of France?")
+        )
+        assert second.tags == ["default-tag"]
+        assert len(calls) == 2
+
+    if native:
+        submit = next(tool for tool in lm.engine.requests[0].tools if tool.name == "submit")
+        assert submit.parameters["required"] == ["answer"]
+        assert submit.parameters["properties"]["note"]["default"] == "No note"
+        assert "default" not in submit.parameters["properties"]["tags"]
+        assert submit.parameters["properties"]["subtitle"]["default"] is None
+        validate(outputs, submit.parameters)
+
+
+def test_react_optional_output_field_overrides_and_missing_required_validation():
+    task_sig, calls = _make_optional_output_task()
+    explicit = {"answer": "Paris", "note": None, "tags": ["city"], "subtitle": "Capital"}
+    lm = recording_lm(
+        [
+            make_response(tool_calls=[("s1", "submit", explicit)]),
+            make_response(tool_calls=[("s2", "submit", {"note": "missing required answer"})]),
+            make_response(tool_calls=[("s3", "submit", {"answer": "Paris"})]),
+        ]
+    )
+    agent = dspy.ReAct(task_sig, tools=[])
+
+    with dspy.context(lm=lm, adapter=dspy.ChatAdapter(use_native_function_calling=True)):
+        overridden = agent(question="Capital of France?")
+        assert (overridden.answer, overridden.note, overridden.tags, overridden.subtitle) == (
+            "Paris",
+            None,
+            ["city"],
+            "Capital",
+        )
+        assert len(calls) == 0
+
+        recovered = agent(question="Capital of France?")
+        first_result = recovered.history.messages[0]["tool_calls"].tool_call_results.tool_call_results[0]
+        assert first_result.is_error is True
+        assert "Missing required final output field(s): answer" in first_result.value
+        assert (recovered.answer, recovered.note, recovered.tags, recovered.subtitle) == (
+            "Paris",
+            "No note",
+            ["default-tag"],
+            None,
+        )
+        assert len(calls) == 1
+
+
 def test_react_text_mock_lm_loop_records_inputs_once():
     def lookup(query: str) -> str:
         return f"found {query}"
