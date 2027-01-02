@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, get_args
 
 import pydantic
+from pydantic_core import PydanticUndefined
 
 import dspy
-from dspy.adapters.types.tool import Tool, ToolCallResults, ToolCalls
+from dspy.adapters.types.tool import Tool, ToolCallResults, ToolCalls, _to_json_default
+from dspy.adapters.utils import annotation_allows_none, apply_output_field_defaults
 from dspy.primitives.module import Module
 from dspy.primitives.prediction import Prediction
 from dspy.signatures.signature import ensure_signature
@@ -80,13 +84,17 @@ class ReAct(Module):
 
     def _make_submit_tool(self) -> Tool:
         output_fields = self.signature.output_fields
-        output_names = list(output_fields)
+        required_names = [
+            name
+            for name, field in output_fields.items()
+            if field.is_required() and not annotation_allows_none(field.annotation)
+        ]
 
         def submit(**kwargs):
-            missing = [name for name in output_names if name not in kwargs]
+            missing = [name for name in required_names if name not in kwargs]
             if missing:
                 raise ValueError(f"Missing required final output field(s): {', '.join(missing)}")
-            return {name: kwargs[name] for name in output_names}
+            return apply_output_field_defaults(self.signature, kwargs)
 
         arg_types = {name: field.rebuild_annotation() for name, field in output_fields.items()}
         args = {
@@ -96,12 +104,23 @@ class ReAct(Module):
         for name, field in output_fields.items():
             if description := field.json_schema_extra.get("desc"):
                 args[name]["description"] = description
-        return Tool(
-            submit,
+            if field.default is not PydanticUndefined:
+                json_default = _to_json_default(field.default)
+                try:
+                    json.dumps(json_default, allow_nan=False)
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    args[name]["default"] = json_default
+            elif field.is_required() and annotation_allows_none(field.annotation):
+                args[name]["default"] = None
+        return _SubmitTool(
+            func=submit,
             name="submit",
             desc="Submit the final outputs for the task.",
             args=args,
             arg_types=arg_types,
+            required_args=required_names,
         )
 
     def _make_react_signature(self) -> type[Signature]:
@@ -374,6 +393,23 @@ class ReAct(Module):
         errors = "\n".join(str(result.value) for result in tool_call_results.tool_call_results if result.is_error)
         raise ValueError(
             f"ReAct failed to produce final outputs after {break_reason}: submit failed.\n{errors}"
+        )
+
+
+class _SubmitTool(Tool):
+    _required_args: tuple[str, ...] | None = pydantic.PrivateAttr(default=None)
+
+    def __init__(self, *, required_args: list[str] | None = None, **kwargs: Any):
+        super().__init__(**kwargs)
+        self._required_args = tuple(required_args) if required_args is not None else None
+
+    def as_function_tool(self):
+        function_tool = super().as_function_tool()
+        if self._required_args is None:
+            return function_tool
+        return replace(
+            function_tool,
+            parameters={**function_tool.parameters, "required": list(self._required_args)},
         )
 
 
