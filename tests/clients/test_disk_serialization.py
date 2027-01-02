@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import diskcache
 import numpy as np
@@ -257,10 +258,18 @@ def test_numpy_subclass_is_not_silently_flattened(tmp_path):
     assert "nested" not in cache
 
 
+def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    """Create a symlink, or skip the test where the platform denies it (e.g. Windows without developer mode)."""
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+
 def test_file_backed_value_with_symlinked_cache_root(tmp_path):
     root = tmp_path / "real"
     root.mkdir()
-    (tmp_path / "alias").symlink_to(root, target_is_directory=True)
+    _symlink_or_skip(tmp_path / "alias", root, target_is_directory=True)
     cache = diskcache.Cache(tmp_path / "alias", disk=restricted_disk(_allowed_for(AllowedDataclass)), disk_min_file_size=1)
     cache["key"] = b"data"
     cache["text"] = "hello\rworld"
@@ -514,7 +523,7 @@ def test_file_backed_cache_reads_do_not_follow_symlinks(tmp_path):
     outside.write_bytes(b"secret")
     path = tmp_path / "cache" / filename
     path.unlink()
-    path.symlink_to(outside)
+    _symlink_or_skip(path, outside)
 
     with pytest.raises(DeserializationError):
         cache["key"]
@@ -533,7 +542,7 @@ def test_file_backed_cache_cleanup_does_not_follow_directory_symlinks(tmp_path):
     (outside / path.name).write_bytes(b"secret")
     path.unlink()
     path.parent.rmdir()
-    path.parent.symlink_to(outside, target_is_directory=True)
+    _symlink_or_skip(path.parent, outside, target_is_directory=True)
 
     with pytest.raises(DeserializationError):
         cache["key"]
@@ -545,7 +554,7 @@ def test_file_backed_cache_writes_do_not_follow_directory_symlinks(tmp_path, mon
     cache = diskcache.Cache(tmp_path / "cache", disk=restricted_disk(set()), disk_min_file_size=1)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (tmp_path / "cache" / "ab").symlink_to(outside, target_is_directory=True)
+    _symlink_or_skip(tmp_path / "cache" / "ab", outside, target_is_directory=True)
     monkeypatch.setattr("diskcache.core.os.urandom", lambda size: b"\xab" * size)
 
     with pytest.raises(OSError):
