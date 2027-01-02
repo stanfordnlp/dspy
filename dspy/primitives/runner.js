@@ -20,18 +20,21 @@ sys.stdout, sys.stderr = buf_stdout, buf_stderr
 def last_exception_args():
     if not sys.last_exc:
         return None
-    args = sys.last_exc.args
+    try:
+        args = sys.last_exc.args
+    except Exception:
+        return json.dumps([])
     # Raising here would crash the sandbox, so fall back until encoding succeeds.
     try:
-        return json.dumps(args, default=repr)
+        return json.dumps(args, default=repr, allow_nan=False)
     except Exception:
         pass
     try:
         # Non-string dict keys and circular references bypass default=repr.
-        return json.dumps([repr(arg) for arg in args])
+        return json.dumps([repr(arg) for arg in args], allow_nan=False)
     except Exception:
         # A user-defined __repr__ can raise; object.__repr__ cannot.
-        return json.dumps([object.__repr__(arg) for arg in args])
+        return json.dumps([object.__repr__(arg) for arg in args], allow_nan=False)
 
 class _DSPyFinalOutput(BaseException):
     # Control-flow exception to signal completion (like StopIteration)
@@ -525,7 +528,12 @@ while (true) {
       // Handle SUBMIT's control-flow exception as a success result, not an error
       if (errorType === "_DSPyFinalOutput") {
         const last_exception_args = pyodide.globals.get("last_exception_args");
-        const errorArgs = JSON.parse(last_exception_args()) || [];
+        let errorArgs = [];
+        try {
+          errorArgs = JSON.parse(last_exception_args()) || [];
+        } catch (_parseError) {
+          errorArgs = [];
+        }
         const answer = errorArgs[0] || null;
         console.log(jsonrpcResult({ final: answer }, requestId));
         continue;
@@ -540,7 +548,11 @@ while (true) {
         const last_exception_args = pyodide.globals.get("last_exception_args");
         // Regarding https://pyodide.org/en/stable/usage/type-conversions.html#type-translations-errors,
         // we do a additional `json.dumps` and `JSON.parse` on the values, to avoid the possible memory leak.
-        errorArgs = JSON.parse(last_exception_args()) || [];
+        try {
+          errorArgs = JSON.parse(last_exception_args()) || [];
+        } catch (_parseError) {
+          errorArgs = [];
+        }
       }
 
       // Map error type to JSON-RPC error code
