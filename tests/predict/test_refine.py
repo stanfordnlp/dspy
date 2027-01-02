@@ -131,3 +131,51 @@ def test_refine_reads_source_of_notebook_defined_module():
 
     refine = dspy.Refine(namespace["CellModule"](), N=1, reward_fn=lambda args, pred: 1.0, threshold=1.0)
     assert refine.module_code.startswith("class CellModule(dspy.Module):")
+
+
+def test_refine_uses_module_lm_for_feedback_without_global_lm():
+    lm = DummyLM(
+        [
+            {"answer": "City of Brussels"},
+            {"discussion": "Use one word", "advice": {"self": "Answer with one word."}},
+            {"answer": "Brussels"},
+        ]
+    )
+    qa = Predict("question -> answer")
+    qa.set_lm(lm)
+
+    def one_word(_, pred: Prediction) -> float:
+        return 1.0 if len(pred.answer.split()) == 1 else 0.0
+
+    with dspy.context(lm=None):
+        refine = Refine(module=qa, N=2, reward_fn=one_word, threshold=1.0, fail_count=0)
+        result = refine(question="What is the capital of Belgium?")
+
+    assert result.answer == "Brussels"
+    assert len(lm.history) == 1
+    assert "program_trajectory" in lm.history[0]["messages"][0]["content"]
+
+
+def test_refine_uses_module_lm_for_feedback_over_global_lm():
+    global_lm = DummyLM([{"discussion": "Wrong LM", "advice": {"self": "Wrong LM."}}])
+    module_lm = DummyLM(
+        [
+            {"answer": "City of Brussels"},
+            {"discussion": "Use one word", "advice": {"self": "Answer with one word."}},
+            {"answer": "Brussels"},
+        ]
+    )
+    qa = Predict("question -> answer")
+    qa.set_lm(module_lm)
+
+    def one_word(_, pred: Prediction) -> float:
+        return 1.0 if len(pred.answer.split()) == 1 else 0.0
+
+    with dspy.context(lm=global_lm):
+        refine = Refine(module=qa, N=2, reward_fn=one_word, threshold=1.0, fail_count=0)
+        result = refine(question="What is the capital of Belgium?")
+
+    assert result.answer == "Brussels"
+    assert len(global_lm.history) == 0
+    assert len(module_lm.history) == 1
+    assert "program_trajectory" in module_lm.history[0]["messages"][0]["content"]
